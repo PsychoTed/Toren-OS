@@ -402,7 +402,7 @@ fn area(place: usize) -> *mut Area {
 }
 
 // The memory above it is mapped, and both are aligned to 16 bytes.
-const _: () = assert!(size_of::<Area>().is_multiple_of(16) && align_of::<Area>() == 16);
+const _: () = assert!(size_of::<Area>().is_multiple_of(64) && align_of::<Area>() == 64);
 
 /// # Safety
 /// Nothing else uses `area`, which belongs to `place`.

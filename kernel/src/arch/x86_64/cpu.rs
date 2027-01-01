@@ -533,6 +533,82 @@ pub(super) fn divider() -> Divider {
     }
 }
 
+/// May programs use AVX on this CPU?
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum VectorState {
+    /// Yes. `skips`: XSAVEOPT is there.
+    On { skips: bool },
+    /// The processor has no AVX, or no XSAVE.
+    Missing,
+    /// It leaks the registers of AVX between programs, and its microcode is too old to stop that (GDS, Zenbleed).
+    Leaks,
+}
+
+/// Intel's processors with GDS (CVE-2022-40982), as in Linux: `signature` is EAX of leaf 1. They say with GDS_CTRL that their microcode
+/// stops it.
+const fn gathers_leak(signature: u32) -> bool {
+    let family = signature >> 8 & 0xf;
+    let model = signature >> 4 & 0xf | signature >> 12 & 0xf0;
+    // Skylake, Kaby to Comet Lake, Cannon Lake, Ice Lake, Tiger Lake, Rocket Lake.
+    family == 6
+        && matches!(model, 0x4e | 0x55 | 0x5e | 0x66 | 0x6a | 0x6c | 0x7d | 0x7e | 0x8c | 0x8d | 0x8e | 0x9e | 0xa5 | 0xa6 | 0xa7)
+}
+
+const GDS_CTRL: u64 = 1 << 25;
+const GDS_NO: u64 = 1 << 26;
+const IA32_MCU_OPT_CTRL: u32 = 0x123;
+const GDS_MITG_DIS: u64 = 1 << 4;
+/// In `DE_CFG` of Zen 2: no Zenbleed, at some cost ("FP_BACKUP_FIX").
+const ZEN2_FP_BACKUP_FIX: u64 = 1 << 9;
+
+/// Zen 2 has Zenbleed (CVE-2023-20593) until its microcode is new enough. `signature` is EAX of leaf 1. The numbers are Linux's (arch/x86/kernel/cpu/amd.c, January 2027).
+const fn zenbleed(signature: u32, microcode: u32) -> bool {
+    let family = (signature >> 8 & 0xf) + (signature >> 20 & 0xff);
+    let model = signature >> 4 & 0xf | signature >> 12 & 0xf0;
+    let good = match (family, model) {
+        (0x17, 0x30..=0x3f) => 0x0830_107b,
+        (0x17, 0x60..=0x67) => 0x0860_010c,
+        (0x17, 0x68..=0x6f) => 0x0860_8107,
+        (0x17, 0x70..=0x7f) => 0x0870_1033,
+        (0x17, 0xa0..=0xaf) => 0x08a0_0009,
+        // No number is known for these, so always the bit in `DE_CFG`.
+        (0x17, 0x40..=0x4f | 0x90..=0x91) => u32::MAX,
+        _ => return false,
+    };
+    microcode < good
+}
+
+/// Whether programs may use AVX on this CPU, after turning on what keeps its registers from leaking. In a virtual machine the host sees
+/// to that, and where it does not say that it has, the answer is no.
+pub(super) fn vector_state() -> VectorState {
+    const XSAVE_AND_AVX: u32 = 1 << 26 | 1 << 28;
+    let [max, ebx, ecx, edx] = cpuid(0, 0);
+    let [signature, _, features, _] = cpuid(1, 0);
+    // The upper halves have to be where `fpu::State` has them: 256 bytes, 576 bytes in.
+    if max < 0xd || features & XSAVE_AND_AVX != XSAVE_AND_AVX || cpuid(0xd, 0)[0] & 7 != 7 || cpuid(0xd, 2)[..2] != [256, 576] {
+        return VectorState::Missing;
+    }
+    let safe = if is_amd_family_vendor(ebx, edx, ecx) {
+        // The register is read only where the answer matters.
+        !zenbleed(signature, 0) || !zenbleed(signature, rdmsr(IA32_MICROCODE_REVISION) as u32) || !is_virtual() && {
+            wrmsr(DE_CFG, rdmsr(DE_CFG) | ZEN2_FP_BACKUP_FIX);
+            rdmsr(DE_CFG) & ZEN2_FP_BACKUP_FIX != 0
+        }
+    } else if gathers_leak(signature) {
+        let arch = arch_capabilities();
+        arch & GDS_NO != 0 || arch & GDS_CTRL != 0 && {
+            let control = rdmsr(IA32_MCU_OPT_CTRL);
+            if control & GDS_MITG_DIS != 0 {
+                wrmsr(IA32_MCU_OPT_CTRL, control & !GDS_MITG_DIS);
+            }
+            rdmsr(IA32_MCU_OPT_CTRL) & GDS_MITG_DIS == 0
+        }
+    } else {
+        true
+    };
+    if safe { VectorState::On { skips: cpuid(0xd, 1)[0] & 1 != 0 } } else { VectorState::Leaks }
+}
+
 /// For the log: whether `LFENCE` held back what comes after it before Toren saw to it, and whether it does now. `None` where nothing
 /// had to be done.
 #[cfg(feature = "selftest")]
@@ -691,6 +767,11 @@ const _: () = {
     assert!(!intel_threads_leak(NEW, true));
     assert!(intel_threads_leak(NEW | FB_CLEAR, false));
     assert!(!intel_threads_leak(NEW | FB_CLEAR | MMIO_STALE_DATA_NO, false));
+    // An i5-7200U has GDS, an i5-3230M and an i5-4300U do not.
+    assert!(gathers_leak(0x0008_06e9) && !gathers_leak(0x0003_06a9) && !gathers_leak(0x0004_0651));
+    // A Ryzen 7 3700X before and after its fix, a 5700X3D, and a Steam Deck.
+    assert!(zenbleed(0x0087_0f10, 0x0870_1030) && !zenbleed(0x0087_0f10, 0x0870_1035));
+    assert!(!zenbleed(0x00a2_0f12, 0) && zenbleed(0x0089_0f02, 0x0890_0203));
     assert!(!amd_speculation_policy(0).fill_rsb);
     assert!(amd_speculation_policy(AMD_IBPB).fill_rsb);
     assert!(amd_speculation_policy(AMD_IBPB | AMD_IBPB_RET).ibpb);

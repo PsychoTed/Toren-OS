@@ -17,7 +17,7 @@ REGISTER = re.compile(r"%(?:[xyz]mm\d+|mm[0-7]|st(?:\(\d\))?|k[0-7])\b")
 # x87 without a register operand (loads, stores, control) and whole-state instructions.
 MNEMONIC = re.compile(r"^(?:f[a-z0-9]+|emms|(?:v?ld|v?st)mxcsr|vzero\w+|xsave\w*|xrstor\w*)$")
 # Whole-state moves in arch::fpu: the thread switch itself.
-ALLOWED = {"fninit", "fxsave64", "fxrstor64"}
+ALLOWED = {"fninit", "fxsave64", "fxrstor64", "xsave64", "xsaveopt64", "xrstor64"}
 # Self-tests only: it checks that a guest leaves these registers alone.
 TEST = "kernel::virtual_guest::tests::run_once"
 

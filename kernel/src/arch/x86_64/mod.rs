@@ -62,7 +62,13 @@ pub fn init_late(acpi: &crate::acpi::Info, trace: bool, skip_ps2: bool) {
     gdt::init_cpu(0, entry, ist);
     isolation::init_cpu(entry);
     idt::use_ist();
-    user::init_cpu();
+    // The first CPU decides, so it always agrees.
+    let _ = user::init_cpu(true);
+    crate::println!("Boot: {}", match cpu::vector_state() {
+        cpu::VectorState::On { .. } => "programs may use AVX",
+        cpu::VectorState::Missing => "the processor has no AVX",
+        cpu::VectorState::Leaks => "AVX is off: this processor leaks its registers until its firmware is updated",
+    });
     irq::install();
     apic::init(acpi, trace);
     if skip_ps2 {

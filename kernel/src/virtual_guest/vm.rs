@@ -789,7 +789,8 @@ impl Vm {
             // The guest is another process, and one that nobody trusts.
             smp::switch_user_domain(1 << 63 | self.id(), true);
             cpu::flush_before_guest();
-            cpu.host_fpu.save();
+            // They were loaded from the thread, not from here.
+            cpu.host_fpu.save_any();
             cpu.fpu.load();
             let result = self.turns(cpu, answer);
             cpu.fpu.save();

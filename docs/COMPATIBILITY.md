@@ -600,7 +600,7 @@ Known differences from Linux:
 * Another program that runs always counts as sleeping, with one thread. Its `task` has only the first
   one. There is no `environ`, `cwd` or `limits`.
 * A program can list its own `fd` only, and read its own `maps` only (the others are empty). `maps` has no names of files.
-* `cpuinfo` lists the common features of the processor, without AVX, which Toren does not switch on.
+* `cpuinfo` lists the common features of the processor, and those that need AVX only where programs can use it (ARCHITECTURE.md).
 * `exe` still has the old path when the program's file was renamed or removed.
 
 ### Watching files
@@ -701,7 +701,7 @@ a call is missing (`ENOSYS`) usually try an older one, as the C library does for
 None of these is only for Linux; [API.md](API.md) lists most of them for native programs too.
 
 1. **Floating point and SSE in user mode**: *done (ABI 0.45, DOS-233)*, for all programs, with the state saved
-   eagerly per thread because of CVE-2018-3665. AVX is off, and `cpuid` says so through `OSXSAVE`.
+   eagerly per thread because of CVE-2018-3665. AVX too since ABI `avx`; where it is off, `cpuid` says so through `OSXSAVE`.
    A new Toren thread starts with initial registers, while a Linux `clone` or `fork` child inherits its
    parent's: the library has to copy them itself (`fxsave64` in the parent, `fxrstor64` in the child).
 2. **User-space ASLR** ([#637](https://github.com/PsychoTed/Toren-OS/issues/637)): *done (ABI 0.43)*. The

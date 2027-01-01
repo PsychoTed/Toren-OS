@@ -1,0 +1,1 @@
+Programs can use AVX, AVX2, FMA and F16C where the processor has them and keeps their registers private: `OSXSAVE` in `cpuid`, `xgetbv` and the registers of each thread (docs/ABI.md, "Startup and faults (x86_64)").
