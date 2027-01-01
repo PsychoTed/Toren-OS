@@ -71,7 +71,7 @@ def main():
     out, iso, images = (Path(a) for a in sys.argv[1:4])
     qemu = sys.argv[4:]
     config = hand.menu(iso, out)
-    names = [line[1:].strip() for line in config.splitlines() if line.startswith("/")]
+    names = hand.entries(config)
     first, target, third = disks = [out / f"{name}.raw" for name in ("games", "target", "photos")]
     games(first, images)
     photos(third, images)

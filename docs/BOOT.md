@@ -285,7 +285,7 @@ other cores and taken ownership of the console.
 
 ### Diagnosing an x86 boot stall
 
-The Limine menu includes **boot trace**, **boot trace, PCI off** and
+The folder **More** in the start menu has **boot trace**, **boot trace, PCI off** and
 **boot trace, BSP only**. These entries boot the built-in console without
 loading the optional user program modules. Use the full trace first and
 record the last line, then try the relevant bypass independently.
@@ -331,8 +331,8 @@ when PS/2 is disabled.
 
 ### USB keyboard boot probe
 
-On x86, choose **Toren OS (USB keyboard test)** with the USB receiver
-connected before power-on. When Toren displays **press and release a key
+On x86, put `usb-keyboard-probe` last on the `cmdline` line of **Toren OS (boot trace)** (E in the start
+menu edits an entry for one start, F10 starts it), with the USB receiver connected before power-on. When Toren displays **press and release a key
 now**, use the keyboard during the ten-second window. **USB probe:
 keyboard input confirmed** verifies a boot keyboard report through the
 first enumerated xHCI controller. The probe prints device and endpoint

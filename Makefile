@@ -227,7 +227,7 @@ esp-image: kernel user driver-vm-guest x-server $(LIMINE_DIR) $(if $(SECURE_BOOT
 	python3 -I tests/check-kernel-stack.py $(KERNEL)
 	rm -rf $(SLOT) && mkdir -p $(SLOT)/EFI/BOOT $(SLOT)/boot/limine $(SLOT)/boot/user $(if $(DRIVER_VM)$(X11),$(SLOT)/licenses)
 	cp $(LIMINE_DIR)/BOOTX64.EFI $(SLOT)/EFI/BOOT/BOOTX64.EFI
-	awk '/^\//{ skip = ($$0 ~ /^\/(Install|Update|Set up|Start) /) } !skip' "$(LIMINE_CONFIG)" | $(wallpaper_config) | $(apps_config) | $(boot_conf_config) | $(quiet_config) > build/limine-disk.conf
+	awk '/^\/[^\/]/{ skip = ($$0 == "/Install or update") } !skip' "$(LIMINE_CONFIG)" | $(wallpaper_config) | $(apps_config) | $(boot_conf_config) | $(quiet_config) > build/limine-disk.conf
 	cp build/limine-disk.conf $(SLOT)/boot/limine/limine.conf
 	rm -rf $(PACKED)
 	tools/strip-programs.sh $(PACKED) $(SYMBOLS) $(KERNEL)

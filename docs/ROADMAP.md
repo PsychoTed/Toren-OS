@@ -150,6 +150,19 @@ real-time work from ADR-0018 (scheduling classes, priority inheritance,
 affinity, locked memory). ADR-0018 wanted that before audio. Sound came first, with one part of it: the kernel gives the
 threads of sound priority, with a limit. The rest is needed for the 64 samples of 0.11.
 
+### Decided, but later
+
+John, 2027-01-01: drivers and performance come first. These stay open until then, each in its issue.
+
+* **One well-thought-out library for the apps** instead of a copy of the toolkit and the font in each, or a solution per app
+  ([#920](https://github.com/PsychoTed/Toren-OS/issues/920)).
+* **Less writing in TFS:** small commits must not rewrite more than they have to. SSDs wear, and on ARM Toren may run from an SD
+  card. The design and its crash tests come before the change ([#272](https://github.com/PsychoTed/Toren-OS/issues/272)).
+* **Own themes:** colours, and a background that is one colour or a picture, in one controlled format, with names and a graphical
+  editor. One design for both issues ([#694](https://github.com/PsychoTed/Toren-OS/issues/694),
+  [#695](https://github.com/PsychoTed/Toren-OS/issues/695)).
+* **Choosing the screen's real mode** with a restart and a safe way back ([#953](https://github.com/PsychoTed/Toren-OS/issues/953)).
+
 ## Parallel tracks (outside the kernel, can be done at any time)
 
 |Track|Content|Requirement before use in the kernel track|

@@ -521,9 +521,16 @@ mod target {
     }
 
     /// The Argon2id cost of the new password slot: the most this computer may spend
-    /// (`argon2-kib`, half its free memory), at most TFS's default of 1 GiB.
+    /// (`argon2-kib`, half its free memory), at most TFS's default of 1 GiB. A USB disk or stick is moved to other computers,
+    /// perhaps with less memory, which could not check a dearer password at all.
     fn argon2_params() -> Option<Argon2Params> {
-        service::password_params(ARGON2_KIB.load(core::sync::atomic::Ordering::Acquire))
+        let budget = ARGON2_KIB.load(core::sync::atomic::Ordering::Acquire);
+        let moved = USB_DISK.load(core::sync::atomic::Ordering::Acquire);
+        service::password_params(if moved {
+            budget.min(service::PORTABLE_KIB)
+        } else {
+            budget
+        })
     }
 
     fn install(block: Handle, expected: &str, typed: &str) -> u32 {
