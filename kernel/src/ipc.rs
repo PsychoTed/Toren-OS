@@ -667,6 +667,16 @@ impl Notification {
         self.waiters.lock().wake_one();
     }
 
+    /// The current thread waits no more. It may have been woken for bits that came after the ones it leaves with, or that it
+    /// never took: whoever still waits has to hear of them.
+    fn leave(&self) {
+        let mut w = self.waiters.lock();
+        w.remove_current();
+        if self.word.load(Ordering::Acquire) != 0 {
+            w.wake_one();
+        }
+    }
+
     /// Whether any of `bits` waits to be picked up.
     pub(crate) fn has(&self, bits: u64) -> bool {
         self.word.load(Ordering::Acquire) & bits != 0
@@ -741,13 +751,7 @@ pub fn wait(t: &Table, h: u32, deadline: Deadline, killed: &dyn Fn() -> bool) ->
         }
         crate::sched::block(deadline.until);
     };
-    let mut w = n.waiters.lock();
-    w.remove_current();
-    // This thread may have been woken for bits that came after the ones it leaves with, or that it
-    // never took: whoever still waits has to hear of them.
-    if n.word.load(Ordering::Acquire) != 0 {
-        w.wake_one();
-    }
+    n.leave();
     result
 }
 
@@ -770,6 +774,7 @@ pub fn test_notify_one() -> bool {
     let threads = crate::sched::list().len();
     let Some(t) = Table::new().ok().and_then(|t| TryArc::new(t).ok()) else { return false };
     let Some(n) = Notification::create() else { return false };
+    let own = n.clone();
     let Ok(h) = t.insert_root(Object::Notification(n), SEND | RECEIVE, 0) else { return false };
     let mut ok = true;
     let mut add = |hasty: bool| {
@@ -800,6 +805,19 @@ pub fn test_notify_one() -> bool {
     let before = NOTHING_LEFT.load(Ordering::Relaxed);
     let patient = send(SIGNALS);
     let in_vain = NOTHING_LEFT.load(Ordering::Relaxed) - before;
+    // This thread is among those that wait. Once the others have been woken it has waited the longest, is woken, and leaves
+    // without having looked. Then one of the others must take the signal.
+    own.waiters.lock().add_current();
+    let passed_on = send(PATIENT) && {
+        let want = TAKEN.load(Ordering::SeqCst) + 1;
+        own.raise(1);
+        own.leave();
+        let until = after_ms(2000);
+        while TAKEN.load(Ordering::SeqCst) < want && !until.passed() {
+            crate::sched::yield_now();
+        }
+        TAKEN.load(Ordering::SeqCst) >= want
+    };
     (0..HASTY).for_each(|_| add(true));
     let hasty = send(SIGNALS);
     STOP.store(1, Ordering::SeqCst);
@@ -810,9 +828,9 @@ pub fn test_notify_one() -> bool {
     }
     let gone = crate::sched::wait_threads(threads, 1000);
     // With all of them woken each time it was about five for each signal.
-    let good = ok && patient && hasty && gone && in_vain < SIGNALS / 4;
+    let good = ok && patient && passed_on && hasty && gone && in_vain < SIGNALS / 4;
     if !good {
-        crate::test::line(format_args!("notify_one patient={patient} hasty={hasty} in_vain={in_vain} gone={gone}"));
+        crate::test::line(format_args!("notify_one patient={patient} passed_on={passed_on} hasty={hasty} in_vain={in_vain} gone={gone}"));
     }
     good
 }
