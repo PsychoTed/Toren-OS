@@ -602,9 +602,7 @@ mod native {
                 installed: &self.dock_installed,
                 order: windows.order(),
             };
-            of.next(front, |slot| {
-                windows.has_window(slot) && !windows.is_dialog(slot)
-            })
+            of.next(front, |slot| windows.is_listed(slot))
         }
 
         /// Each entry of the dock, and where to click it.
@@ -624,7 +622,7 @@ mod native {
                 installed: &self.dock_installed,
                 order: windows.order(),
             };
-            windows.has_window(other) && !windows.is_dialog(other) && of.alike(slot, other)
+            windows.is_listed(other) && of.alike(slot, other)
         }
 
         /// The menu has another list of installed programs, which entries name by their places in it.
@@ -651,7 +649,7 @@ mod native {
         pub fn sync_dock(&mut self, windows: &Windows, installed: &[u16]) -> Option<Rect> {
             // A modal dialog has no entry of its own: it belongs to its
             // parent's (ADR-0037), and never minimizes on its own.
-            let listed = |slot| windows.has_window(slot) && !windows.is_dialog(slot);
+            let listed = |slot| windows.is_listed(slot);
             // Without the menu there are no installed ones.
             let pins = dock::Pinned {
                 own: if self.pinned {

@@ -357,7 +357,7 @@ fn configure_rejects_unknown_state_and_padding() {
     };
     let length = message.encode(&mut bytes).unwrap();
     assert_eq!(&bytes[32..40], &11u64.to_le_bytes());
-    for (offset, invalid_byte) in [(40, 4), (44, 1)] {
+    for (offset, invalid_byte) in [(40, 5), (44, 1)] {
         let mut invalid = bytes;
         invalid[offset] = invalid_byte;
         assert_eq!(

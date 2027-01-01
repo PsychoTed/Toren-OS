@@ -1,6 +1,6 @@
 # GUI control protocol
 
-Protocol 2, version 25, with the 16-byte little-endian IPC header. Length counts
+Protocol 2, version 26, with the 16-byte little-endian IPC header. Length counts
 bytes after the header. Flags and padding are zero. The first eight payload
 bytes carry the connection generation.
 
@@ -65,7 +65,7 @@ tracked in [GUI-034](https://github.com/PsychoTed/Toren-OS/issues/156).
 
 Version 4 adds the close messages, each with 16 bytes of fields following the
 common generation word. Configure carries a serial and state (Normal 0,
-Maximized 1, Fullscreen 2, Tiled 3). The startup Configure uses serial zero.
+Maximized 1, Fullscreen 2, Tiled 3, Desktop 4). The startup Configure uses serial zero.
 Submit uses zero for a normal frame or the configure serial for an
 acknowledgment. A zero-sized damage rectangle requires a nonzero serial.
 Only the compositor can decide whether the serial and buffer identify a
@@ -264,8 +264,8 @@ already has the right size, and again later. The compositor answers
 SizeRequested (33), clamps the wish to the limits and the work area, and
 multiplies by the output scale; the size itself arrives in a Configure.
 Once the user has resized a window, a later wish does not move it.
-RequestState (32) asks for Normal, Maximized or Fullscreen (never Tiled,
-which is the compositor's layout) on a configured window. StateRequested
+RequestState (32) asks for Normal, Maximized or Fullscreen (never Tiled or
+Desktop, which are the compositor's layout) on a configured window. StateRequested
 (34) means a Configure with the new state follows; Rejected with
 NotAllowed (8) means the state is not allowed now, for example fullscreen
 without a user action. The current compositor records the wish and grants
@@ -305,7 +305,7 @@ for exactly the chosen object.
 | 52 | Client to compositor | System | as 35 (protocol 19) |
 | 55 | Client to compositor | StartFile | as 51 (protocol 21) |
 | 56 | Client to compositor | OpenWith | as 51 (protocol 23) |
-| 57 | Client to compositor | ShowFolder | as 35, name = a folder in Downloads (protocol 24) |
+| 57 | Client to compositor | ShowFolder | as 35, name = a folder in Downloads (protocol 24), or Files' path below the home, at most 319 bytes (protocol 26) |
 | 58 | Client to compositor | ShowRights | as 35, no name (protocol 25) |
 | 39 | Compositor to client | PickStarted | serial u64 (nonzero) |
 | 40 | Compositor to client | FileChosen | serial u64, kind u32 (File 0, Folder 1), name length u32, then the name; one capability in IPC slot zero |
@@ -373,6 +373,12 @@ ShowFolder (op 57, version 24, ADR-0065) is for installed Linux apps alone, when
 clicks "show in folder": Files opens with the app's own folder in Downloads. It needs a key or a
 button press in the last second, and one press opens one folder. The name can only be that of a
 folder in Downloads, and the app gets nothing of what Files shows.
+
+Version 26 (ADR-0080) adds the window state Desktop: the window is the desktop itself, below all others and without a
+frame. The first Configure carries it, and no client can ask for it. In this state alone the fourth byte of a pixel
+counts: it says how much the pixel covers, 0 to 255, and the colours are premultiplied with it. An app that has the
+home, which is Files, may give ShowFolder a path below the home. The name of a Home and of the folder that answers it can
+be such a path too, with the place in front (`home:Desktop/Letters`).
 
 ShowRights (op 58, version 25, ADR-0065) is for Toren's Settings app alone: the powerbox opens the
 list of what every app may do. The same rule about a key or a button press holds, and Settings

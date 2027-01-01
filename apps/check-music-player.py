@@ -66,12 +66,12 @@ def fill_home(toren):
 
 
 def pick(toren, down):
-    """Open the dialog with Ctrl+O and pick the entry `down` rows from the first."""
+    """Open the dialog with Ctrl+O and pick the entry `down` rows after the first, the folder Desktop."""
     mark = len(toren.transcript)
     toren.key("ctrl", "o")
     wait_text(toren, mark, DIALOG)
     time.sleep(DIALOG_DELAY)
-    for _ in range(down):
+    for _ in range(down + 1):
         toren.key("down")
     toren.key("ret")
 
@@ -114,10 +114,11 @@ def play(toren):
     toren.wait_for("Status", "“aab.mp3” is not a WAV or MP3 file.")
     print("Music: a file that is no sound says so")
 
-    # The first row of the list has the keyboard.
+    # The row after the folder Desktop.
     toren.launch("files")
     toren.wait(lambda nodes: any(n.name.startswith("aaa.mp3") for n in nodes))
     toren.key("home")
+    toren.key("down")
     toren.key("ret")
     toren.app = "music-player"
     toren.wait_for("Window", "aaa.mp3")

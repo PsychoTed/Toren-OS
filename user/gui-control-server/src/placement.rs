@@ -191,6 +191,8 @@ pub struct Placement {
     /// The height of each window's title bar: 0 for an app that draws its
     /// own (ADR-0070), which has its buttons and moves the window by request.
     bars: Slots<u32>,
+    /// The window that is the desktop itself (ADR-0080): always below all others, and as large as the work area.
+    desk: Option<usize>,
 }
 
 /// How the windows were, to repaint what is different later ([`Placement::mark`]).
@@ -243,6 +245,7 @@ impl Placement {
             modal: Slots::new(),
             dialogs: Slots::new(),
             bars: Slots::new(),
+            desk: None,
         };
         layout.make_room(count.max(FIRST_ROOM)).ok()?;
         Some(layout)
@@ -269,7 +272,54 @@ impl Placement {
         }
         let new = self.order.len() - old;
         self.order.rotate_right(new);
+        self.sink_desk();
         Ok(())
+    }
+
+    /// Make the window in `slot`, which is not open yet, the desktop itself.
+    pub fn set_desk(&mut self, slot: usize) {
+        if slot < self.count() && self.windows[slot].is_none() {
+            self.desk = Some(slot);
+            self.bars[slot] = 0;
+            self.limits[slot] = Limits::fixed(self.desk_frame().extent);
+            self.sink_desk();
+        }
+    }
+
+    pub fn is_desk(&self, slot: usize) -> bool {
+        self.desk == Some(slot)
+    }
+
+    /// The window is one of those that the dock shows, and that the user goes through.
+    pub fn is_listed(&self, slot: usize) -> bool {
+        self.has_window(slot) && !self.dialogs[slot] && !self.is_desk(slot)
+    }
+
+    /// The area between the component rows.
+    fn desk_frame(&self) -> Frame {
+        Frame {
+            origin: Point(0, TOP_ROW),
+            extent: Point(self.size.0, self.work_bottom() - TOP_ROW),
+        }
+    }
+
+    fn sink_desk(&mut self) {
+        let place = |&id: &usize| self.desk == Some(id);
+        if let Some(at) = self.order.iter().position(place) {
+            self.order[..=at].rotate_right(1);
+        }
+    }
+
+    /// A press of another button than the left on the desktop, which gives it the focus. Tells whether it had not.
+    pub fn press_desk(&mut self) -> bool {
+        let Some(desk) = self.hit().filter(|&slot| self.is_desk(slot)) else {
+            return false;
+        };
+        if self.focus == Some(desk) || self.drag.is_some() || self.resizing.is_some() {
+            return false;
+        }
+        self.raise(desk);
+        true
     }
 
     /// How many windows there are places for.
@@ -412,6 +462,14 @@ impl Placement {
         self.default = Limits::fixed(Point(WIDTH, HEIGHT));
         self.launcher_default();
         for slot in 0..self.count() {
+            if self.is_desk(slot) {
+                let frame = self.desk_frame();
+                self.limits[slot] = Limits::fixed(frame.extent);
+                if let Some(window) = &mut self.windows[slot] {
+                    (window.origin, window.pending) = (frame.origin, None);
+                }
+                continue;
+            }
             let limits =
                 self.specs[slot].map_or(self.default, |spec| self.fit_below(spec, self.bar(slot)));
             let Some(mut window) = self.windows[slot] else {
@@ -465,6 +523,7 @@ impl Placement {
                 WindowState::Maximized => Some(self.maximized_frame(slot)),
                 WindowState::Fullscreen => self.full_frame(slot),
                 WindowState::Tiled => self.half(slot, side),
+                WindowState::Desktop => None,
             }
             .filter(|frame| fits(frame.extent));
             let frame = filled.unwrap_or(normal);
@@ -480,6 +539,9 @@ impl Placement {
 
     /// Record what an app wishes for its window.
     pub fn wish(&mut self, slot: usize, spec: SizeSpec) {
+        if self.is_desk(slot) {
+            return;
+        }
         self.specs[slot] = Some(spec);
         // A window on the screen keeps the title bar it opened with.
         if self.windows[slot].is_none() {
@@ -569,7 +631,7 @@ impl Placement {
             WindowState::Maximized => self.maximized_frame(slot),
             WindowState::Fullscreen => self.full_frame(slot)?,
             // A tiled window has a side: see half_frame.
-            WindowState::Tiled => return None,
+            WindowState::Tiled | WindowState::Desktop => return None,
         };
         fits(frame.extent).then_some(frame)
     }
@@ -750,11 +812,6 @@ impl Placement {
         1 + u32::from(self.maximizable(slot))
     }
 
-    /// Whether the window is a modal dialog for another window.
-    pub fn is_dialog(&self, slot: usize) -> bool {
-        self.dialogs[slot]
-    }
-
     /// The window the dock shows as focused: a dialog's parent.
     pub fn dock_focus(&self) -> Option<usize> {
         self.focus.map(|slot| self.modal[slot].unwrap_or(slot))
@@ -766,8 +823,19 @@ impl Placement {
     }
 
     pub fn open(&mut self, slot: usize) {
-        if self.windows[slot].is_none() {
-            let offset = 16 + cascade(slot);
+        if self.is_desk(slot) {
+            let origin = self.desk_frame().origin;
+            self.windows[slot].get_or_insert(Window {
+                origin,
+                minimized: false,
+                state: WindowState::Desktop,
+                restore: None,
+                pending: None,
+            });
+        } else if self.windows[slot].is_none() {
+            // As if the desktop itself were not among them.
+            let before = usize::from(self.desk.is_some_and(|desk| desk < slot));
+            let offset = 16 + cascade(slot - before);
             // A dialog opens centred over its parent's content.
             let over = self.modal[slot].and_then(|parent| {
                 let Point(x, y) = self.origin(parent)?;
@@ -801,7 +869,11 @@ impl Placement {
             return;
         }
         self.open(slot);
-        let place = self.focus.and_then(|focus| {
+        if self.is_desk(slot) {
+            return;
+        }
+        let beside_it = self.focus.filter(|&focus| !self.is_desk(focus));
+        let place = beside_it.and_then(|focus| {
             let Point(x, y) = self.origin(focus)?;
             let right = if beside {
                 self.extent(focus).0 + BESIDE
@@ -860,6 +932,7 @@ impl Placement {
     }
 
     pub fn remove(&mut self, slot: usize) {
+        self.desk.take_if(|desk| *desk == slot);
         self.windows[slot] = None;
         self.dialogs[slot] = false;
         // A closed dialog gives the focus back to its parent.
@@ -923,7 +996,7 @@ impl Placement {
         let count = self.count();
         if let Some(slot) = (start..start + count)
             .map(|slot| slot % count)
-            .find(|&slot| self.windows[slot].is_some())
+            .find(|&slot| self.windows[slot].is_some() && !self.is_desk(slot))
         {
             self.focus_window(slot);
         }
@@ -1079,7 +1152,7 @@ impl Placement {
     /// Minimize the window that has the focus. One with an open dialog stays
     /// up: the dialog would float over nothing.
     pub fn minimize(&mut self, slot: usize) {
-        if self.focus != Some(slot) || self.dialog_of(slot).is_some() {
+        if self.focus != Some(slot) || self.is_desk(slot) || self.dialog_of(slot).is_some() {
             return;
         }
         if let Some(window) = &mut self.windows[slot]
@@ -1382,6 +1455,9 @@ impl Placement {
     }
 
     fn bring_up(&mut self, slot: usize) {
+        if self.is_desk(slot) {
+            return;
+        }
         if let Some(index) = self.order.iter().position(|&id| id == slot)
             && index + 1 != self.order.len()
         {
@@ -1432,6 +1508,57 @@ mod tests {
             seen.insert(desktop.focus());
         }
         assert_eq!(seen.len(), 93);
+    }
+
+    #[test]
+    fn the_desktop_itself_stays_below_all_windows_and_as_large_as_their_room() {
+        let mut desktop = Placement::new(1280, 800, 1).unwrap();
+        desktop.open(3);
+        desktop.focus_window(3);
+        desktop.set_desk(5);
+        desktop.open_unfocused(5, 0, false);
+        assert_eq!((desktop.order()[0], desktop.focus()), (5, Some(3)));
+        assert!(desktop.is_desk(5) && !desktop.is_listed(5) && desktop.is_listed(3));
+        let before = desktop.extent(5);
+        // The focus brings it no higher, and nothing else takes it away.
+        desktop.focus_window(5);
+        assert_eq!((desktop.order()[0], desktop.focus()), (5, Some(5)));
+        desktop.minimize(5);
+        assert!(!desktop.minimized(5));
+        assert!(
+            !desktop.maximizable(5) && desktop.state_frame(5, WindowState::Maximized).is_none()
+        );
+        assert_eq!(desktop.extent(5), before);
+        desktop.open(4);
+        desktop.make_room(20).unwrap();
+        // They open where they would without it.
+        desktop.open(6);
+        desktop.open(1);
+        let Point(x, y) = desktop.origin(4).unwrap();
+        assert_eq!(desktop.origin(6), Some(Point(x + 24, y + 24)));
+        assert_eq!(desktop.origin(1), Some(Point(40, 80)));
+        desktop.remove(6);
+        desktop.remove(1);
+        assert_eq!(desktop.order()[0], 5);
+        // The right button beside the windows gives it the focus, once, and over a window does not.
+        desktop.focus_window(4);
+        desktop.cursor = Point(1270, 700);
+        assert!(desktop.press_desk() && !desktop.press_desk());
+        assert_eq!((desktop.order()[0], desktop.focus()), (5, Some(5)));
+        desktop.focus_window(4);
+        let Point(x, y) = desktop.origin(4).unwrap();
+        desktop.cursor = Point(x + 50, y + 60);
+        assert!(!desktop.press_desk());
+        // Alt+Tab goes past it, and closing the windows leaves it.
+        for _ in 0..4 {
+            desktop.switch_window();
+            assert_ne!(desktop.focus(), Some(5));
+        }
+        desktop.remove(3);
+        desktop.remove(4);
+        assert_ne!(desktop.focus(), Some(5));
+        desktop.remove(5);
+        assert!(!desktop.is_desk(5));
     }
 
     #[test]
@@ -1502,7 +1629,7 @@ mod tests {
         // Only a close button, no state changes, and the parent keeps the
         // dock focus and cannot minimize under its dialog.
         assert_eq!(desktop.buttons(2), 1);
-        assert!(desktop.is_dialog(2) && !desktop.is_dialog(0) && !desktop.is_dialog(1));
+        assert!(desktop.dialogs[2] && !desktop.dialogs[0] && !desktop.dialogs[1]);
         assert!(!desktop.maximizable(2));
         assert_eq!(desktop.state_frame(2, WindowState::Maximized), None);
         assert_eq!(desktop.state_frame(2, WindowState::Fullscreen), None);
@@ -1512,10 +1639,10 @@ mod tests {
         desktop.remove(2);
         assert_eq!(desktop.focus(), Some(0));
         assert_eq!(desktop.dialog_of(0), None);
-        assert!(!desktop.is_dialog(2));
+        assert!(!desktop.dialogs[2]);
         // A dialog for a client without a window is still a dialog.
         desktop.set_modal(3, Some(99));
-        assert!(desktop.is_dialog(3));
+        assert!(desktop.dialogs[3]);
         assert_eq!(desktop.buttons(3), 1);
         desktop.focus_window(0);
         assert_eq!(desktop.focus(), Some(0));

@@ -515,7 +515,7 @@ impl Surface {
             .take(part.height as usize)
         {
             for pixel in &mut row[left..right] {
-                *pixel = crate::bgr0(*pixel);
+                *pixel = crate::bgra(*pixel);
             }
         }
         Ok(Some(part))
@@ -536,6 +536,7 @@ fn window_state(state: WindowState) -> toren_gui::WindowState {
         WindowState::Maximized => toren_gui::WindowState::Maximized,
         WindowState::Fullscreen => toren_gui::WindowState::Fullscreen,
         WindowState::Tiled => toren_gui::WindowState::Tiled,
+        WindowState::Desktop => toren_gui::WindowState::Desktop,
     }
 }
 
@@ -794,7 +795,7 @@ fn run_window<A: App>(
         {
             busy = true;
             let request = picks::request(&wanted);
-            if wanted.in_app || wanted.start || wanted.choose || wanted.rights {
+            if wanted.in_app || wanted.start || wanted.choose || wanted.show || wanted.rights {
                 ui.set_opened_in_app(match request {
                     Some((request, _)) => {
                         let texts = picks::texts(&wanted, "");
@@ -918,7 +919,7 @@ fn run_window<A: App>(
 /// name as a Rust string literal, bounds in logical pixels relative to the
 /// window's content, flags any of ` focused`, ` selected`, ` disabled`,
 /// ` checked`
-/// (`apps/toren_qemu.py` parses it).
+/// (`apps/toren_qemu.py` parses it). The desktop itself is called `desktop`, as Files may have windows too.
 #[cfg(feature = "test-trace")]
 fn trace<A: App>(ui: &Ui<A>, state: &mut State) {
     use core::fmt::Write;
@@ -946,7 +947,11 @@ fn trace<A: App>(ui: &Ui<A>, state: &mut State) {
         // One write per line: in pieces, another process's output could land
         // inside the line and hide it from the tests. (`debug_write` still
         // splits a line over the kernel's 4096-byte limit.)
-        let whole = alloc::format!("{}: semantics{line}\n", state.program);
+        let program = match ui.is_desktop() {
+            true => "desktop",
+            false => state.program,
+        };
+        let whole = alloc::format!("{program}: semantics{line}\n");
         let _ = libtoren::debug_write(&whole);
         state.traced = line;
     }

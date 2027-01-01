@@ -8,6 +8,7 @@ use toren_gui::app::{Canvas, EntryKind, Role, canvas, path};
 pub enum Icon {
     Entry(EntryKind),
     Home,
+    Desktop,
     Documents,
     Pictures,
     Downloads,
@@ -75,6 +76,10 @@ pub fn icon<M>(icon: Icon, role: Role) -> Canvas<M> {
                 LINE,
                 role,
             ),
+        Icon::Desktop => c
+            .stroke_rect(3.0, 4.5, 18.0, 12.0, LINE, role)
+            .line(12.0, 17.0, 12.0, 20.0, LINE, role)
+            .line(8.0, 20.0, 16.0, 20.0, LINE, role),
         Icon::Pictures => c
             .stroke_rect(3.0, 4.5, 18.0, 15.0, LINE, role)
             .circle(8.5, 9.5, 1.8, role)

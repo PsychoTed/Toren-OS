@@ -19,7 +19,7 @@ pub mod toolkit;
 use libtoren::wire::{DecodeError, HEADER_SIZE, Packet, header};
 
 pub const PROTOCOL: u16 = 2;
-pub const VERSION: u16 = 25;
+pub const VERSION: u16 = 26;
 /// The largest message in either direction: a pick request (three words,
 /// a name, a filter label and an extension list).
 pub const MAX_ENCODED: usize = HEADER_SIZE
@@ -114,6 +114,10 @@ pub enum WindowState {
     Maximized = 1,
     Fullscreen = 2,
     Tiled = 3,
+    /// The desktop itself, below all windows and without a frame. The compositor gives it to the one program
+    /// that it started for that, and the fourth byte of that window's pixels is how much of the background
+    /// they cover (premultiplied).
+    Desktop = 4,
 }
 
 /// What an app with a title bar of its own asks for, in answer to user input.
@@ -1117,13 +1121,14 @@ fn window_state(word: u64) -> Result<WindowState, DecodeError> {
         1 => WindowState::Maximized,
         2 => WindowState::Fullscreen,
         3 => WindowState::Tiled,
+        4 => WindowState::Desktop,
         _ => return Err(DecodeError::Value),
     })
 }
 
-/// Tiling is the compositor's layout; an app can ask only for the others.
+/// Tiling is the compositor's layout, and the desktop is the compositor's choice; an app can ask only for the others.
 fn requestable(state: WindowState) -> bool {
-    state != WindowState::Tiled
+    !matches!(state, WindowState::Tiled | WindowState::Desktop)
 }
 
 fn valid_key(code: u16, pressed: bool) -> bool {
