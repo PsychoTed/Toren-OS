@@ -166,6 +166,6 @@ apps-open = Noch { $n } Min. entsperrt. Änderungen hier können eine App besch�
 apps-copy-first = Kopieren Sie „{ $name }“ zuerst in einen eigenen Ordner, und öffnen Sie es dort.
 apps-empty = Noch hat keine App etwas gespeichert.
 
-# The desktop itself, which Files draws (ADR-0080).
+# The desktop itself, which Files draws (ADR-0081).
 desktop-contents = Der Schreibtisch
 more-entries = { $n } weitere…

@@ -2,18 +2,19 @@
 //! What the library needs from the system, with Toren's system calls.
 
 use super::heap::{MAP_ON_DEMAND, MAP_WRITE};
+use super::later::{Jobs, Step};
 use super::link::{Link, Shared};
 use super::network::Net;
 use super::threads::Threads;
 use super::{COUNTS_PAGES, PAGE, SHARED, fail};
 use crate::app;
-use crate::files::Service;
 use crate::files::told::Counts;
+use crate::files::{self, Service};
 use crate::pages::{FilePages, Pages, State};
 use crate::protocol::{
     self, COUNTS, ERR_GRANTS_FULL, ERR_MALFORMED, FAILURE, MAP_IF_WRITTEN, MAP_OR_COPY,
     MAPPED_BYTES, PICKED_FILE, SHARED_PAGES, TREE_COUNTS, TREE_DOOR, TREE_MAP, TREE_PAGES,
-    TREE_PICKS, TREE_READ_SHARED, TREE_WRITE_SHARED,
+    TREE_PICKS, TREE_READ, TREE_READ_SHARED, TREE_SYNC, TREE_WRITE, TREE_WRITE_SHARED,
 };
 use crate::text::{Output, for_console};
 use alloc::boxed::Box;
@@ -31,9 +32,9 @@ use linux_image::input::{Input, Mode};
 use linux_image::places::{GRANTS, MOST};
 use toren_linux::shared::{FileAccess, Member, is_in_memory};
 use toren_linux::{
-    Bases, Cards, Clock, CounterClock, Exception, ExtendedState, Host, HostError, NetError,
-    NetSocket, Network, Node, Protection, Registers, SentSocket, SharedFile, Source, Spawn, Stream,
-    Terminal, Transport, Watching,
+    Bases, Cards, Clock, CounterClock, Exception, ExtendedState, Host, HostError, Later, NetError,
+    NetSocket, NetWork, Network, Node, Protection, Registers, Remote, SentSocket, SharedFile,
+    Source, Spawn, Spot, Stream, Terminal, Transport, Watching, Work,
 };
 
 /// The most that the kernel maps in one call.
@@ -136,6 +137,8 @@ pub struct Toren {
     /// It has given up all of [`GIVEN_UP`] but [`LATER`].
     gave_up: bool,
     pub threads: Threads,
+    /// What they do without the lock.
+    pub jobs: Jobs,
     pub net: Net,
     /// When the library wants to look again ([`Host::interrupt_at`]), and whether that has changed
     /// since the threads that sleep were told.
@@ -199,6 +202,24 @@ impl FileService {
         }
     }
 
+    /// Everything that was written is on the disk when this returns. Uses no heap.
+    pub fn sync(&self) -> Result<(), HostError> {
+        // Room for a failure's code.
+        let mut bytes = [0; HEADER_SIZE + 4];
+        let size = protocol::encode(&mut bytes, TREE_SYNC, 0).map_err(|_| HostError::Io)?;
+        let mut message = Message::new(&mut bytes).map_err(host_error)?;
+        message.set_len(size).map_err(host_error)?;
+        self.0
+            .call(&mut message, Deadline::Never)
+            .map_err(host_error)?;
+        let reply = protocol::decode(message.bytes()).map_err(|_| HostError::Io)?;
+        match (reply.op, reply.payload.first_chunk()) {
+            (TREE_SYNC, _) => Ok(()),
+            (FAILURE, Some(code)) => Err(files::host_error(u32::from_le_bytes(*code))),
+            _ => Err(HostError::Io),
+        }
+    }
+
     /// A door that leads to no file yet (`TREE_DOOR`): its number, and the capability for whoever gets it.
     pub fn door(&self) -> Option<(u64, OwnedHandle)> {
         // Room for the number.
@@ -251,14 +272,8 @@ fn ask_with_key<R>(
 }
 
 impl FileService {
-    /// [`Service::write_shared`].
-    fn try_to_write_shared(
-        &self,
-        file: Node,
-        offset: u64,
-        data: &[u8],
-    ) -> Option<Result<(u64, usize), HostError>> {
-        const REQUEST: usize = 20;
+    /// New memory with a copy of `data`, for the service to read. With the lock.
+    pub fn lend(data: &[u8]) -> Option<OwnedHandle> {
         let pages = (data.len() as u64).div_ceil(PAGE);
         // A new one each time, so nobody sees more than this write.
         let memory = mem_create(pages).ok()?;
@@ -271,23 +286,34 @@ impl FileService {
         // SAFETY: just mapped, and there are no references.
         unsafe { libtoren::mem_unmap(at, pages * PAGE) }.ok()?;
         let access = rights::READ | rights::MAP;
-        let lent = memory.handle().derive(access, flags::TRANSFERABLE).ok()?;
+        memory.handle().derive(access, flags::TRANSFERABLE).ok()
+    }
+
+    /// [`Service::write_shared`], for the first `len` bytes of what was lent.
+    pub fn write_lent(
+        &self,
+        file: Node,
+        offset: u64,
+        len: usize,
+        lent: &OwnedHandle,
+    ) -> Option<Result<(u64, usize), HostError>> {
+        const REQUEST: usize = 20;
         let mut bytes = [0; HEADER_SIZE + REQUEST];
         let size = protocol::encode(&mut bytes, TREE_WRITE_SHARED, REQUEST).ok()?;
         let payload = &mut bytes[HEADER_SIZE..size];
         payload[..8].copy_from_slice(&file.to_le_bytes());
         payload[8..16].copy_from_slice(&offset.to_le_bytes());
-        payload[16..].copy_from_slice(&u32::try_from(data.len()).ok()?.to_le_bytes());
+        payload[16..].copy_from_slice(&u32::try_from(len).ok()?.to_le_bytes());
         let mut message = Message::new(&mut bytes).ok()?;
         message.set_len(size).ok()?;
         message.push_cap(lent.handle()).ok()?;
         self.0.call(&mut message, Deadline::Never).ok()?;
         let reply = protocol::decode(message.bytes()).ok()?;
         let end = reply.payload.first_chunk();
-        let len = reply.payload.get(8..).and_then(<[u8]>::first_chunk);
-        match (reply.op, end.zip(len)) {
-            (TREE_WRITE_SHARED, Some((end, len))) => {
-                let written = (u32::from_le_bytes(*len) as usize).min(data.len());
+        let written = reply.payload.get(8..).and_then(<[u8]>::first_chunk);
+        match (reply.op, end.zip(written)) {
+            (TREE_WRITE_SHARED, Some((end, written))) => {
+                let written = (u32::from_le_bytes(*written) as usize).min(len);
                 Some(Ok((u64::from_le_bytes(*end), written)))
             }
             // It has understood, and could not do it.
@@ -296,6 +322,120 @@ impl FileService {
             }
             _ => None,
         }
+    }
+
+    /// Memory of the service with at most `len` bytes of the file, for [`FileService::copy_lent`], and how many there are.
+    pub fn read_lent(&self, file: Node, offset: u64, len: usize) -> Option<(OwnedHandle, usize)> {
+        const REQUEST: usize = 20;
+        let mut bytes = [0; HEADER_SIZE + REQUEST];
+        let size = protocol::encode(&mut bytes, TREE_READ_SHARED, REQUEST).ok()?;
+        let payload = &mut bytes[HEADER_SIZE..size];
+        payload[..8].copy_from_slice(&file.to_le_bytes());
+        payload[8..16].copy_from_slice(&offset.to_le_bytes());
+        payload[16..].copy_from_slice(&u32::try_from(len).ok()?.to_le_bytes());
+        let mut message = Message::new(&mut bytes).ok()?;
+        message.set_len(size).ok()?;
+        self.0.call(&mut message, Deadline::Never).ok()?;
+        let memory = message.caps().next().map(OwnedHandle::from_received)?;
+        let reply = protocol::decode(message.bytes()).ok()?;
+        if reply.op != TREE_READ_SHARED {
+            return None;
+        }
+        let there = u32::from_le_bytes(*reply.payload.first_chunk()?) as usize;
+        (there <= len).then_some((memory, there))
+    }
+
+    /// Fill `buf` from there. `None`: the service has begun to use the memory for something else. With the lock.
+    pub fn copy_lent(memory: &OwnedHandle, buf: &mut [u8]) -> Option<()> {
+        let at = window(SHARED);
+        // SAFETY: nothing else uses this part of the window, and only one thread at a time has the lock.
+        unsafe {
+            libtoren::mem_map_object_part(memory.handle(), at, false, 0, SHARED_PAGES as u32)
+        }
+        .ok()?;
+        let whole = copy_shared(at, buf);
+        // SAFETY: just mapped, and `copy_shared` left no references.
+        unsafe { libtoren::mem_unmap(at, SHARED_PAGES * PAGE) }.ok()?;
+        whole.then_some(())
+    }
+}
+
+/// A file at its service, for a [`later::Job`](super::later::Job).
+pub struct Direct {
+    pub service: FileService,
+    /// The service's number for it.
+    pub node: Node,
+    /// Large writes go through shared memory.
+    pub shares_writes: bool,
+}
+
+impl Direct {
+    /// One request. The answer's payload is in `message`, and has the length that is returned.
+    fn ask(
+        &self,
+        op: u32,
+        parts: [&[u8]; 2],
+        message: &mut [u8; MAX_MESSAGE],
+    ) -> Result<usize, HostError> {
+        let len = 8 + parts[0].len() + parts[1].len();
+        let size = protocol::encode(message, op, len).map_err(|_| HostError::Io)?;
+        let mut room = &mut message[HEADER_SIZE..size];
+        for part in [&self.node.to_le_bytes()[..], parts[0], parts[1]] {
+            let (to, rest) = room.split_at_mut(part.len());
+            to.copy_from_slice(part);
+            room = rest;
+        }
+        let mut request = Message::new(message).map_err(host_error)?;
+        request.set_len(size).map_err(host_error)?;
+        self.service
+            .0
+            .call(&mut request, Deadline::Never)
+            .map_err(host_error)?;
+        let reply = protocol::decode(request.bytes()).map_err(|_| HostError::Io)?;
+        match (reply.op, reply.payload.first_chunk()) {
+            (answer, _) if answer == op => Ok(reply.payload.len()),
+            (FAILURE, Some(code)) => Err(files::host_error(u32::from_le_bytes(*code))),
+            _ => Err(HostError::Io),
+        }
+    }
+
+    /// Fill `buf` from `offset`. Less only at the end of the file, or before an error.
+    pub fn read(&self, offset: u64, buf: &mut [u8]) -> Result<usize, HostError> {
+        let mut message = [0; MAX_MESSAGE];
+        let mut done = 0;
+        for piece in buf.chunks_mut(MAX_MESSAGE - HEADER_SIZE) {
+            let Some(at) = offset.checked_add(done as u64) else {
+                break;
+            };
+            let len = (piece.len() as u32).to_le_bytes();
+            let n = match self.ask(TREE_READ, [&at.to_le_bytes(), &len], &mut message) {
+                Ok(n) => n,
+                Err(_) if done > 0 => break,
+                Err(e) => return Err(e),
+            };
+            let room = piece.get_mut(..n).ok_or(HostError::Io)?;
+            room.copy_from_slice(&message[HEADER_SIZE..HEADER_SIZE + n]);
+            done += n;
+            if n < piece.len() {
+                break;
+            }
+        }
+        Ok(done)
+    }
+
+    /// Returns how much was written before an error.
+    pub fn write(&self, offset: u64, data: &[u8]) -> Result<usize, HostError> {
+        let mut message = [0; MAX_MESSAGE];
+        let mut done = 0;
+        for piece in data.chunks(files::PIECE) {
+            let at = offset.saturating_add(done as u64).to_le_bytes();
+            match self.ask(TREE_WRITE, [&at, piece], &mut message) {
+                Ok(_) => done += piece.len(),
+                Err(_) if done > 0 => break,
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(done)
     }
 }
 
@@ -320,34 +460,9 @@ impl Service for FileService {
     }
 
     fn read_shared(&mut self, file: Node, offset: u64, buf: &mut [u8]) -> Option<usize> {
-        const REQUEST: usize = 20;
-        let mut bytes = [0; HEADER_SIZE + REQUEST];
-        let size = protocol::encode(&mut bytes, TREE_READ_SHARED, REQUEST).ok()?;
-        let payload = &mut bytes[HEADER_SIZE..size];
-        payload[..8].copy_from_slice(&file.to_le_bytes());
-        payload[8..16].copy_from_slice(&offset.to_le_bytes());
-        payload[16..].copy_from_slice(&u32::try_from(buf.len()).ok()?.to_le_bytes());
-        let mut message = Message::new(&mut bytes).ok()?;
-        message.set_len(size).ok()?;
-        self.0.call(&mut message, Deadline::Never).ok()?;
-        let memory = message.caps().next().map(OwnedHandle::from_received)?;
-        let reply = protocol::decode(message.bytes()).ok()?;
-        if reply.op != TREE_READ_SHARED {
-            return None;
-        }
-        let len = u32::from_le_bytes(*reply.payload.first_chunk()?) as usize;
-        let buf = buf.get_mut(..len)?;
-        let at = window(SHARED);
-        // SAFETY: nothing else uses this part of the window, and only one thread at a time uses the
-        // files.
-        unsafe {
-            libtoren::mem_map_object_part(memory.handle(), at, false, 0, SHARED_PAGES as u32)
-        }
-        .ok()?;
-        let whole = copy_shared(at, buf);
-        // SAFETY: just mapped, and `copy_shared` left no references.
-        unsafe { libtoren::mem_unmap(at, SHARED_PAGES * PAGE) }.ok()?;
-        whole.then_some(len)
+        let (memory, len) = self.read_lent(file, offset, buf.len())?;
+        Self::copy_lent(&memory, &mut buf[..len])?;
+        Some(len)
     }
 
     fn write_shared(
@@ -356,7 +471,8 @@ impl Service for FileService {
         offset: u64,
         data: &[u8],
     ) -> Option<Result<(u64, usize), HostError>> {
-        let written = self.try_to_write_shared(file, offset, data);
+        let lent = Self::lend(data);
+        let written = lent.and_then(|lent| self.write_lent(file, offset, data.len(), &lent));
         if written.is_none() {
             let _ = debug_write("linux: large writes take the slow way\n");
         }
@@ -478,6 +594,7 @@ impl Toren {
             will_lock: false,
             gave_up: false,
             threads,
+            jobs: Jobs::default(),
             net,
             deadline: u64::MAX,
             deadline_is_new: false,
@@ -573,6 +690,7 @@ impl Toren {
         let net = next(self.net.service().filter(|_| start.has_network()))?;
         self.capabilities.new_code = handle(new_code)?;
         self.capabilities.copier = handle(copier)?;
+        self.jobs.became();
         let open = self.capabilities.open;
         self.shared.became(
             handle(service)?,
@@ -778,6 +896,76 @@ impl Host for Toren {
 
     fn leave_network(&mut self) {
         self.net.leave();
+    }
+
+    fn later(&mut self, mut work: Work<'_>) -> Later<Result<usize, HostError>> {
+        if self.threads.has_one() {
+            return Later::Now;
+        }
+        let thread = self.threads.current();
+        let (node, spot, writes) = match &work {
+            Work::Read(node, spot, _) => (*node, *spot, false),
+            Work::Write(node, spot, _) => (*node, *spot, true),
+            Work::Sync => {
+                return match self.jobs.sync(thread) {
+                    Step::Now => Later::Now,
+                    Step::Busy => Later::Soon,
+                    Step::Done(done) => Later::Done(done),
+                    Step::New => match self.shared.disk_service() {
+                        Some(service) => {
+                            self.jobs.add_sync(thread, service);
+                            Later::Soon
+                        }
+                        None => Later::Now,
+                    },
+                };
+            }
+        };
+        match self.jobs.file(thread, &mut work) {
+            Step::Now => Later::Now,
+            Step::Busy => Later::Soon,
+            Step::Done((at, done)) => {
+                if let (Spot::Next(open), Ok(n)) = (spot, done) {
+                    self.shared.move_on(open, at, n);
+                }
+                Later::Done(done)
+            }
+            Step::New => match self.shared.direct(node, spot, writes) {
+                Some((file, at)) => match self.jobs.add_file(thread, &work, file, at) {
+                    true => Later::Soon,
+                    false => Later::Now,
+                },
+                None => Later::Now,
+            },
+        }
+    }
+
+    fn later_in_network(
+        &mut self,
+        mut work: NetWork<'_>,
+    ) -> Later<Result<(usize, Remote), NetError>> {
+        if self.threads.has_one() {
+            return Later::Now;
+        }
+        let thread = self.threads.current();
+        match self.jobs.network(thread, &mut work) {
+            Step::Now => Later::Now,
+            Step::Busy => Later::Soon,
+            Step::Done(done) => Later::Done(done),
+            Step::New
+                if let NetWork::Receive(socket, _) = work
+                    && self.net.is_empty(socket) == Some(true) =>
+            {
+                Later::Done(Err(NetError::Wait))
+            }
+            Step::New => match self.net.way(&work) {
+                Some(way) => {
+                    self.jobs.add_network(thread, &work, way);
+                    Later::Soon
+                }
+                None => Later::Now,
+            },
+        }
     }
 
     fn send_socket(&mut self, socket: NetSocket) -> Result<SentSocket, NetError> {
@@ -1224,6 +1412,8 @@ impl Host for Toren {
     fn end_other_threads(&mut self) {
         let all = self.shared.wake();
         self.threads.end_others(all);
+        // What the program has goes after this, and a call without it could reach something else.
+        self.jobs.wait_for_all();
     }
 
     fn interrupt_at(&mut self, deadline: u64) {
@@ -1248,6 +1438,7 @@ impl Host for Toren {
             return Err(HostError::NotSupported);
         };
         self.finish();
+        self.jobs.wait_for_all();
         self.shared.confine(files);
         self.memory = self.memory();
         // From here on the program goes on without these, or not at all.

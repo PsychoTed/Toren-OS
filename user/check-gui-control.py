@@ -2201,7 +2201,7 @@ def check_guest(args, idle, monitor, input_failure):
                                     raise ValueError(f"launch {number} did not begin")
                                 if selector.select(timeout=0.1):
                                     transcript.extend(os.read(qemu.stdout.fileno(), 4096))
-                        # Files starts first by itself, as the desktop (ADR-0080).
+                        # Files starts first by itself, as the desktop (ADR-0081).
                         delayed(1)
                         check_launch_focus(monitor, lambda number: delayed(number + 1))
                         return True

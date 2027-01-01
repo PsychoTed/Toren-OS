@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MIT OR Apache-2.0
-"""The icons on the desktop (ADR-0080): what is in the folder Desktop, with the pointer alone.
+"""The icons on the desktop (ADR-0081): what is in the folder Desktop, with the pointer alone.
 
 1. The desktop shows what is there, and what another program puts there a little later.
 2. The right button on the background makes a folder and a text document, and the one on an icon copies, pastes and deletes.

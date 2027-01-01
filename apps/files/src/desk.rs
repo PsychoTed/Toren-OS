@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! Files as the desktop itself (ADR-0080): what is in the folder Desktop, as icons over the background, with the same
+//! Files as the desktop itself (ADR-0081): what is in the folder Desktop, as icons over the background, with the same
 //! menus as in a window. Questions and answers come in a strip at the bottom.
 
 use crate::files::{Access, Files, Msg};

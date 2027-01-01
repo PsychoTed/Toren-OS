@@ -374,7 +374,7 @@ clicks "show in folder": Files opens with the app's own folder in Downloads. It 
 button press in the last second, and one press opens one folder. The name can only be that of a
 folder in Downloads, and the app gets nothing of what Files shows.
 
-Version 26 (ADR-0080) adds the window state Desktop: the window is the desktop itself, below all others and without a
+Version 26 (ADR-0081) adds the window state Desktop: the window is the desktop itself, below all others and without a
 frame. The first Configure carries it, and no client can ask for it. In this state alone the fourth byte of a pixel
 counts: it says how much the pixel covers, 0 to 255, and the colours are premultiplied with it. An app that has the
 home, which is Files, may give ShowFolder a path below the home. The name of a Home and of the folder that answers it can

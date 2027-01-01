@@ -166,6 +166,6 @@ apps-open = Déverrouillé encore { $n } min. Modifier ici peut casser une appli
 apps-copy-first = Copiez d’abord « { $name } » dans un de vos dossiers, puis ouvrez-le.
 apps-empty = Aucune application n’a encore rien enregistré.
 
-# The desktop itself, which Files draws (ADR-0080).
+# The desktop itself, which Files draws (ADR-0081).
 desktop-contents = Le bureau
 more-entries = { $n } de plus…

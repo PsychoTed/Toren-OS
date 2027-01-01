@@ -159,6 +159,6 @@ apps-open = Upplåst i { $n } min till. Ändringar här kan få en app att sluta
 apps-copy-first = Kopiera ”{ $name }” till en egen mapp först, och öppna den där.
 apps-empty = Ingen app har sparat något än.
 
-# The desktop itself, which Files draws (ADR-0080).
+# The desktop itself, which Files draws (ADR-0081).
 desktop-contents = Skrivbordet
 more-entries = { $n } till…

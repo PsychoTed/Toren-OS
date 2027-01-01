@@ -176,6 +176,6 @@ apps-open = Unlocked for { $n } more min. Changes here can break an app.
 apps-copy-first = Copy “{ $name }” to a folder of your own first, then open it.
 apps-empty = No app has saved anything yet.
 
-# The desktop itself, which Files draws (ADR-0080).
+# The desktop itself, which Files draws (ADR-0081).
 desktop-contents = The desktop
 more-entries = { $n } more…

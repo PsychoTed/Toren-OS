@@ -396,6 +396,13 @@ fn files_for_the_disk() {
     }
 }
 
+/// The disk gets full on Toren (`tests/linux_programs.py`).
+#[test]
+fn many_large_writes() {
+    let ours = compare(compile("full", Linked::Static), &[], b"");
+    assert_eq!(ours.status, Some(0));
+}
+
 /// What it does on a terminal is compared on Toren (`tests/linux_programs.py`).
 #[test]
 fn no_terminal() {
@@ -534,6 +541,14 @@ fn many_open_files() {
         let ours = compare(compile("many_files", linked), &[], b"");
         assert_eq!(ours.status, Some(0));
     }
+}
+
+#[test]
+fn threads_that_share_files() {
+    // One kind only: this takes the test host several seconds.
+    let f = Folder::new("turns");
+    let ours = compare_in(&f, &compile("turns", Linked::Static), &[], b"");
+    assert_eq!(ours.status, Some(0));
 }
 
 #[test]

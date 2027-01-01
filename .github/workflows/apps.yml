@@ -243,7 +243,7 @@ jobs:
           python3 apps/app-rights.py build/toren-x86_64.iso
           # It stands among Toren's own programs in the Apps menu, and the user can move each of them.
           python3 apps/menu-groups.py build/toren-x86_64.iso
-          # The folder Desktop as icons, which Files draws (ADR-0080).
+          # The folder Desktop as icons, which Files draws (ADR-0081).
           python3 apps/desktop-icons.py build/toren-x86_64.iso
       # GUI-123: maximize and full screen on a 3840x2160 screen (BIOS; the
       # boot entry asks Limine for 4K, as user.yml's 4K wallpaper check).

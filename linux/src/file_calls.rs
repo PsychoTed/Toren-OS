@@ -13,8 +13,9 @@ use crate::shared::{is_card, is_in_memory};
 use crate::system_files::{NOWHERE, is_system};
 use crate::watching::{folder_bit, opened};
 use crate::{
-    Clock, End, Entry, Errno, FileEvent, Files, Flow, Host, HostError, Kind, Metadata, Node,
-    OpenFile, OpenState, PairNumber, Pipes, Process, Processes, Side, Source, Terminal, pair_calls,
+    Clock, End, Entry, Errno, FileEvent, Files, Flow, Host, HostError, Kind, Later, Metadata, Node,
+    OpenFile, OpenState, PairNumber, Pipes, Process, Processes, Side, Source, Spot, Terminal, Work,
+    pair_calls,
 };
 use alloc::vec::Vec;
 use core::cell::Cell;
@@ -431,6 +432,27 @@ impl Process {
         }
     }
 
+    /// Let the host do a step while other threads go on. `None`: it has to be done now.
+    fn later<'a>(
+        &mut self,
+        host: &mut impl Host,
+        work: impl FnOnce(Spot) -> Work<'a>,
+        at: At,
+    ) -> Result<Option<usize>, Errno> {
+        if !self.call().may_be_later {
+            return Ok(None);
+        }
+        let spot = match at {
+            At::Next(open) => Spot::Next(open),
+            At::Offset(offset) => Spot::At(offset),
+        };
+        match host.later(work(spot)) {
+            Later::Now => Ok(None),
+            Later::Soon => Err(self.soon()),
+            Later::Done(n) => Ok(Some(n?)),
+        }
+    }
+
     /// Read once. Waits for the first byte from the console or a pipe, unless `flags` has
     /// `O_NONBLOCK`.
     fn read_some(
@@ -516,8 +538,16 @@ impl Process {
                     set_position(host, open, position.saturating_add(n as u64));
                     n
                 }
-                At::Next(open) => host.files().read_next(open, *node, buf)?,
-                At::Offset(offset) => self.read_node(host, *node, offset, buf)?,
+                At::Offset(offset) if is_system(*node) => {
+                    self.read_node(host, *node, offset, buf)?
+                }
+                _ => match self.later(host, |spot| Work::Read(*node, spot, buf), at)? {
+                    Some(n) => n,
+                    None => match at {
+                        At::Next(open) => host.files().read_next(open, *node, buf)?,
+                        At::Offset(offset) => host.files().read_file(*node, offset, buf)?,
+                    },
+                },
             },
             Object::Inet(inet) => {
                 self.receive_inet(host, inet, flags.unwrap_or_default(), buf)?
@@ -593,10 +623,15 @@ impl Process {
                 }
                 Ok(written)
             }
-            Object::File(node) => Ok(match at {
-                At::Next(open) => host.files().write_next(open, *node, data)?,
-                At::Offset(offset) => host.files().write_file(*node, offset, data)?,
-            }),
+            Object::File(node) => {
+                if let Some(n) = self.later(host, |spot| Work::Write(*node, spot, data), at)? {
+                    return Ok(n);
+                }
+                Ok(match at {
+                    At::Next(open) => host.files().write_next(open, *node, data)?,
+                    At::Offset(offset) => host.files().write_file(*node, offset, data)?,
+                })
+            }
             Object::Inet(inet) => self.send_inet(host, inet, flags, None, data),
             // Epoll; the others are not written here.
             _ => Err(Errno::EINVAL),
@@ -2132,8 +2167,15 @@ impl Process {
     }
 
     pub(crate) fn fsync(&mut self, host: &mut impl Host, fd: u64) -> Reply {
-        self.node(fd)?;
-        host.files().sync()?;
+        if is_in_memory(self.node(fd)?) {
+            return Ok(0);
+        }
+        // The disk takes its time, and only this thread asked for that.
+        match self.call().may_be_later.then(|| host.later(Work::Sync)) {
+            Some(Later::Soon) => return Err(self.soon()),
+            Some(Later::Done(done)) => drop(done?),
+            Some(Later::Now) | None => host.files().sync()?,
+        }
         Ok(0)
     }
 

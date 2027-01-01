@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! When the program that shows the desktop's icons runs (ADR-0080): Files, in a window below all others. It starts with
+//! When the program that shows the desktop's icons runs (ADR-0081): Files, in a window below all others. It starts with
 //! the desktop and again when it has ended, later each time if it does not last.
 
 const SECOND: u64 = 1_000_000_000;

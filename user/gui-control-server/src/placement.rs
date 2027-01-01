@@ -191,7 +191,7 @@ pub struct Placement {
     /// The height of each window's title bar: 0 for an app that draws its
     /// own (ADR-0070), which has its buttons and moves the window by request.
     bars: Slots<u32>,
-    /// The window that is the desktop itself (ADR-0080): always below all others, and as large as the work area.
+    /// The window that is the desktop itself (ADR-0081): always below all others, and as large as the work area.
     desk: Option<usize>,
 }
 

@@ -1985,7 +1985,7 @@ mod target {
                         Err(error) => return Err(error.into()),
                     }
                 }
-                // Files, as the desktop itself (ADR-0080). It gets no focus, and waits for any other app.
+                // Files, as the desktop itself (ADR-0081). It gets no focus, and waits for any other app.
                 let now = clock_get()?;
                 let desk = pixels.managed.as_deref().is_some_and(|managed| {
                     managed.launch.is_none() && managed.desk.deadline().is_some_and(|at| at <= now)
