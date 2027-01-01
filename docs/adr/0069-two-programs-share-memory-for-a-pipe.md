@@ -20,7 +20,7 @@ what is left is the way itself.
 
 1. **A pipe that is used much moves to memory that both programs have.** Each writes and reads there, and wakes the other one when that sleeps. The service has
    nothing to do with it as long as they only write and read.
-2. **The service decides, and can end it at any time.** It offers the memory after 32 writes, and only if all of this is true:
+2. **The service decides, and can end it at any time.** It offers the memory after 8 writes (32 until 2027-01-01), and only if all of this is true:
    - exactly one process has the end that reads, and exactly one other process the end that writes (changed on 2027-01-01, see
      "A reader that kept the other end")
    - it is a stream of bytes: no messages, no open files on their way, nobody who wants to know who wrote
@@ -28,7 +28,7 @@ what is left is the way itself.
 3. **Anything else ends it first.** A copy of a process, an end that is sent on, closed or shut, a write that does not fit, a process that locks itself in or dies: the
    service closes the memory, takes back what nobody has read, and the pipe is an ordinary one again. So the rules for all of that are still in one place, and
    nothing has to be written twice. A pipe that had to be closed is offered again later, after four times as many writes each time. That starts over
-   once 4 KiB went through the memory (16 KiB until 2027-01-01).
+   once 1 KiB went through the memory (16 KiB until 2027-01-01).
 4. **Closing cannot lose or double anything.** The two positions in the memory are only moved with compare-and-exchange, and closing sets a bit in both. After that no such
    exchange succeeds, so what was moved before counts, and what was not is done again through the service.
 5. **Nobody trusts what the other one wrote.** See the next section.
@@ -104,7 +104,8 @@ through the service, and like every other call about the pipe that ends the memo
 
 Nothing in the table above changes: the same two processes have the memory.
 
-A pipe also starts over sooner. Wine's messages are often 64 bytes, and 16 KiB of them are 256 messages.
+The memory also comes sooner, and sooner again after something ended it. Giving it to two processes takes about six calls to the service, and each message that
+then goes there saves two or more. Wine's messages are often 64 bytes, and 16 KiB of them were 256 messages.
 
 ## Alternatives considered
 

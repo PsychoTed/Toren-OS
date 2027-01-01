@@ -20,9 +20,9 @@ const MESSAGE_COST: usize = 256;
 /// Writes of up to this many bytes are not split.
 const WHOLE: usize = 4096;
 /// After so many writes a pipe is busy ([`PipeTable::is_busy`]).
-const FIRST: u32 = 32;
+const FIRST: u32 = 8;
 /// So many bytes through the memory of two processes are worth the work of giving it to them.
-const WORTH_IT: u64 = 4 << 10;
+const WORTH_IT: u64 = 1 << 10;
 
 struct Message {
     data: Vec<u8>,
