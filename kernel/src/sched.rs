@@ -51,7 +51,7 @@
 
 //! **Two threads of one core** (SMT, DOS-267, ADR-0075) share its caches and predictors, so what runs on both at the same time must
 //! belong together, as far as the user has chosen ([`Threads`]). Every thread has a [`Group`]: its process, or itself while it runs a guest. With
-//! `Guard` all programs that have not locked themselves in are one group. Under the scheduler's lock,
+//! `Guard` all programs that have not locked themselves in are one group, and with at most [`FEW`] cores those that have are in it too. Under the scheduler's lock,
 //! the threads that are `current` on CPUs of one core are always of one group, apart from kernel threads, which go with
 //! any. A CPU that finds nothing of the group idles. So that nobody waits for ever, a group that has had the core for
 //! [`TURN_NS`] gives way when a CPU's turn comes to a thread of another one: the CPU asks for the core (`Core::wanted`), and
