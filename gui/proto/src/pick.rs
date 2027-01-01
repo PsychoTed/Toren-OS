@@ -48,7 +48,7 @@ pub fn valid_path(path: &str) -> bool {
 /// a folder a path, since the home's is where the file manager starts.
 pub(crate) fn valid_chosen(kind: ObjectKind, name: &str) -> bool {
     match kind {
-        ObjectKind::File | ObjectKind::Shortcut => valid_name(name),
+        ObjectKind::File | ObjectKind::Shortcut | ObjectKind::Clip => valid_name(name),
         ObjectKind::Folder => name.len() <= MAX_PICK_NAME_BYTES && valid_path(name),
     }
 }
@@ -126,6 +126,10 @@ pub enum PickKind {
     /// answer is `StateRequested` or a rejection, and the shortcut comes to the desktop's own window as a `FileChosen` with
     /// [`ObjectKind::Shortcut`], as one does that the user makes in the menu.
     ChooseProgram = 60,
+    /// Op 61 (protocol 28): what the user has copied or cut, for the file manager's other windows ([`crate::clip`]). Only for the file
+    /// manager. The name is the path, and [`PickRequest::write`] says that it was cut. Without a name there is nothing any more,
+    /// which needs no key or button. The answer is `StateRequested` or a rejection.
+    Clip = 61,
 }
 
 impl PickKind {
@@ -145,6 +149,7 @@ impl PickKind {
             58 => Self::ShowRights,
             59 => Self::StartProgram,
             60 => Self::ChooseProgram,
+            61 => Self::Clip,
             _ => return None,
         })
     }
@@ -162,6 +167,7 @@ impl PickKind {
                 | Self::ShowRights
                 | Self::StartProgram
                 | Self::ChooseProgram
+                | Self::Clip
                 | Self::System
         )
     }
@@ -296,6 +302,14 @@ impl PickRequest {
         }
     }
 
+    pub const fn clip(cut: bool) -> Self {
+        Self {
+            kind: PickKind::Clip,
+            write: cut,
+            multiple: false,
+        }
+    }
+
     pub const fn open_in_app() -> Self {
         Self {
             kind: PickKind::OpenInApp,
@@ -334,6 +348,10 @@ impl PickRequest {
             }
             PickKind::ShowRights | PickKind::ChooseProgram => {
                 !self.write && !self.multiple && no_name && no_filter
+            }
+            PickKind::Clip => {
+                let clip = no_name && !self.write || crate::clip::valid_path(texts.name);
+                !self.multiple && clip && no_filter
             }
             PickKind::StartProgram => {
                 !self.write && !self.multiple && crate::shortcut::valid_id(texts.name) && no_filter
@@ -486,6 +504,7 @@ pub(crate) fn decode_chosen(payload: &[u8]) -> Result<(u64, u64, ObjectKind, &st
         0 => ObjectKind::File,
         1 => ObjectKind::Folder,
         2 => ObjectKind::Shortcut,
+        3 => ObjectKind::Clip,
         _ => return Err(DecodeError::Value),
     };
     if (shape >> 32) as usize != text.len() {
@@ -534,6 +553,8 @@ pub enum ObjectKind {
     /// A memory object with a shortcut ([`crate::shortcut`]), whose name is the program's. Only for the desktop's own window
     /// (protocol 27). No `PickEnded` follows.
     Shortcut = 2,
+    /// What the user has copied or cut in another window ([`crate::clip`]), as a memory object to read. Nothing follows it.
+    Clip = 3,
 }
 
 /// Why a pick ended.

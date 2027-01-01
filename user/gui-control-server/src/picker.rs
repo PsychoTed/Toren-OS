@@ -314,6 +314,12 @@ pub struct Picker {
     opening: Option<Opening>,
     showing: Option<Showing>,
     wanted: Option<Wanted>,
+    /// What the user has copied or cut in a window of Files (ADR-0084): the path, and whether it was cut. The path is never written
+    /// to a log.
+    clip: Texts,
+    cut: bool,
+    /// Goes up with each. 0: there was none yet.
+    clips: u64,
     /// The worker that starts Linux programs is there, and does not start one
     /// from a file now.
     can_start: bool,
@@ -336,6 +342,9 @@ impl Picker {
             opening: None,
             showing: None,
             wanted: None,
+            clip: Texts::NONE,
+            cut: false,
+            clips: 0,
             can_start: false,
             has_openers: false,
         }
@@ -521,6 +530,7 @@ impl Picker {
             PickKind::Home
             | PickKind::StartProgram
             | PickKind::ChooseProgram
+            | PickKind::Clip
             | PickKind::System
             | PickKind::OpenInApp
             | PickKind::OpenWith
@@ -529,6 +539,13 @@ impl Picker {
         };
         if !allowed || (request.kind.needs_input() && !input_recent) {
             return Err(Rejection::NotAllowed);
+        }
+        if request.kind == PickKind::Clip {
+            // That there is nothing any more can come later than the press.
+            let allowed = input_recent || self.staged.get().name.is_empty();
+            return allowed
+                .then_some(self.next_serial)
+                .ok_or(Rejection::NotAllowed);
         }
         if self.active(client).is_some() {
             return Err(Rejection::PickerBusy);
@@ -581,6 +598,11 @@ impl Picker {
             }
         }
         Ok(self.next_serial)
+    }
+
+    /// The number of what the user has copied or cut last, the path and whether it was cut. An empty path: nothing any more.
+    pub fn clip(&self) -> (u64, &str, bool) {
+        (self.clips, self.clip.get().name, self.cut)
     }
 
     /// What Files wants with a program.
@@ -711,6 +733,12 @@ impl Picker {
         }
         if request.kind == PickKind::ShowRights {
             self.request_page(Page::LIST);
+            return None;
+        }
+        if request.kind == PickKind::Clip {
+            self.clip = core::mem::replace(&mut self.staged, Texts::NONE);
+            self.cut = request.write;
+            self.clips += 1;
             return None;
         }
         if request.kind == PickKind::ChooseProgram {

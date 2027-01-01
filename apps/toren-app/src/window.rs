@@ -694,7 +694,11 @@ fn run_window<A: App>(
                 // The data folder, or the file the app asked the user for.
                 CompositorEvent::FileChosen { serial, kind } => {
                     let handle = handle.ok_or(Error::InvalidArgument)?;
-                    if kind == ObjectKind::Shortcut {
+                    if kind == ObjectKind::Clip {
+                        if let Some(clip) = crate::shortcut::read_clip(handle) {
+                            ui.set_clip(clip);
+                        }
+                    } else if kind == ObjectKind::Shortcut {
                         // One that cannot be read is not made.
                         if let Some(bytes) = crate::shortcut::read(handle) {
                             ui.set_shortcut(name, bytes);
@@ -820,6 +824,19 @@ fn run_window<A: App>(
             match started {
                 Ok(serial) => picks.started(serial, wanted.home || wanted.system),
                 Err(why) => ui.set_file_picked(Err(why)),
+            }
+        }
+        // What was copied or cut is for the app's other windows too. If they do not hear of it, it is still here.
+        if let Some(clip) = ui.take_clip() {
+            busy = true;
+            let (path, cut) = clip.unwrap_or_default();
+            let asked = PickRequest::clip(cut);
+            let texts = PickTexts {
+                name: &path,
+                ..PickTexts::NONE
+            };
+            if asked.valid(&texts) {
+                ask_pick(ep, asked, &texts)?;
             }
         }
         // The title bar was used: ask at once, like for a file dialog. The

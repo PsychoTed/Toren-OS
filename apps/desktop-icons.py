@@ -4,7 +4,7 @@
 
 1. The desktop shows what is there, and what another program puts there a little later.
 2. The right button on the background makes a folder and a text document, and the one on an icon copies, pastes and deletes.
-3. Two clicks open a folder in a window of Files.
+3. Two clicks open a folder in a window of Files. What is cut on the desktop is pasted there, and the other way round (ADR-0084).
 4. "Put on the desktop" in the Apps menu and "New shortcut" on the desktop make shortcuts to programs (ADR-0082), which two
    clicks start.
 5. What the user made is still there after Toren has been started again.
@@ -97,18 +97,29 @@ def main():
             choose("note.txt", "Delete")
             toren.wait(lambda _: "note.txt" not in icons() and len(icons()) == 3)
             print("desktop: the right button makes, copies and deletes")
+            choose("hello (2).txt", "Cut")
             at("abc", clicks=2)
             toren.app = "files"
             nodes = toren.wait(lambda nodes: any(n.name == "This folder is empty." for n in nodes), 60)
             assert any(n.role == "Button" and n.name == "abc" for n in nodes), nodes
             picture("window")
+            # The window opened after the file was cut.
+            toren.key("ctrl", "v")
+            toren.wait(lambda nodes: any("hello (2).txt" in n.name for n in nodes))
+            toren.app = "desktop"
+            wait_icons("abc", "hello.txt")
+            toren.app = "files"
+            toren.key("ctrl", "c")
+            picture("pasted")
             # The button that closes the window, which covers icons.
             toren.home()
             toren.move(876, 100)
             for down in (True, False):
                 toren.button(down)
             toren.app = "desktop"
-            print("desktop: two clicks open a folder in a window of Files")
+            choose(None, "Paste")
+            wait_icons("abc", "hello (2).txt", "hello.txt")
+            print("desktop: two clicks open a folder in a window of Files, and files are cut and copied between them")
             toren.press_in_menu("meta_l")
             time.sleep(3)
             toren.press_in_menu("esc")
