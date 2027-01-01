@@ -1194,6 +1194,10 @@ mod target {
             wake: &mut u64,
         ) {
             for port in 1..=self.count as usize {
+                // Before the timers: a port that was reset can be ready again after them, with a device that is new.
+                if !matches!(self.states[port - 1], PortState::Ready) {
+                    attempted[port - 1] = false;
+                }
                 if self.states[port - 1].deadline().is_some_and(|at| now >= at)
                     && let Err(error) = self.advance(io.regs, port, false)
                 {
@@ -1204,9 +1208,6 @@ mod target {
                 }
                 if let Some(at) = self.states[port - 1].deadline() {
                     *wake = (*wake).min(at);
-                }
-                if !matches!(self.states[port - 1], PortState::Ready) {
-                    attempted[port - 1] = false;
                 }
             }
             if !rings.runtime_command_ready() || rings.abort_deadline.is_some() {
@@ -1893,6 +1894,12 @@ mod target {
             Ok(self.dma + offset)
         }
 
+        /// Whether the controller has written an event that is not read yet.
+        fn event_waits(&self) -> bool {
+            dma_read(EVENT_RING + self.event.index * TRB_SIZE + 12) & 1 == self.event.cycle
+        }
+
+        /// The next event, also one that came before `end` and is only found after it.
         fn next_event(
             &mut self,
             io: &EventRegisters<'_>,
@@ -1939,6 +1946,11 @@ mod target {
                 let now = clock_get().map_err(|_| "clock")?;
                 libtoren::hwlog::refresh(now);
                 if now >= end {
+                    // What waits for an answer would otherwise never see it, if something else is always due (DOS-369).
+                    if self.event_waits() {
+                        self.draining = true;
+                        continue;
+                    }
                     return Ok(None);
                 }
                 let wait = if end == u64::MAX {
