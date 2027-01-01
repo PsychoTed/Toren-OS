@@ -137,6 +137,9 @@ pub enum Kind {
     Protection = 18,
     /// The right to keep stowed memory on a disk (`swap`, ABI `swap`).
     Swap = 19,
+    /// The right to start the driver packages that the system lists (`driver_package`, ADR-0071).
+    #[cfg(all(feature = "hypervisor", target_arch = "x86_64"))]
+    DriverPackages = 20,
 }
 
 /// An IPC endpoint (0.5 step 2, `crate::ipc`). It counts the capabilities
@@ -243,6 +246,10 @@ pub enum Object {
     Swap,
     #[cfg(all(feature = "hypervisor", target_arch = "x86_64"))]
     VmCreator,
+    /// `driver-packages`: nobody has it yet but the tests. It is for the service that fetches them.
+    #[cfg(all(feature = "hypervisor", target_arch = "x86_64"))]
+    #[cfg_attr(not(feature = "test-cases"), expect(dead_code, reason = "the service that fetches packages comes after the kernel's part"))]
+    DriverPackages,
     #[cfg(all(feature = "hypervisor", target_arch = "x86_64"))]
     Vm(TryArc<crate::virtual_guest::vm::Vm>),
     /// Behind the node of a guest's memory, never in a table: its end stops the guest.
@@ -273,6 +280,8 @@ impl Object {
             #[cfg(all(feature = "hypervisor", target_arch = "x86_64"))]
             Object::VmCreator => Kind::VmCreator,
             #[cfg(all(feature = "hypervisor", target_arch = "x86_64"))]
+            Object::DriverPackages => Kind::DriverPackages,
+            #[cfg(all(feature = "hypervisor", target_arch = "x86_64"))]
             Object::Vm(_) | Object::GuestMemory(_) => Kind::Vm,
         }
     }
@@ -296,7 +305,7 @@ impl Object {
             Object::ConsoleHost(h) => h.id,
             Object::NewCode | Object::Clock | Object::Protection | Object::Swap => 1,
             #[cfg(all(feature = "hypervisor", target_arch = "x86_64"))]
-            Object::VmCreator => 1,
+            Object::VmCreator | Object::DriverPackages => 1,
             #[cfg(all(feature = "hypervisor", target_arch = "x86_64"))]
             Object::Vm(vm) => vm.id(),
             #[cfg(all(feature = "hypervisor", target_arch = "x86_64"))]
@@ -460,7 +469,7 @@ impl Arena {
             Some(Object::Notification(n)) => n.holder_added(node.rights),
             Some(Object::Memory(_) | Object::Input(_) | Object::InputSource(_) | Object::Power(_) | Object::Spawner(_) | Object::Process(_) | Object::Console(_) | Object::SystemInfo(_) | Object::Launcher(_) | Object::ConsoleHost(_) | Object::NewCode | Object::Clock | Object::Protection | Object::Swap) | None => {}
             #[cfg(all(feature = "hypervisor", target_arch = "x86_64"))]
-            Some(Object::VmCreator | Object::Vm(_) | Object::GuestMemory(_)) => {}
+            Some(Object::VmCreator | Object::DriverPackages | Object::Vm(_) | Object::GuestMemory(_)) => {}
             Some(Object::PciDevice(_)) => {}
         }
         let generation = self.node_mut(i).generation;
@@ -571,7 +580,7 @@ impl Drop for Freed {
             #[cfg(all(feature = "hypervisor", target_arch = "x86_64"))]
             Some(Object::GuestMemory(stop)) => stop.now(),
             #[cfg(all(feature = "hypervisor", target_arch = "x86_64"))]
-            Some(Object::VmCreator | Object::Vm(_)) => {}
+            Some(Object::VmCreator | Object::DriverPackages | Object::Vm(_)) => {}
             Some(Object::PciDevice(_)) => {}
         }
     }
@@ -1416,7 +1425,7 @@ fn endpoint_id(t: &Table, h: u32) -> Option<u64> {
         Object::Endpoint(e) => Some(e.id),
         Object::Notification(_) | Object::Memory(_) | Object::Input(_) | Object::InputSource(_) | Object::Power(_) | Object::Spawner(_) | Object::Process(_) | Object::Console(_) | Object::SystemInfo(_) | Object::Launcher(_) | Object::ConsoleHost(_) | Object::NewCode | Object::Clock | Object::Protection | Object::Swap => None,
         #[cfg(all(feature = "hypervisor", target_arch = "x86_64"))]
-        Object::VmCreator | Object::Vm(_) | Object::GuestMemory(_) => None,
+        Object::VmCreator | Object::DriverPackages | Object::Vm(_) | Object::GuestMemory(_) => None,
         Object::PciDevice(_) => None,
     }
 }

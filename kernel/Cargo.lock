@@ -170,6 +170,7 @@ dependencies = [
  "linked_list_allocator",
  "lz4_flex",
  "noto-sans-mono-bitmap",
+ "sha2",
  "toren-drivers",
  "x86_vcpu",
 ]
@@ -249,6 +250,17 @@ name = "rustversion"
 version = "1.0.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
+
+[[package]]
+name = "sha2"
+version = "0.11.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "820083d430c52864bf834423fc988cbcf61685d6f9d22a765a64e3f6cfe3521c"
+dependencies = [
+ "cfg-if",
+ "cpufeatures",
+ "digest",
+]
 
 [[package]]
 name = "tock-registers"

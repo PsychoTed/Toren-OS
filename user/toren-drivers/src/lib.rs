@@ -106,14 +106,156 @@ pub fn is_list(text: &str) -> bool {
 /// Linux's name of the first driver in `list` that takes `device` in the guest called `guest`. A line that is not understood stands for
 /// no device.
 pub fn driver<'a>(list: &'a str, guest: &str, device: &Device) -> Option<&'a str> {
-    let mut driver = None;
+    // A guest may have several parts.
     let mut ours = false;
-    for line in list.lines() {
+    let lines = list.lines().filter(move |line| {
         if let Some(name) = line.strip_prefix("guest ") {
-            (ours, driver) = (name == guest, None);
-        } else if !ours {
-            continue;
-        } else if let Some(name) = line.strip_prefix("driver ") {
+            ours = name == guest;
+            return false;
+        }
+        ours
+    });
+    driver_in(lines, device)
+}
+
+/// The files of a package: Linux and its RAM disk.
+pub const FILES: usize = 2;
+/// The most packages in a list, and bytes in a file and in a package. A list with more is damaged.
+pub const PACKAGES: usize = 16;
+pub const FILE_BYTES: u64 = 64 << 20;
+pub const PACKAGE_BYTES: u64 = 96 << 20;
+
+/// A driver package: a guest that is fetched after the installation (ADR-0071, section 3).
+#[derive(Clone, Copy, Debug)]
+pub struct Package<'a> {
+    /// That of its release, which no other package ever has.
+    pub name: &'a str,
+    /// Which kind of guest it is.
+    pub guest: &'a str,
+    /// All its lines, and how many of their bytes come before the first file and before the first driver.
+    text: &'a str,
+    title: usize,
+    head: usize,
+}
+
+/// A file of a package.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct File<'a> {
+    /// What the guest's host calls it: `linux`, `ramdisk`.
+    pub what: &'a str,
+    pub length: u64,
+    pub sha384: [u8; 48],
+    /// What it is called where it is fetched.
+    pub name: &'a str,
+}
+
+impl<'a> File<'a> {
+    fn read(line: &'a str) -> Option<Self> {
+        let mut words = line.strip_prefix("file ")?.split(' ');
+        let (what, length, hash, name) =
+            (words.next()?, words.next()?, words.next()?, words.next()?);
+        let length = length
+            .bytes()
+            .all(|b| b.is_ascii_digit())
+            .then(|| length.parse().ok())??;
+        if words.next().is_some()
+            || hash.len() != 96
+            || !is_hex(hash)
+            || name.is_empty()
+            || !(1..=FILE_BYTES).contains(&length)
+        {
+            return None;
+        }
+        let mut sha384 = [0; 48];
+        for (i, byte) in sha384.iter_mut().enumerate() {
+            *byte = u8::from_str_radix(&hash[2 * i..2 * i + 2], 16).ok()?;
+        }
+        Some(Self {
+            what,
+            length,
+            sha384,
+            name,
+        })
+    }
+}
+
+impl<'a> Package<'a> {
+    /// The lines that say what its files are.
+    pub fn head(&self) -> &'a str {
+        &self.text[self.title..self.head]
+    }
+
+    /// All that the list says about it, which [`packages`] reads again.
+    pub fn whole(&self) -> &'a str {
+        self.text
+    }
+
+    pub fn files(&self) -> impl Iterator<Item = File<'a>> + use<'a> {
+        self.head().lines().filter_map(File::read)
+    }
+
+    /// Linux's name of its first driver that takes `device`.
+    pub fn driver(&self, device: &Device) -> Option<&'a str> {
+        driver_in(self.text[self.head..].lines(), device)
+    }
+
+    /// Linux and its RAM disk, each once, and no line that is not understood.
+    fn is_whole(&self) -> bool {
+        let one = |what| self.files().filter(|file| file.what == what).count() == 1;
+        !self.name.is_empty()
+            && one("linux")
+            && one("ramdisk")
+            && self.head().lines().count() == FILES
+            && self.files().map(|file| file.length).sum::<u64>() <= PACKAGE_BYTES
+    }
+}
+
+/// The packages in `list`, in their order: `package NAME GUEST`, its files, and then its drivers and their devices as in the other lists.
+pub fn packages(list: &str) -> impl Iterator<Item = Package<'_>> {
+    let mut rest = list;
+    core::iter::from_fn(move || {
+        loop {
+            let (line, after) = rest.split_once('\n')?;
+            let from = rest;
+            rest = after;
+            let Some(title) = line.strip_prefix("package ") else {
+                continue;
+            };
+            let until = |next: &str, text: &str| text.find(next).map_or(text.len(), |at| at + 1);
+            // The line's own end is in it, for a package or a driver right after it.
+            let title_end = line.len() + 1;
+            let text = &from[..line.len() + until("\npackage ", &from[line.len()..])];
+            let head = line.len() + until("\ndriver ", &text[line.len()..]);
+            let (name, guest) = title.split_once(' ').unwrap_or((title, ""));
+            return Some(Package {
+                name,
+                guest,
+                text,
+                title: title_end,
+                head,
+            });
+        }
+    })
+}
+
+/// Is it a list of packages that is whole? `known` says which guests there can be. An empty list is one: there are no packages.
+pub fn are_packages(list: &str, known: impl Fn(&str) -> bool) -> bool {
+    (list.is_empty() || list.starts_with("package ") && list.ends_with('\n'))
+        && packages(list).count() <= PACKAGES
+        && packages(list).all(|package| {
+            package.is_whole()
+                && known(package.guest)
+                && packages(list)
+                    .filter(|other| other.name == package.name)
+                    .count()
+                    == 1
+        })
+}
+
+fn driver_in<'a>(lines: impl Iterator<Item = &'a str>, device: &Device) -> Option<&'a str> {
+    let mut driver = None;
+    for line in lines {
+        if let Some(name) = line.strip_prefix("driver ") {
             driver = Some(name);
         } else if driver.is_some() && Entry::read(line).is_some_and(|entry| entry.is(device)) {
             return driver;
@@ -217,6 +359,86 @@ mod tests {
         assert_eq!(graphics(0x10de, 0x1c8d, 0x03_0000), None);
         assert_eq!(graphics(0x10de, 0x2503, 0x03_0000), None);
         assert_eq!(graphics(0x8086, 0x3e9b, 0x03_0000), None);
+    }
+
+    const HASH: &str = "b1a48a7c80a52da0750426e18b005116ef2a864963af809cb67e294bd71dd64256a51afedf471af31ffe0e46c5e9145e";
+
+    fn package(name: &str, guest: &str, length: u64) -> std::string::String {
+        std::format!(
+            "package {name} {guest}\nfile linux 5 {HASH} a\nfile ramdisk {length} {HASH} b\n"
+        )
+    }
+
+    #[test]
+    fn packages_and_what_they_drive() {
+        let list = package("one", "graphics", 4097)
+            + "driver nouveau\n10de:1e00-1fff@03\n"
+            + &package("two", "graphics", 1)
+            + "driver amdgpu\n1002:*@03\n"
+            + &package("three", "graphics", 1);
+        assert!(are_packages(&list, |guest| guest == "graphics"));
+        assert!(!are_packages(&list, |guest| guest == "sound"));
+        let drives = |device: &Device| packages(&list).position(|one| one.driver(device).is_some());
+        assert_eq!(drives(&device(0x10de, 0x1f11, 0x03_0000)), Some(0));
+        assert_eq!(drives(&device(0x1002, 0x1f11, 0x03_0000)), Some(1));
+        assert_eq!(drives(&device(0x8086, 0x1f11, 0x03_0000)), None);
+        let one = packages(&list).next().unwrap();
+        assert_eq!(
+            (one.name, one.guest, one.head().lines().count()),
+            ("one", "graphics", 2)
+        );
+        assert!(one.whole().starts_with("package one") && one.whole().ends_with("@03\n"));
+        assert!(are_packages(one.whole(), |_| true));
+        let bare = packages("package a b\npackage c d\ndriver e\n1002:*\n")
+            .map(|one| (one.name, one.head(), one.driver(&device(0x1002, 1, 0))));
+        assert_eq!(
+            bare.collect::<std::vec::Vec<_>>(),
+            [("a", "", None), ("c", "", Some("e"))]
+        );
+        let file = one.files().nth(1).unwrap();
+        assert_eq!((file.what, file.length, file.name), ("ramdisk", 4097, "b"));
+        assert_eq!((file.sha384[0], file.sha384[47]), (0xb1, 0x5e));
+        assert_eq!(
+            packages(&list)
+                .map(|one| one.name)
+                .collect::<std::vec::Vec<_>>(),
+            ["one", "two", "three"]
+        );
+    }
+
+    #[test]
+    fn a_damaged_list_of_packages_is_none() {
+        let good = package("one", "graphics", 1);
+        let fine = |list: &str| are_packages(list, |_| true);
+        assert!(fine("") && fine(&good));
+        let twice = good.clone() + &good;
+        let many: std::string::String = (0..=PACKAGES)
+            .map(|i| package(&std::format!("p{i}"), "graphics", 1))
+            .collect();
+        for bad in [
+            "\u{fffd}",
+            "guest graphics\n",
+            "package one graphics\n",
+            &good[..good.len() - 1],
+            &good[1..],
+            &good.replace("linux", "ramdisk"),
+            &good.replace("ramdisk", "other"),
+            &good.replace("linux 5", "linux 0"),
+            &good.replace("linux 5", "linux +5"),
+            &good.replace("linux 5", "linux 67108865"),
+            &good
+                .replace("linux 5", "linux 67108864")
+                .replace("ramdisk 1", "ramdisk 67108864"),
+            &good.replace("b1a4", "b1a"),
+            &good.replace("b1a4", "+1a4"),
+            &good.replace(" a\n", " a c\n"),
+            &good.replace(" a\n", "\n"),
+            &(good.clone() + "file linux\n"),
+            &twice,
+            &many,
+        ] {
+            assert!(!fine(bad), "{bad}");
+        }
     }
 
     #[test]
