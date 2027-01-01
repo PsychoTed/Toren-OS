@@ -23,7 +23,7 @@ mod protocol;
 #[cfg(target_os = "none")]
 mod target {
     use crate::protocol::{
-        self, BLOCK, ERR_IO, ERR_NO_VOLUME, FAILURE, LARGE_WINDOW_PAGES, OK, OPEN, READ, WRITE,
+        self, AWAIT, BLOCK, ERR_IO, FAILURE, LARGE_WINDOW_PAGES, OK, OPEN, READ, WRITE,
     };
     use libtoren::startup::Startup;
     use libtoren::wire::{HEADER_SIZE, u32_at, u64_at};
@@ -51,14 +51,12 @@ mod target {
         else {
             return fail("a capability is missing");
         };
+        // The app Disks can make one at any time. This program takes no memory for the window before that.
+        if call(disk, AWAIT, &[], None, &mut [], None).is_err() {
+            return fail("the disk cannot be swapped to");
+        }
         let blocks = match open(disk) {
-            Ok(Some(blocks)) => blocks,
-            Ok(None) => {
-                let _ = debug_write(
-                    "swap-service: the disk has no swap partition: programs share the memory there is\n",
-                );
-                return 0;
-            }
+            Ok(blocks) => blocks,
             Err(why) => return fail(why),
         };
         // SAFETY: nothing else is at the address, which is this thread's stack for as long as the program runs.
@@ -75,6 +73,7 @@ mod target {
             let _ = libtoren::swap(swap, Swap::Failed);
             return fail("the kernel does not use the disk");
         }
+        let _ = debug_write("swap-service: programs can use the swap partition\n");
         carry(disk, swap, WRITE, 0)
     }
 
@@ -109,15 +108,16 @@ mod target {
             payload[..8].copy_from_slice(&first.to_le_bytes());
             payload[8..12].copy_from_slice(&(pages as u32).to_le_bytes());
             payload[12..].copy_from_slice(&(offset as u32).to_le_bytes());
-            if call(disk, op, &payload, None, &mut []).is_err() {
+            let most = Some(REQUEST_TIMEOUT_NS);
+            if call(disk, op, &payload, None, &mut [], most).is_err() {
                 let _ = libtoren::swap(swap, Swap::Failed);
                 return fail("the disk does not work");
             }
         }
     }
 
-    /// Give the partition server the window: how many blocks the swap partition has, if there is one.
-    fn open(disk: Handle) -> Result<Option<u64>, &'static str> {
+    /// Give the partition server the window: how many blocks the swap partition has.
+    fn open(disk: Handle) -> Result<u64, &'static str> {
         let memory = mem_create(LARGE_WINDOW_PAGES).map_err(|_| "no memory")?;
         // SAFETY: nothing else is at the address, and the window is only used by the kernel and the disk.
         let mapped =
@@ -135,25 +135,26 @@ mod target {
         // It stays mapped.
         core::mem::forget(memory);
         let mut reply = [0; 24];
-        let opened = call(disk, OPEN, &[], Some(shared.handle()), &mut reply);
+        let most = Some(REQUEST_TIMEOUT_NS);
+        let opened = call(disk, OPEN, &[], Some(shared.handle()), &mut reply, most);
         match opened {
             // Both halves of the window are used, so all of it has to be there.
             Ok(24) if u32_at(&reply, 20).is_some_and(|n| u64::from(n) >= 2 * READ_AT) => {
-                Ok(u64_at(&reply, 0))
+                u64_at(&reply, 0).ok_or("an answer without a size")
             }
             Ok(24) => Err("the disk driver has no memory for the window"),
-            Err(ERR_NO_VOLUME) => Ok(None),
             _ => Err("the partition server does not open the swap partition"),
         }
     }
 
-    /// One request: the length of the answer, or an error (`ERR_*`).
+    /// One request: the length of the answer, or an error (`ERR_*`). `most`: how long it may take.
     fn call(
         to: Handle,
         op: u32,
         payload: &[u8],
         cap: Option<Handle>,
         out: &mut [u8],
+        most: Option<u64>,
     ) -> Result<usize, u32> {
         let mut buffer = [0u8; 64];
         let len = protocol::encode(&mut buffer, op, payload.len()).map_err(|_| ERR_IO)?;
@@ -163,9 +164,8 @@ mod target {
         if let Some(cap) = cap {
             message.push_cap(cap).map_err(|_| ERR_IO)?;
         }
-        let deadline = clock_get()
-            .ok()
-            .and_then(|now| now.checked_add(REQUEST_TIMEOUT_NS))
+        let deadline = most
+            .and_then(|most| clock_get().ok()?.checked_add(most))
             .map_or(Deadline::Never, Deadline::At);
         // Memory is short when this is needed most. Without a window to pass on a request can be sent again.
         let sent = match cap {

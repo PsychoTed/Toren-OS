@@ -46,6 +46,7 @@ fn windows() -> Disk {
         ],
         free: vec![mib(41 * G, end)],
         whole: mib(1, end),
+        swap: 3900,
     }
 }
 
@@ -351,4 +352,38 @@ fn an_order_that_is_asked_for_is_short() {
         }
         assert_eq!(plan.order().len(), ASKED_MAX);
     }
+}
+
+#[test]
+fn one_swap_partition_where_there_can_be_one() {
+    let mut plan = Plan::new(windows());
+    let space = plan.largest().unwrap();
+    assert!(plan.may_swap());
+    assert_eq!(
+        plan.format(windows().parts[2].area, Format::Swap, ""),
+        Err(Refused::Item)
+    );
+    let area = plan.create(space, Some(4 * GIB), Format::Swap, "").unwrap();
+    assert_eq!((area.0, windows().bytes(area)), (space.0, 4 * GIB));
+    let items = plan.items();
+    let made = items.iter().find(|item| item.area == area).unwrap();
+    assert_eq!(made.part.as_ref().unwrap().0.usage, Use::Swap);
+    let rest = plan.largest().unwrap();
+    assert!(!plan.may_swap());
+    assert_eq!(
+        plan.create(rest, None, Format::Swap, ""),
+        Err(Refused::Item)
+    );
+    plan.delete(area).unwrap();
+    assert!(plan.may_swap());
+    // The disk has one, or Toren does not run from it.
+    let mut plan = Plan::new(Disk {
+        swap: 0,
+        ..windows()
+    });
+    assert!(!plan.may_swap());
+    assert_eq!(
+        plan.create(space, None, Format::Swap, ""),
+        Err(Refused::Item)
+    );
 }

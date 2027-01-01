@@ -235,6 +235,8 @@ mod target {
         interrupts: u64,
         /// The last request completed before its interrupt was seen.
         owed: bool,
+        /// The last request was a read, and the disk could not read all of it.
+        unreadable: bool,
         /// How long to wait for an owed interrupt before the next request:
         /// `LATE_IRQ_NS` in the selftest, which counts every interrupt, 0
         /// otherwise. The driver finds completions from the device's own
@@ -340,6 +342,10 @@ mod target {
                 return Ok(());
             }
             self.request(REQUEST_FLUSH, 0, 0)
+        }
+
+        fn goes_on(&mut self) -> bool {
+            core::mem::take(&mut self.unreadable)
         }
 
         fn fail(&self) {
@@ -463,7 +469,10 @@ mod target {
             }
             match dma_read::<u8>(STATUS) {
                 0 => Ok(()),
-                1 => Err("device reported I/O error"),
+                1 => {
+                    self.unreadable = kind == REQUEST_IN;
+                    Err("device reported I/O error")
+                }
                 2 => Err("device reported unsupported request"),
                 _ => Err("invalid request status"),
             }
@@ -579,6 +588,7 @@ mod target {
             requests: 0,
             interrupts: 0,
             owed: false,
+            unreadable: false,
             late_irq_ns: if mode == Mode::Selftest {
                 LATE_IRQ_NS
             } else {

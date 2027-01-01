@@ -219,6 +219,9 @@ tfs-disk-iommu-intel-dma uefi max     2 tfs_disk        cases
 swap                     uefi max     2 swap            cases
 swap-nvme                uefi max     4 swap            cases
 swap-fails               uefi max     2 swap_fails      cases
+unreadable-virtio        uefi max     2 unreadable      cases
+unreadable-ahci          uefi max     2 unreadable      cases
+unreadable-nvme          uefi max     2 unreadable      cases
 foreign-fs               bios max     2 foreign_fs      cases
 foreign-fs-mbr           bios max     2 foreign_fs_mbr  cases
 foreign-fs-mbr-nvme      bios max     2 foreign_fs_mbr  cases
@@ -1016,6 +1019,14 @@ run_case_once() {
             -drive "if=none,id=tfs-disk,format=raw,file=$tfs_disk"
             -device virtio-blk-pci,bus=virtio-port,drive=tfs-disk,disable-legacy=on,disable-modern=off)
         [ "$fw" = bios ] && devices+=(-boot order=d)
+    elif [[ "$name" = unreadable-* ]]; then
+        # The file service's disk, blank. The first boot writes three files, and in the second one the disk cannot read the one in the middle.
+        local bad_disk="$OUT/$name-disk.raw"
+        rm -f "$bad_disk"
+        truncate -s 64M "$bad_disk" || return 1
+        boot1_devices=(-device pcie-root-port,id=virtio-port
+            -drive "if=none,id=bad-disk,format=raw,file=$bad_disk"
+            -device virtio-blk-pci,bus=virtio-port,drive=bad-disk,disable-legacy=on,disable-modern=off)
     elif [[ "$name" = tfs-disk* || "$name" = poweroff-tfs ]]; then
         # The file service's disk: 64 MiB. `tfs-disk` starts blank (the server
         # formats it) and boots twice; `tfs-disk-foreign` carries an MBR boot
@@ -1134,7 +1145,7 @@ run_case_once() {
         wait "$boot1_pid"
         first_boot=$?
     fi
-    if [[ "$name" = tfs-disk || "$name" = tfs-disk-ahci || "$name" = tfs-disk-gpt ]]; then
+    if [[ "$name" = tfs-disk || "$name" = tfs-disk-ahci || "$name" = tfs-disk-gpt || "$name" = unreadable-* ]]; then
         # First boot: format the blank disk and write /a.txt. The case's own
         # boot below is the second one, which must read the file back.
         [[ ${#boot1_devices[@]} -eq 0 ]] && boot1_devices=("${devices[@]}")
@@ -1143,6 +1154,25 @@ run_case_once() {
             -serial "file:$OUT/$name-boot1.log" \
             -device isa-debug-exit,iobase=0xf4,iosize=0x04 "${fwflag[@]}" >/dev/null 2>&1
         first_boot=$?
+    fi
+    if [[ "$name" = unreadable-* ]]; then
+        local bad_sectors bad_sector bad_drive bad_number=0
+        # The file's text is there more than once: where it was written first, and where its tree ended up.
+        bad_sectors=$(python3 -I tests/gpt_disk.py find "$OUT/$name-disk.raw" "the one in the middle") || return 1
+        bad_drive="if=none,id=bad-disk,format=raw,rerror=report,file.driver=blkdebug,file.image.driver=file"
+        bad_drive+=",file.image.filename=$OUT/$name-disk.raw"
+        for bad_sector in $bad_sectors; do
+            bad_drive+=",file.inject-error.$bad_number.event=none,file.inject-error.$bad_number.iotype=read"
+            bad_drive+=",file.inject-error.$bad_number.errno=5,file.inject-error.$bad_number.sector=$bad_sector"
+            bad_number=$((bad_number + 1))
+        done
+        devices=(-drive "$bad_drive")
+        case "$name" in
+            *-virtio) devices+=(-device pcie-root-port,id=virtio-port
+                -device virtio-blk-pci,bus=virtio-port,drive=bad-disk,disable-legacy=on,disable-modern=off) ;;
+            *-ahci) devices+=(-device ide-hd,bus=ide.4,drive=bad-disk) ;;
+            *-nvme) devices+=(-device nvme,serial=TOREN0003,drive=bad-disk -boot order=d) ;;
+        esac
     fi
     # `ap-alloc-fail` has given sporadic triple faults in CI before the kernel
     # printed anything (DOS-035): also log every interrupt and exception
@@ -1525,6 +1555,13 @@ sys.exit(0 if ok else 1)
             ! grep -aqE '^TEST: tfs_disk phase=write pass' "$OUT/$name.log" ||
             ! sha256sum --status -c "$OUT/$name-disk.sha256"; then
             verdict="FAIL (a blank SATA disk was formatted or changed)"
+        fi
+    fi
+    if [[ "$name" = unreadable-* && "$verdict" = OK ]]; then
+        if [[ "$first_boot" != 33 ]] || ! grep -aqF 'TEST: unreadable phase=read' "$OUT/$name.log" ||
+            ! grep -aqE '^TEST: [a-z-]+: WARNING .*: [0-9]+ sectors from [0-9]+' "$OUT/$name.log" ||
+            grep -aqF 'refusing further requests' "$OUT/$name.log"; then
+            verdict="FAIL (one sector that cannot be read was not all that the disk lost; first boot code $first_boot)"
         fi
     fi
     if [[ "$name" = tfs-disk && "$verdict" = OK ]]; then
