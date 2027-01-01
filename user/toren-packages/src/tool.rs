@@ -11,7 +11,7 @@ use toren_flatpak::{Manifest, PROCESSOR, is_name};
 pub const PROTON: &str = "com.valvesoftware.Steam.CompatibilityTool.Proton-GE";
 /// Runs all other Windows programs. Those that draw with OpenGL or Direct3D need what draws for that, which Wine does not ask for: Flatpak
 /// gives it to every app.
-const WINE: &str = "org.winehq.Wine";
+pub const WINE: &str = "org.winehq.Wine";
 /// What the app library says about it, in the form of `toren-shelf`. The server's catalogue has no parts of apps.
 pub(crate) const ABOUT_PROTON: &str = "\
 name Proton

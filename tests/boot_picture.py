@@ -105,15 +105,28 @@ class Toren:
         self.command("screendump", filename=str(path))
         return Frame(path)
 
-    def wait(self, what, ready, seconds=60, name="screen"):
+    def wait(self, what, ready, seconds=60, name="screen", pause=0.2):
         deadline = time.monotonic() + seconds
         while not ready(self):
             if time.monotonic() > deadline or self.qemu.poll() is not None:
                 raise SystemExit(f"FAIL {what}; the output ends with:\n{self.text()[-3000:].decode(errors='replace')}")
-            time.sleep(0.2)
+            time.sleep(pause)
         print(f"ok: {what}", flush=True)
         if name != "screen":
             (self.folder / f"{name}.ppm").write_bytes((self.folder / "screen.ppm").read_bytes())
+
+    def screens_until(self, what, ready, seconds):
+        """Every screen that differs from the one before it, until `ready`."""
+        screens = []
+
+        def keep(toren):
+            is_ready = ready(toren)
+            screen = toren.frame()
+            if not screens or screen.pixels != screens[-1].pixels:
+                screens.append(screen)
+            return is_ready
+        self.wait(what, keep, seconds, pause=0.03)
+        return screens
 
 
 def said(text, times=1):
@@ -152,8 +165,12 @@ def login(folder, iso, pool):
 
 def no_desktop(folder, iso):
     with Toren(folder, iso) as toren:
-        toren.wait("the picture comes", lambda t: t.frame().is_picture(), 90)
-        toren.wait("the shell is there", said(b"toren:/>"), 90)
+        # Without a disk to unlock the picture stands for half a second, and looking at one takes as long. So they are looked at
+        # afterwards.
+        screens = toren.screens_until("the shell is there", said(b"toren:/>"), 90)
+        if not any(screen.is_picture() for screen in screens):
+            raise SystemExit(f"FAIL the picture never came, in {len(screens)} screens")
+        print("ok: the picture came before it", flush=True)
         toren.wait("the text comes by itself", lambda t: t.frame().is_text())
         toren.type("v", "e", "r", "ret")
         toren.wait("and the shell takes commands", said(b"toren:/>", 2))

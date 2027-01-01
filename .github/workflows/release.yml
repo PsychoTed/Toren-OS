@@ -71,8 +71,9 @@ jobs:
       - name: Install it by hand in QEMU, and start what was installed
         run: |
           mkdir -p build/test
+          # QEMU without KVM takes three times as long for a password (Argon2) with AVX2 as without. A real processor is faster with it.
           python3 -I tests/install_by_hand.py build/test build/toren-x86_64.iso build/iso_root/boot/kernel \
-            qemu-system-x86_64 -M q35 -cpu max -m 4G -smp 2 -bios /usr/share/ovmf/OVMF.fd
+            qemu-system-x86_64 -M q35 -cpu max,-avx2 -m 4G -smp 2 -bios /usr/share/ovmf/OVMF.fd
       - name: Save logs
         if: always()
         uses: actions/upload-artifact@v6

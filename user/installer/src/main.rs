@@ -784,8 +784,8 @@ mod target {
             let mut files =
                 Service::mount(tfs, now).map_err(|_| "the new TFS pool does not open")?;
             window::save_choices(&mut files);
-            apps::install(&mut files);
-            apps::want(&mut files);
+            let missing = apps::install(&mut files);
+            apps::want(&mut files, &missing);
             return finish(block, place.partitions(disk));
         };
         say!("installer: 3/5 formatting the Toren partition (encrypted TFS)\n");
@@ -826,8 +826,8 @@ mod target {
         }
         if let Some(files) = &mut files {
             window::save_choices(files);
-            apps::install(files);
-            apps::want(files);
+            let missing = apps::install(files);
+            apps::want(files, &missing);
         }
 
         finish(block, place.partitions(disk))

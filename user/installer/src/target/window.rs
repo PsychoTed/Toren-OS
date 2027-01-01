@@ -80,7 +80,13 @@ pub fn phase(phase: Phase, percent: u8) {
 
 /// Something that the person should know afterwards, though the installation goes on.
 pub fn warn(why: &str) {
-    NOW.with(|now| now.why = why.into());
+    NOW.with(|now| {
+        // One that came before is as important.
+        if !now.why.is_empty() {
+            now.why.push_str(". ");
+        }
+        now.why.push_str(why);
+    });
 }
 
 /// Answers until the window has gone, and what it began is done.

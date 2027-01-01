@@ -695,7 +695,8 @@ parts for .NET programs (Mono) and for web pages in programs (Gecko), and the ru
 * **Only the entries that install load the bundle.** The installer reads it where the boot loader put it, so it takes no more memory than
   that, and the window does not wait for a copy. For this `make iso` fills the file's last page with zeros.
 * **It is done last, before the partition table is written.** If it fails, or if there is no room, Toren is installed without the
-  apps, the installer says so, and the app library has them.
+  apps. The last page says why, and the new Toren fetches them by itself when it has a network, as it does with the programs that were
+  chosen (not if the disk is too small for them).
 * A disk that is updated from the stick does not get them. They are in the app library.
 * The apps are in English, as Wine follows the language of its own accord. What the runtime has in the user's language
   comes with the first update in the app library.
