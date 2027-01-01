@@ -16,6 +16,10 @@ zeroize = { version = "1.8", default-features = false, features = ["alloc"] }
 
 fat-format = { path = "../fat-format" }
 
+[build-dependencies]
+# For the digest of the system's image.
+sha2 = { version = "0.11", default-features = false }
+
 [target.'cfg(any(target_os = "none", toren))'.dependencies]
 libtoren = { path = "../libtoren" }
 # Installs the apps that come with Toren.

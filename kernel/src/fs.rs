@@ -139,7 +139,10 @@ const INSTALLER: &str = "installer";
 const DISK_MANAGER: &str = "disk-manager";
 /// The apps that the installer puts on the disk (tools/app-bundle), if the image has them.
 const LINUX_APPS: &str = "linux-apps.bundle";
-const LINUX_APPS_MAX: usize = 1 << 30;
+/// The system that the installer writes on a disk (`make esp-image`).
+const SYSTEM_IMAGE: &str = "system.image";
+/// The largest that either may be.
+const INSTALLED_MAX: usize = 1 << 30;
 /// How long an install may take (format and checks of a large disk).
 const INSTALL_WAIT_MS: u64 = 60 * 60 * 1000;
 
@@ -1354,15 +1357,18 @@ fn start_installer<'a>(installer: &'static crate::limine::Module, typed: &str, w
     }
     let code = install_code();
     let code = core::str::from_utf8(&code).unwrap_or("");
-    let apps = BootModuleGrant::find(LINUX_APPS, "apps", LINUX_APPS_MAX).filter(|_| install_boot() && !update_boot());
     // Hundreds of megabytes, which `make iso` ends with a whole page: a copy would take longer than the desktop waits for a window.
-    let apps = apps.and_then(|apps| {
-        let whole = apps.in_place();
-        if whole.is_none() {
-            crate::println!("Installer: {LINUX_APPS} does not end with a whole page, and is left out");
+    let mut files = alloc::vec::Vec::new();
+    files.try_reserve_exact(2).map_err(|_| Error::NoMemory)?;
+    for (module, name, wanted) in [(SYSTEM_IMAGE, "system", install_boot()), (LINUX_APPS, "apps", install_boot() && !update_boot())] {
+        let Some(file) = BootModuleGrant::find(module, name, INSTALLED_MAX).filter(|_| wanted) else {
+            continue;
+        };
+        match file.in_place() {
+            Some(file) => files.push(file),
+            None => crate::println!("Installer: {module} does not end with a whole page, and is left out"),
         }
-        whole
-    });
+    }
     let budget = argon2_budget_kib(crate::mm::stats().phys_free);
     let lang = crate::user_shell::lang();
     let lang = if lang.is_empty() { "en" } else { lang.as_str() };
@@ -1386,7 +1392,7 @@ fn start_installer<'a>(installer: &'static crate::limine::Module, typed: &str, w
     for (block, name) in INSTALL_DISKS.lock().iter().cloned().zip(INSTALL_CAPS) {
         grants.push(Grant { name, object: Object::Endpoint(block), rights: rights::SEND | rights::GRANT, under: None, flags: 0 });
     }
-    let process = crate::programs::start_module_with_boot_modules(installer, &args, &grants, apps.as_slice()).map_err(Error::Start)?;
+    let process = crate::programs::start_module_with_boot_modules(installer, &args, &grants, &files).map_err(Error::Start)?;
     *runs = Some(Arc::downgrade(&process));
     Ok(process)
 }

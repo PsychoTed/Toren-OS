@@ -13,7 +13,7 @@
 //! `install <code>`: the typed text must be that code (case and spaces ignored); then the
 //! questions on the lent console (`ask.rs`: the 24-word recovery key, four of its words typed
 //! back, the password), still writing nothing; then, in this order, each step flushed: erase the
-//! partition table, write the system slot and the selector built into this program (ADR-0058, step
+//! partition table, write the system slot (from the boot file `system.image`) and the selector (ADR-0058, step
 //! 2) and read them back, format encrypted TFS in the Toren partition and open it again with each secret, install the apps that
 //! come with Toren (`target/apps.rs`), write the new GPT, and read the table back. A crash before the last step leaves a disk without a partition table, never a
 //! table pointing at half-written partitions.
@@ -157,9 +157,9 @@ mod target {
 
     libtoren::entry!(run);
 
-    /// The two images of `make esp-image`; empty in a build without them.
+    /// Of `make esp-image`: the selector's image, empty in a build without it, and the system's length (8 bytes) and SHA-256.
     static SELECTOR: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/selector.sparse"));
-    static SYSTEM: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/system.sparse"));
+    static SYSTEM_DIGEST: &[u8; 40] = include_bytes!(concat!(env!("OUT_DIR"), "/system.digest"));
 
     /// The working thread's stack: TFS keeps block buffers on the stack, and checking signatures needs much too.
     const STACK_BASE: u64 = 0x3000_1000;
@@ -194,6 +194,8 @@ mod target {
     static UPDATE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
     /// The apps that come with Toren (0 = none), set like `TYPED`.
     static APPS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+    /// The system's image (0 = none), set like `TYPED`.
+    static SYSTEM: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 
     fn pack(code: &str) -> u64 {
         let mut b = [0u8; 8];
@@ -326,6 +328,9 @@ mod target {
         }
         if let Some(apps) = start.capability("apps") {
             APPS.store(apps.raw(), core::sync::atomic::Ordering::Release);
+        }
+        if let Some(system) = start.capability("system") {
+            SYSTEM.store(system.raw(), core::sync::atomic::Ordering::Release);
         }
         let typed = args.as_bytes();
         if typed.len() > 128 {
