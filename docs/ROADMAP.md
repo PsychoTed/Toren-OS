@@ -67,9 +67,9 @@ Not a decided order, only what is missing for somebody who wants to use Toren ev
 * **The browser and the kernel.** Web pages in Chromium and virtual machines have a core for themselves ([ADR-0075](adr/0075-the-threads-of-a-core.md)), and the kernel is protected against Spectre v2 from Linux and Windows
   programs ([ADR-0076](adr/0076-foreign-code-is-marked-by-toren.md)). Both were required before a browser runs foreign code. Left is Firefox, which runs web pages without its
   sandbox on Toren (DOS-306, [#1144](https://github.com/PsychoTed/Toren-OS/issues/1144)). Chromium runs already, and the app library lets the user install browsers.
-* **The kernel's size.** 756 KiB on `main` (CI, 2026-12-28), over the soft limit of 512. The hard limit was raised from 768 to 850 KiB for now
-  (decided by John 2026-12-29, `tests/budget.txt`), so there are 94 KiB left. The review of its size freed 84 KiB on 2026-12-25, and the IOMMU, lent
-  devices and sound have used them since.
+* **The kernel's size.** 864 KiB (2027-01-01), over the soft limit of 512. The hard limit was raised from 850 to 950 KiB (decided by John 2027-01-01,
+  `tests/budget.txt`), so there are 86 KiB left. The review of its size freed 84 KiB on 2026-12-25, and the IOMMU, lent devices, sound, compressed memory
+  and swap have used them since.
 * **Decisions still marked as proposals.** Many ADRs whose code is on `main` still say "Proposal" ([list](adr/README.md)).
   That was so until 2026-12-29, when John approved 25 of them together. What is left is to [review them one by one](adr/README.md#status-to-review).
 
