@@ -40,6 +40,8 @@ third-party components are used:
 An image also carries the driver VM's guest: Linux, `wpa_supplicant` with its libraries and firmware from Marvell, Realtek, MediaTek, Qualcomm Atheros, Broadcom, Cypress and Intel, programs of their
 own that are not part of Toren. Their licenses are in `licenses/driver-vm.txt` on the image, and their source is published with
 them ([tools/driver-vm/licenses.txt](tools/driver-vm/licenses.txt)).
+The driver package for NVIDIA's cards is not in an image. It is published beside Toren in the same way, with Linux, Mesa, virglrenderer, libraries of Ubuntu's and NVIDIA's firmware
+([tools/driver-vm/licenses-graphics.txt](tools/driver-vm/licenses-graphics.txt)).
 
 `tools/x11` builds the X server for apps ([ADR-0077](docs/adr/0077-windows-of-x11-programs.md)): Xwayland (MIT) and
 xwayland-satellite (MPL-2.0), unchanged programs of their own. An image carries both. Their licenses are in `licenses/x11.txt` on the image, and
