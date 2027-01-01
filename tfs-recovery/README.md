@@ -55,6 +55,7 @@ cargo test
 ```
 
 CI builds a binary for Linux, Windows and macOS (Apple silicon) on every change; they are under
-the workflow run's artifacts.
+the workflow run's artifacts. It also attaches a disk image as a disk of the system on each of them and reads that
+(`tests/raw_disk.rs`), since such a disk has rules that a file does not have: whole sectors only, and no size.
 
 Dependencies: the `tfs` library (this repository), `rpassword` for hidden input and `zeroize`.
