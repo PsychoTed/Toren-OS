@@ -24,6 +24,10 @@ const MAX_WAITING: usize = 2048;
 
 /// So many answers that nobody waits for any more are kept: the group looks at them after every change.
 const MAX_OLD: usize = 64;
+/// For so many open files it is kept what somebody wants to hear of them.
+const MAX_WANTED: usize = 4096;
+/// For [`Member::watched`]: no answer has this number, so the next one tells.
+const UNKNOWN: u64 = u64::MAX;
 
 /// So many sources are in one question at most.
 const MAX_SOURCES: usize = 1000;
@@ -73,8 +77,10 @@ pub struct Member<C: Channel> {
     servers: bool,
     /// A pseudoterminal may have sent a signal to the program itself.
     typed: bool,
-    /// A program may watch files.
-    watched: bool,
+    /// [`AnswerEnd::watched`] of the last answer. 0 while no program watches files.
+    watched: u64,
+    /// Since then: what somebody wants to hear of these open files.
+    wanted: BTreeMap<OpenFile, u32>,
     /// The group says in its answers what is different from `known`, and wakes this process when something is ready.
     listens: bool,
     /// While `listens`: what is ready, and what is not.
@@ -119,7 +125,8 @@ impl<C: Channel> Member<C> {
             servers: false,
             typed: false,
             // Until an answer says that nobody does.
-            watched: true,
+            watched: UNKNOWN,
+            wanted: BTreeMap::new(),
             listens: false,
             known: Told::new(),
             most_old: MAX_OLD,
@@ -156,9 +163,10 @@ impl<C: Channel> Member<C> {
         &mut self.channel
     }
 
-    /// Another program watches files now. Until then this one does not tell what it does with them.
+    /// A program watches more files now. Until then this one does not tell what it does with them.
     pub fn set_watched(&mut self) {
-        self.watched = true;
+        self.watched = UNKNOWN;
+        self.wanted.clear();
     }
 
     /// The program that runs in this process now.
@@ -173,7 +181,11 @@ impl<C: Channel> Member<C> {
             self.channel.call(&self.request, &mut self.answer);
             self.request.clear();
             let end = AnswerEnd::take(&mut self.answer).expect("the end of the answer");
-            self.watched = end.watched;
+            if self.watched != end.watched || self.wanted.len() > MAX_WANTED {
+                self.watched = end.watched;
+                self.wanted.clear();
+            }
+            self.wanted.extend(end.wanted);
             (self.does_something, self.woken) = (false, false);
             if self.states.len() > MAX_OLD {
                 self.states.clear();
@@ -899,6 +911,7 @@ impl<C: Channel> Files for Member<C> {
             }
         }
         self.flags.remove(&open);
+        self.wanted.remove(&open);
         self.tell(&Call::Release(Hold::Open(open)));
     }
 
@@ -1050,7 +1063,15 @@ impl<C: Channel> Watching for Member<C> {
     fn happened(&mut self, event: FileEvent<'_>) {
         // What names there are matters also to those who watch later.
         let names = matches!(event, FileEvent::Removed { .. } | FileEvent::Moved { .. });
-        if self.watched || names {
+        let wanted = self.watched != 0
+            && match event {
+                FileEvent::Open { open, events } => {
+                    let wanted = self.wanted.get(&open);
+                    wanted.is_none_or(|wanted| wanted & events != 0)
+                }
+                _ => true,
+            };
+        if wanted || names {
             self.tell(&Call::Happened(event));
         }
     }

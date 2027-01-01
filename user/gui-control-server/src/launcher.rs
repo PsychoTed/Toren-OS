@@ -9,8 +9,9 @@ use crate::{
 
 use libtoren::PowerAction;
 use toren_gui_proto::installed::{Engine, Kind, WINDOWS, own_id};
+use toren_settings::Pins;
 
-use crate::installed::{AppId, Icon, List};
+use crate::installed::{AppId, Docked, Icon, List};
 use crate::menu_tree::{AUTOHIDE_ON, DEFAULT, Row, Target, Tree, TreeAction};
 use crate::programs::Program;
 
@@ -86,6 +87,8 @@ pub enum MenuAction {
     WithoutProton,
     /// This program ([`Menu::id_of`]) is in this group from now on. The menu has it there already.
     Move(Program, Kind),
+    /// This program is in the dock from now on, or not any more.
+    Pin(Program, bool),
     /// Remove the Windows program at this place in [`Menu::apps`], with its `C:`.
     Remove(usize),
     /// Open the file that it was asked about with the Windows program at this place in [`Menu::apps`].
@@ -95,14 +98,18 @@ pub enum MenuAction {
 }
 
 /// The answers to [`Question::Program`], for a Windows program and for any other, and to [`Question::Proton`].
-const WINDOWS_ANSWERS: [&str; 5] = [
+const WINDOWS_ANSWERS: [&str; 6] = [
     "menu-start-wine",
     "menu-start-proton",
     "menu-move-to",
+    PIN,
     "menu-remove-ask",
     "menu-power-cancel",
 ];
-const PROGRAM_ANSWERS: [&str; 2] = ["menu-move-to", "menu-power-cancel"];
+const PROGRAM_ANSWERS: [&str; 3] = ["menu-move-to", PIN, "menu-power-cancel"];
+/// Of a program in the dock the same row takes it away.
+pub const PIN: &str = "dock-pin";
+pub const UNPIN: &str = "dock-unpin";
 const PROTON_ANSWERS: [&str; 3] = ["menu-proton-get", "menu-start-wine", "menu-power-cancel"];
 
 /// What the menu asks before it does it.
@@ -202,6 +209,9 @@ pub struct Menu {
     pub apps: &'static List,
     /// Toren's own, the first of [`APPS`].
     own: &'static [App],
+    /// Those of Toren's own in the dock, and the installed ones, as they are to be when what the user has chosen is saved.
+    pub own_pins: Pins,
+    pub docked: Docked,
     /// What the user has moved and `apps` does not say yet.
     moved: [Option<Moved>; MOVES],
     /// The menu has opened: whoever takes this looks which programs are installed now.
@@ -241,6 +251,8 @@ impl Menu {
             autohide: false,
             apps: &List::EMPTY,
             own,
+            own_pins: Pins::EMPTY,
+            docked: Docked::EMPTY,
             moved: [None; MOVES],
             opened: false,
         };
@@ -270,6 +282,7 @@ impl Menu {
             }
         });
         self.apps = apps;
+        self.docked = apps.docked;
         for moved in &mut self.moved {
             // It was made after that.
             moved.take_if(|moved| moved.is_saved);
@@ -295,6 +308,17 @@ impl Menu {
         let kind = |program| kind_of(program, apps, moved);
         self.tree
             .set_programs(|programs| programs.arrange(own, apps, kind), selected);
+    }
+
+    /// Whether the program is in the dock also when it does not run.
+    pub fn is_pinned(&self, program: Program) -> bool {
+        match program {
+            Program::Own(_) => {
+                let id = program.id(self.apps);
+                self.own_pins.ids().any(|own| own == id)
+            }
+            Program::Installed(index) => self.docked.has(index),
+        }
     }
 
     /// What the worker knows the program by.
@@ -406,13 +430,9 @@ impl Menu {
     /// The row of a program.
     fn line(&self, program: Program, selected: bool) -> Line {
         let apps: &'static List = self.apps;
-        let icon = match program {
-            Program::Own(index) => u8::try_from(index).map_or(Icon::Missing, Icon::Own),
-            Program::Installed(index) => apps.icon(index),
-        };
         Line::Program {
             name: program.name(apps),
-            icon,
+            icon: program.icon(apps),
             selected,
         }
     }
@@ -676,7 +696,14 @@ impl Menu {
             _ => None,
         };
         let moved = moved.map(|kinds| kinds.map(group_label).chain(["menu-power-cancel"]));
-        let answers = answers.iter().copied();
+        let pinned = match self.confirm {
+            Some(Question::Program(program)) => self.is_pinned(program),
+            _ => false,
+        };
+        let answers = answers.iter().map(move |label| match *label {
+            PIN if pinned => UNPIN,
+            label => label,
+        });
         let answers = answers.chain(moved.into_iter().flatten()).enumerate();
         let answers = answers.map(|(at, label)| Line::Entry {
             label,
@@ -832,6 +859,10 @@ impl Menu {
                 "menu-move-to" => {
                     self.ask(Question::Move(program));
                     return None;
+                }
+                PIN => {
+                    self.confirm = None;
+                    return Some(MenuAction::Pin(program, !self.is_pinned(program)));
                 }
                 "menu-remove-ask" => {
                     if let Program::Installed(app) = program {
@@ -1363,9 +1394,9 @@ mod tests {
             assert!(menu.right_button(row(1), b, o, down));
         }
         assert_eq!(menu.confirm, Some(Question::Program(Program::Installed(1))));
-        assert_eq!((menu.lines().count(), menu.line_count()), (3, 3));
+        assert_eq!((menu.lines().count(), menu.line_count()), (4, 4));
         for down in [true, false] {
-            menu.pointer(row(2), b, o, down);
+            menu.pointer(row(3), b, o, down);
         }
         assert_eq!(menu.confirm, None);
         assert!(menu.right_button(row(0), b, o, true) && menu.confirm.is_none());
@@ -1376,7 +1407,7 @@ mod tests {
             (WINE_ROWS, WINE_ROWS)
         );
         for down in [true, false] {
-            assert_eq!(menu.pointer(row(4), b, o, down), (true, None));
+            assert_eq!(menu.pointer(row(5), b, o, down), (true, None));
         }
         assert_eq!(menu.confirm, Some(Question::Remove(0)));
         let lines: Vec<_> = menu.lines().collect();
@@ -1422,8 +1453,8 @@ mod tests {
         assert_eq!(answer(&program, 1), start(Engine::Proton));
         let to = Question::Move(Program::Installed(0));
         assert_eq!(answer(&program, 2), (None, Some(to)));
-        assert_eq!(answer(&program, 3), (None, Some(Question::Remove(0))));
-        assert_eq!(answer(&program, 4), (None, None));
+        assert_eq!(answer(&program, 4), (None, Some(Question::Remove(0))));
+        assert_eq!(answer(&program, 5), (None, None));
         let proton = Menu::ask_proton;
         let library = crate::apps::installer().unwrap();
         let get = MenuAction::Launch {
@@ -1687,6 +1718,42 @@ mod tests {
         }
         assert_eq!(tap(&mut menu, ENTER), None);
         assert!(menu.visible && menu.confirm.is_none() && has(&mut menu, "tools"));
+    }
+
+    #[test]
+    fn a_program_is_pinned_and_unpinned_where_it_is_in_the_menu() {
+        let mut menu = menu_with(&["windows.npp/a/Npp", "org.kde.Zoo"]);
+        let choose = |menu: &mut Menu, row, label| {
+            menu.ask_about(row);
+            let has = |line| matches!(line, Line::Entry { label: own, .. } if own == label);
+            let at = menu.lines().position(has).unwrap();
+            for _ in 1..at {
+                tap(menu, DOWN);
+            }
+            let action = tap(menu, ENTER);
+            // Like a program that is moved: the menu is as before.
+            assert!(menu.visible && menu.confirm.is_none());
+            action
+        };
+        for app in [1, 0] {
+            let program = Program::Installed(app);
+            let pinned = choose(&mut menu, app, PIN);
+            assert_eq!(pinned, Some(MenuAction::Pin(program, true)));
+            menu.docked.set(app, true);
+            assert!(menu.is_pinned(program));
+        }
+        assert_eq!(menu.docked.places(), [1, 0]);
+        let unpinned = choose(&mut menu, 1, UNPIN);
+        let program = Program::Installed(1);
+        assert_eq!(unpinned, Some(MenuAction::Pin(program, false)));
+        menu.docked.set(1, false);
+        assert_eq!(menu.docked.places(), [0]);
+        // The next list says what there is.
+        menu.set_apps(list(&["windows.npp/a/Npp"]));
+        assert!(!menu.is_pinned(Program::Installed(0)));
+        assert!(!menu.is_pinned(Program::Own(0)));
+        menu.own_pins = Pins::DEFAULT;
+        assert!(menu.is_pinned(Program::Own(0)) && !menu.is_pinned(Program::Own(1)));
     }
 
     #[test]

@@ -543,6 +543,8 @@ impl<F: HasOpenFiles, M: Memory> Group<F, M> {
         let mut answer = Vec::new();
         // The ends that it used, or looks at now.
         let mut used = Vec::new();
+        // The open files that it told something of.
+        let mut told = Vec::new();
         while !rest.is_empty() {
             let pid = u32::take(&mut rest).ok_or(BadRequest)?;
             let call = Call::take(&mut rest).ok_or(BadRequest)?;
@@ -561,6 +563,7 @@ impl<F: HasOpenFiles, M: Memory> Group<F, M> {
                     used.push((pipe, End::Write));
                     written = Some(pipe);
                 }
+                Call::Happened(FileEvent::Open { open, .. }) => told.push(open),
                 // It looks at these again and again, and they seldom change.
                 Call::Look(ref ends, ..) => {
                     used.extend(ends.iter().filter(|(_, end)| *end == End::Write));
@@ -579,7 +582,13 @@ impl<F: HasOpenFiles, M: Memory> Group<F, M> {
         self.find_news();
         // What is different from what the process was told since it asked to be woken, and for
         // [`Member::set_watched`](super::Member::set_watched).
-        let watched = self.has_watches();
+        let watched = self.watched();
+        let opens = self.files.open_files();
+        let wanted = told.iter().map(|open| (*open, opens.wanted_of(*open)));
+        let wanted = match watched {
+            0 => Vec::new(),
+            _ => wanted.collect(),
+        };
         let news = self.processes.get_mut(&process).and_then(|process| {
             process.has_news = false;
             process
@@ -621,6 +630,7 @@ impl<F: HasOpenFiles, M: Memory> Group<F, M> {
             ahead,
             direct,
             watched,
+            wanted,
         };
         news.put(&mut answer);
         Ok(answer)
@@ -765,10 +775,11 @@ impl<F: HasOpenFiles, M: Memory> Group<F, M> {
         asked.is_some_and(|asked| !asked.woken)
     }
 
-    /// Whether a program watches files. A process that has asked nothing since then does not know it, and
-    /// needs [`Member::set_watched`](super::Member::set_watched).
-    pub fn has_watches(&mut self) -> bool {
-        self.files.open_files().watches.any()
+    /// Another number when programs can want to hear more of files than before, and 0 while none watches any. A process
+    /// that has asked nothing since then does not know it, and needs
+    /// [`Member::set_watched`](super::Member::set_watched).
+    pub fn watched(&mut self) -> u64 {
+        self.files.open_files().watches.wanted()
     }
 
     /// The processes with a program that got a signal from another one since the last call. They may be

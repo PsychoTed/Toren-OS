@@ -90,6 +90,7 @@ mod target {
     mod app_rights;
     mod apps;
     mod clock;
+    mod dock_pins;
     mod fetch;
     mod graphics;
     mod info;
