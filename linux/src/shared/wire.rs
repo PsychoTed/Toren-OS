@@ -420,6 +420,7 @@ variants! {
         101 Ask(thread: thread, of: of, errand: errand)
         102 TakeAnswer(id: id)
         103 Answer(id: id, result: result)
+        104 MoveOn(open: open, len: len, size: size)
     }
 }
 
@@ -700,6 +701,13 @@ pub enum Call<'a> {
         file: Node,
         len: u64,
     }, // Result<&[u8]>
+    /// The process reads `len` bytes of a file itself that has `size`, or as many as there are from the position on. It moves
+    /// there at once, so that nobody else reads the same.
+    MoveOn {
+        open: OpenFile,
+        len: u64,
+        size: u64,
+    }, // u64: where it was
     WriteNext {
         open: OpenFile,
         file: Node,
