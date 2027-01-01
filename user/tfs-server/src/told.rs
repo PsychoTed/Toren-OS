@@ -61,6 +61,14 @@ impl<D: BlockDevice> Service<D> {
         tree.counts.as_deref().ok_or(ERR_GRANTS_FULL)
     }
 
+    /// The counts of `node` go up for all who know it.
+    pub(super) fn tell_of(&self, node: u64) {
+        let trees = self.trees.list.values();
+        trees
+            .filter(|tree| tree.counts.is_some() && tree.knows(node))
+            .for_each(|tree| tree.tell(node));
+    }
+
     /// Before anybody can see what was changed: each time that somebody is done with this service.
     pub fn tell_changes(&mut self) {
         let Some(fs) = &mut self.fs else { return };

@@ -27,7 +27,7 @@ use toren_linux::{
 
 #[path = "told.rs"]
 pub mod told;
-use told::{Counts, Told};
+use told::{AHEAD, Counts, Since, Told};
 
 /// The most that a request or a reply holds.
 const PAYLOAD: usize = MAX_MESSAGE - HEADER_SIZE;
@@ -52,8 +52,8 @@ pub trait Service {
     ) -> Result<(u32, usize), HostError>;
 
     /// Read from `offset` to `buf`, at most [`SHARED_BYTES`], through shared memory. Fewer only at the
-    /// end of the file. `None`: it did not work out, and messages have to do.
-    fn read_shared(&mut self, _file: Node, _offset: u64, _buf: &mut [u8]) -> Option<usize> {
+    /// end of the file. Also whether that may be kept (`TREE_READ_SHARED`). `None`: it did not work out, and messages have to do.
+    fn read_shared(&mut self, _file: Node, _offset: u64, _buf: &mut [u8]) -> Option<(usize, bool)> {
         None
     }
 
@@ -511,10 +511,43 @@ impl<S: Service> Disk<S> {
         self.call(node, op, parts).map(drop)
     }
 
-    fn read_shared(&mut self, file: Node, offset: u64, buf: &mut [u8]) -> Option<usize> {
+    fn read_shared(&mut self, file: Node, offset: u64, buf: &mut [u8]) -> Option<(usize, bool)> {
         let (place, file) = split(file);
         let service = &mut self.places.get_mut(place)?.service;
         service.read_shared(file, offset, buf)
+    }
+
+    /// Read from `at` what was read ahead. `None`: the service has to be asked.
+    pub fn read_kept(&mut self, file: Node, at: u64, buf: &mut [u8]) -> Option<usize> {
+        let (told, file) = self.told(file)?;
+        told.read(file, at, buf)
+    }
+
+    /// Whether to read [`AHEAD`] bytes from `at`, and not only `len`, and give them to [`Self::keep_part`].
+    pub fn reads_on(&mut self, file: Node, at: u64, len: usize) -> Option<Since> {
+        self.before(file);
+        let (told, file) = self.told(file)?;
+        told.reads_on(file, at, len)
+    }
+
+    pub fn keep_part(&mut self, file: Node, start: u64, since: Since, value: Vec<u8>) {
+        if let Some((told, file)) = self.told(file) {
+            told.keep_part(file, start, since, value);
+        }
+    }
+
+    /// Read from `at`, and more than that for the next time. `None`: it has to be read in the usual way.
+    fn read_ahead(&mut self, file: Node, at: u64, buf: &mut [u8]) -> Option<usize> {
+        let since = self.reads_on(file, at, buf.len())?;
+        let mut value = alloc::vec![0; AHEAD];
+        let (there, can_be_kept) = self.read_shared(file, at, &mut value)?;
+        value.truncate(there);
+        let n = there.min(buf.len());
+        buf[..n].copy_from_slice(&value[..n]);
+        if can_be_kept {
+            self.keep_part(file, at, since, value);
+        }
+        Some(n)
     }
 
     fn write_shared(&mut self, file: Node, offset: u64, data: &[u8]) -> Option<(u64, usize)> {
@@ -684,6 +717,10 @@ impl<S: Service> Files for Disk<S> {
     }
 
     fn read_file(&mut self, file: Node, offset: u64, buf: &mut [u8]) -> Result<usize, HostError> {
+        let known = self.read_kept(file, offset, buf);
+        if let Some(n) = known.or_else(|| self.read_ahead(file, offset, buf)) {
+            return Ok(n);
+        }
         let mut done = 0;
         while done < buf.len() {
             let Some(at) = offset.checked_add(done as u64) else {
@@ -692,7 +729,7 @@ impl<S: Service> Files for Disk<S> {
             let rest = &mut buf[done..];
             if rest.len() >= SHARED_FROM {
                 let len = rest.len().min(SHARED_BYTES);
-                if let Some(n) = self.read_shared(file, at, &mut rest[..len]) {
+                if let Some((n, _)) = self.read_shared(file, at, &mut rest[..len]) {
                     done += n;
                     if n < len {
                         break;

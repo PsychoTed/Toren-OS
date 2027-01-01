@@ -973,7 +973,7 @@ impl Channel for Sharing {
         self.0.counts(place)
     }
 
-    fn read_shared(&mut self, file: Node, offset: u64, buf: &mut [u8]) -> Option<usize> {
+    fn read_shared(&mut self, file: Node, offset: u64, buf: &mut [u8]) -> Option<(usize, bool)> {
         assert!(buf.len() <= SHARED_BYTES);
         self.1 += 1;
         if !self.1.is_multiple_of(3) {
@@ -984,7 +984,7 @@ impl Channel for Sharing {
         let Client(shared, _) = &self.0;
         let n = shared.borrow_mut().0.read_file(file, offset, buf).unwrap();
         self.2.borrow_mut().push((offset, n));
-        Some(n)
+        Some((n, shared.borrow().0.can_be_kept(file)))
     }
 }
 
@@ -1016,12 +1016,10 @@ fn large_reads_use_shared_memory_when_it_works() {
     ];
     assert_eq!(*reads.borrow(), expected);
 
-    // Small ones never ask for it.
+    // A small one does not ask for it.
     reads.borrow_mut().clear();
-    for _ in 0..3 {
-        assert_eq!(files.read_file(file, 5, &mut buf[..16_000]), Ok(16_000));
-        assert!(buf[..16_000] == data[5..16_005]);
-    }
+    assert_eq!(files.read_file(file, 5, &mut buf[..16_000]), Ok(16_000));
+    assert!(buf[..16_000] == data[5..16_005]);
     assert!(reads.borrow().is_empty());
 
     // The copy of a process goes on with another capability for the same folder.
@@ -1029,6 +1027,101 @@ fn large_reads_use_shared_memory_when_it_works() {
     assert_eq!(files.read_file(file, 7, &mut buf[..20_000]), Ok(20_000));
     assert!(buf[..20_000] == data[7..20_007]);
     assert_eq!(*reads.borrow(), [(7, 20_000)]);
+}
+
+/// Whoever reads a file a little at a time asks the service once for many of these, and always gets what is in the file.
+#[test]
+fn small_reads_ask_once_for_many() {
+    const AHEAD: usize = crate::files::told::AHEAD;
+    const PIECE: usize = 1000;
+    /// Reads through shared memory always work, and are counted.
+    struct Reads(Client, Rc<Cell<usize>>, Rc<Cell<usize>>);
+    impl Channel for Reads {
+        fn call(
+            &mut self,
+            op: u32,
+            message: &mut [u8; 4080],
+            len: usize,
+        ) -> Result<(u32, usize), HostError> {
+            self.1.update(|asked| asked + usize::from(op == TREE_READ));
+            self.0.call(op, message, len)
+        }
+        fn counts(&mut self, place: usize) -> Option<Box<dyn Counts>> {
+            self.0.counts(place)
+        }
+        fn read_shared(
+            &mut self,
+            file: Node,
+            offset: u64,
+            buf: &mut [u8],
+        ) -> Option<(usize, bool)> {
+            self.1.update(|asked| asked + 1);
+            self.2.update(|ahead| ahead + 1);
+            let service = &mut self.0.0.borrow_mut().0;
+            let n = service.read_file(file, offset, buf).unwrap();
+            Some((n, service.can_be_kept(file)))
+        }
+    }
+
+    let shared = service();
+    let mut writer = open(&shared, 0);
+    let (asked, ahead) = (Rc::new(Cell::new(0)), Rc::new(Cell::new(0)));
+    let client = Reads(Client(shared.clone(), 0), asked.clone(), ahead.clone());
+    let root = writer.root();
+    let mut reader = Disk::new(client, root);
+    let mut data: Vec<u8> = (0..3 * AHEAD + 500).map(|i| (i / 7) as u8).collect();
+    let file = writer.create(root, b"film", Kind::File, 0o644).unwrap();
+    assert_eq!(writer.write_file(file, 0, &data), Ok(data.len()));
+    let mut read = |at: usize, data: &[u8]| {
+        asked.set(0);
+        let mut buf = [1; PIECE];
+        let n = reader.read_file(file, at as u64, &mut buf).unwrap();
+        let there = data.get(at..).unwrap_or_default();
+        assert_eq!(buf[..n], there[..there.len().min(PIECE)], "{at}");
+        asked.get()
+    };
+
+    // The first one is read alone. All of the file, and what is after its end.
+    assert_eq!(read(0, &data), 1);
+    let pieces = data.len().div_ceil(PIECE) + 3;
+    let questions: usize = (1..pieces).map(|i| read(i * PIECE, &data)).sum();
+    assert!(questions <= 5, "{questions}");
+    // Back to where it has just been, and somewhere else, for which nothing more is read.
+    assert_eq!(read(3 * AHEAD - 2 * PIECE, &data), 0);
+    assert_eq!(read(10, &data), 1);
+
+    // Each change of somebody else is seen.
+    assert_eq!(read(10 + PIECE, &data), 1);
+    assert_eq!(read(10 + 2 * PIECE, &data), 0);
+    data[5000..5003].copy_from_slice(b"new");
+    assert_eq!(writer.write_file(file, 5000, b"new"), Ok(3));
+    assert_eq!(read(4500, &data), 1);
+    assert_eq!(read(4600, &data), 0);
+    data.truncate(5001);
+    writer.set_size(file, 5001).unwrap();
+    assert!(read(4600, &data) > 0);
+
+    // Not if it changes so often that this was of no use.
+    let before = ahead.get();
+    for i in 0..30 {
+        data[4700] = i;
+        assert_eq!(writer.write_file(file, 4700, &[i]), Ok(1));
+        assert_eq!(read(4600, &data), 1);
+    }
+    assert!(ahead.get() - before < 10);
+
+    // Nobody hears what programs change in memory that they share. So nothing is kept from when one can.
+    for _ in 0..10 {
+        read(4600, &data);
+    }
+    assert_eq!(read(4600, &data), 0);
+    writer.hold(file);
+    let memory = map(&shared, 0, file, 0, 1).unwrap().unwrap();
+    assert!(read(4600, &data) > 0);
+    memory.write(4650, b"!");
+    data[4650] = b'!';
+    assert!(read(4600, &data) > 0);
+    assert!(read(4600, &data) > 0);
 }
 
 /// Shared memory for writes that works every second time, and how often it did.

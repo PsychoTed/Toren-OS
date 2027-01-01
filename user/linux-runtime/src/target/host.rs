@@ -324,8 +324,14 @@ impl FileService {
         }
     }
 
-    /// Memory of the service with at most `len` bytes of the file, for [`FileService::copy_lent`], and how many there are.
-    pub fn read_lent(&self, file: Node, offset: u64, len: usize) -> Option<(OwnedHandle, usize)> {
+    /// Memory of the service with at most `len` bytes of the file, for [`FileService::copy_lent`], how many there are, and whether
+    /// they may be kept.
+    pub fn read_lent(
+        &self,
+        file: Node,
+        offset: u64,
+        len: usize,
+    ) -> Option<(OwnedHandle, usize, bool)> {
         const REQUEST: usize = 20;
         let mut bytes = [0; HEADER_SIZE + REQUEST];
         let size = protocol::encode(&mut bytes, TREE_READ_SHARED, REQUEST).ok()?;
@@ -342,7 +348,8 @@ impl FileService {
             return None;
         }
         let there = u32::from_le_bytes(*reply.payload.first_chunk()?) as usize;
-        (there <= len).then_some((memory, there))
+        let can_be_kept = reply.payload.get(4) == Some(&1);
+        (there <= len).then_some((memory, there, can_be_kept))
     }
 
     /// Fill `buf` from there. `None`: the service has begun to use the memory for something else. With the lock.
@@ -459,10 +466,10 @@ impl Service for FileService {
         Ok((reply.op, reply.payload.len()))
     }
 
-    fn read_shared(&mut self, file: Node, offset: u64, buf: &mut [u8]) -> Option<usize> {
-        let (memory, len) = self.read_lent(file, offset, buf.len())?;
+    fn read_shared(&mut self, file: Node, offset: u64, buf: &mut [u8]) -> Option<(usize, bool)> {
+        let (memory, len, can_be_kept) = self.read_lent(file, offset, buf.len())?;
         Self::copy_lent(&memory, &mut buf[..len])?;
-        Some(len)
+        Some((len, can_be_kept))
     }
 
     fn write_shared(
@@ -921,13 +928,20 @@ impl Host for Toren {
                 };
             }
         };
-        match self.jobs.file(thread, &mut work) {
+        let mut step = self.jobs.file(thread, &mut work);
+        if let Step::Done(done) = &mut step
+            && let Some(ahead) = done.ahead.take()
+        {
+            self.shared.keep_part(node, done.at, ahead);
+        }
+        match step {
             Step::Now => Later::Now,
             Step::Busy => Later::Soon,
             Step::Done(Done {
                 at,
                 taken: Some(len),
                 result,
+                ..
             }) => Later::Done(match (result, work) {
                 // Nobody else gets the rest, so it has to be read here.
                 (None | Some(Ok(_)), Work::Read(_, _, buf)) => {
@@ -954,26 +968,46 @@ impl Host for Toren {
                 None => Later::Now,
             },
             Step::New
-                if let (Spot::Next(open), Work::Read(_, _, buf)) = (spot, &work)
+                if let (Spot::Next(open), Work::Read(_, _, buf)) = (spot, &mut work)
                     && let Some(file) = self.shared.direct_for_others(node, open) =>
             {
                 let len = buf.len().min(SHARED_BYTES);
                 match self.shared.take_next(open, node, len) {
                     Ok((_, 0)) => Later::Done(Ok(0)),
-                    Ok((at, len)) => {
-                        self.jobs.add_taken(thread, (node, spot), file, at, len);
-                        Later::Soon
-                    }
+                    Ok((at, len)) => match self.shared.read_kept(node, at, &mut buf[..len]) {
+                        // Exactly so much was taken.
+                        Ok(n) if n == len => Later::Done(Ok(n)),
+                        ahead => {
+                            let ahead = ahead.err().flatten();
+                            self.jobs
+                                .add_taken(thread, (node, spot), file, at, len, ahead);
+                            Later::Soon
+                        }
+                    },
                     Err(e) => Later::Done(Err(e)),
                 }
             }
-            Step::New => match self.shared.direct(node, spot, writes) {
-                Some((file, at)) => match self.jobs.add_file(thread, &work, file, at) {
+            Step::New => {
+                let Some((file, at)) = self.shared.direct(node, spot, writes) else {
+                    return Later::Now;
+                };
+                let mut ahead = None;
+                if let Work::Read(_, _, buf) = &mut work {
+                    match self.shared.read_kept(node, at, buf) {
+                        Ok(n) => {
+                            if let Spot::Next(open) = spot {
+                                self.shared.move_on(open, at, n);
+                            }
+                            return Later::Done(Ok(n));
+                        }
+                        Err(since) => ahead = since,
+                    }
+                }
+                match self.jobs.add_file(thread, &work, file, at, ahead) {
                     true => Later::Soon,
                     false => Later::Now,
-                },
-                None => Later::Now,
-            },
+                }
+            }
         }
     }
 
