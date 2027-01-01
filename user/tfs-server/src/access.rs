@@ -7,7 +7,8 @@
 //! - `tfs-secrets`, for `vm-host` alone: only [`SECRETS_ROOT`] (ADR-0048);
 //! - `tfs-apps`, for the worker that starts installed apps from the desktop (ADR-0065): it reads
 //!   [`INSTALLED_ROOT`], makes and opens the apps' own folders in [`LINUX_APPS_ROOT`], and keeps what the user lets each
-//!   do ([`RIGHTS`]) and where in the menu it is ([`GROUP`]).
+//!   do ([`RIGHTS`]) and where in the menu it is ([`GROUP`]),
+//!   and which of them are pinned to the dock ([`PINS`]).
 //!
 //! The powerbox's own sender on `tfs-powerbox` (badge 0, ADR-0037) is an ordinary client that
 //! may also use the powerbox's private directory ([`POWERBOX_ROOT`]), where it keeps the grants
@@ -95,6 +96,9 @@ pub const RIGHTS: &[u8] = b"rights";
 
 /// The file beside [`RIGHTS`] with the group of the Apps menu that the user has moved the app to. It gives no rights.
 pub const GROUP: &[u8] = b"group";
+
+/// The file in [`APPS_ROOT`] with the installed programs that the user has pinned to the dock. It gives no rights.
+pub const PINS: &[u8] = b".dock";
 
 /// Installed programs (ADR-0065). Whoever installs has the whole folder as a tree, and only one at a time does.
 pub const INSTALLED_ROOT: &[u8] = b"/apps";
@@ -305,7 +309,10 @@ fn check_apps(op: u32, path: &[u8]) -> Option<bool> {
     let in_downloads = path.strip_prefix(&downloads[..downloads_len]);
     let for_app = matches!(in_downloads, Some([_]));
     Some(match op {
-        READ | WRITE => is_choice(path.strip_prefix(own)) || is_choice(in_windows) || torens_choice,
+        READ | WRITE => {
+            let is_pins = in_apps == Some(&[PINS]);
+            is_choice(path.strip_prefix(own)) || is_choice(in_windows) || torens_choice || is_pins
+        }
         CLEAR => {
             one_app && matches!(path[own_len..], [LOOSE, _])
                 || matches!(in_windows, Some([REMOVED, _]))
@@ -682,6 +689,9 @@ mod tests {
             (b"/user/apps/weather/data/rights", false),
             (b"/user/apps/weather/other", false),
             (b"/user/apps/.weather/rights", false),
+            (b"/user/apps/.dock", true),
+            (b"/user/apps/.dock/x", false),
+            (b"/user/apps/linux/.dock", false),
             (b"/user/apps/windows/rights", false),
             (b"/user/rights", false),
         ] {

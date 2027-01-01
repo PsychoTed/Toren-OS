@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: MIT OR Apache-2.0
 """Open the Event Viewer as a user does, on the real kernel's logs.
 
-Needs an ISO built with `make iso APP_FEATURES=calculator/test-trace,event-viewer/test-trace
+Needs an ISO built with `make iso TEXT_FIRST=1 APP_FEATURES=calculator/test-trace,event-viewer/test-trace
 USER_FEATURES=gui-control-server/test-menu-trace` (tools/app-ci.py runs it).
 
 1. A calculator that crashes is a crash among the programs, with the file and the line, and not one among the

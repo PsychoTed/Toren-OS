@@ -3,7 +3,7 @@
 """Boot the ISO and pick a file in the powerbox's trusted dialog (ADR-0037).
 
 Needs an ISO built with
-`make iso USER_FEATURES=gui-control-server/test-powerbox APP_FEATURES=powerbox/test-trace`:
+`make iso TEXT_FIRST=1 USER_FEATURES=gui-control-server/test-powerbox APP_FEATURES=powerbox/test-trace`:
 the compositor then opens one file pick for a window that does not exist as
 soon as the powerbox connects and traces the pick's results, and the dialog
 prints its semantic tree after every frame that changed it.

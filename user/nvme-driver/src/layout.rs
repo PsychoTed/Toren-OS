@@ -51,24 +51,30 @@ pub const SQ_ENTRY: u64 = 64;
 pub const CQ_ENTRY: u64 = 16;
 
 /// One DMA allocation of `DMA_PAGES`: one page each for the admin
-/// submission and completion queues, the I/O queues and the PRP list, then
-/// the bounce buffer (the block service window, 64 KiB). Queues and the PRP
-/// list are page aligned, as memory page size 4 KiB requires.
+/// submission and completion queues, the I/O queues and the PRP lists (one for
+/// each command that is under way), then the bounce buffer. Queues are page
+/// aligned, as memory page size 4 KiB requires, and no PRP list crosses a page.
 pub const ADMIN_SQ: u64 = 0;
 pub const ADMIN_CQ: u64 = PAGE;
 pub const IO_SQ: u64 = 2 * PAGE;
 pub const IO_CQ: u64 = 3 * PAGE;
 pub const PRP_LIST: u64 = 4 * PAGE;
 pub const DATA: u64 = 5 * PAGE;
-pub const DATA_BYTES: u64 = 64 * 1024;
-/// The kernel grants DMA in power-of-two page counts: 21 pages used, 32
-/// allocated (128 KiB of the class's 1 MiB limit).
+/// The longest request of the file service.
+pub const DATA_BYTES: u64 = 448 * 1024;
+/// The most that one command moves. A longer request is several commands that are
+/// under way together, which the disk can work on at the same time.
+pub const COMMAND_BYTES: u64 = 112 * 1024;
+/// Commands that can be under way: a submission queue is full with one entry less than it has.
+pub const COMMANDS: u64 = QUEUE_ENTRIES as u64 - 1;
+pub const PRP_LIST_BYTES: u64 = PAGE / QUEUE_ENTRIES as u64;
+/// The kernel grants DMA in power-of-two page counts: 117 pages used.
 pub const DMA_PAGES: u64 = ((DATA + DATA_BYTES) / PAGE).next_power_of_two();
 
 const _: () =
     assert!(SQ_ENTRY * QUEUE_ENTRIES as u64 <= PAGE && CQ_ENTRY * QUEUE_ENTRIES as u64 <= PAGE);
-const _: () = assert!(DATA_BYTES / PAGE - 1 <= PAGE / 8);
-const _: () = assert!(DMA_PAGES == 32);
+const _: () = assert!((COMMAND_BYTES / PAGE - 1) * 8 <= PRP_LIST_BYTES);
+const _: () = assert!(DMA_PAGES == 128);
 
 /// What the driver needs from `CAP`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -210,7 +216,7 @@ pub fn flush(id: u16, namespace: u32) -> Command {
 /// of a contiguous buffer: PRP1, PRP2 and how many PRP list entries (at
 /// `list`) PRP2 points to. List entry `i` is `data + (i + 1) * PAGE`.
 pub fn prps(data: u64, list: u64, bytes: u64) -> Option<(u64, u64, u64)> {
-    if bytes == 0 || bytes > DATA_BYTES || !data.is_multiple_of(PAGE) {
+    if bytes == 0 || bytes > COMMAND_BYTES || !data.is_multiple_of(PAGE) {
         return None;
     }
     let pages = bytes.div_ceil(PAGE);
@@ -464,8 +470,9 @@ mod tests {
         assert_eq!(prps(data, 0x4000, PAGE), Some((data, 0, 0)));
         assert_eq!(prps(data, 0x4000, PAGE + 512), Some((data, data + PAGE, 0)));
         assert_eq!(prps(data, 0x4000, 3 * PAGE), Some((data, 0x4000, 2)));
-        assert_eq!(prps(data, 0x4000, DATA_BYTES), Some((data, 0x4000, 15)));
-        assert_eq!(prps(data, 0x4000, DATA_BYTES + 512), None);
+        assert_eq!(prps(data, 0x4000, 64 << 10), Some((data, 0x4000, 15)));
+        assert_eq!(prps(data, 0x4000, COMMAND_BYTES), Some((data, 0x4000, 27)));
+        assert_eq!(prps(data, 0x4000, COMMAND_BYTES + 512), None);
         assert_eq!(prps(data, 0x4000, 0), None);
         assert_eq!(prps(data + 8, 0x4000, 512), None);
     }

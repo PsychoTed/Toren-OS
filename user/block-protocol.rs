@@ -38,17 +38,21 @@
 use libtoren::wire::{DecodeError, Packet, header};
 
 pub const PROTOCOL: u16 = 4;
-pub const VERSION: u16 = 2;
+pub const VERSION: u16 = 3;
 
 /// Block size of the protocol (TFS's block size).
 pub const BLOCK: u64 = 4096;
 /// The window: 64 KiB.
 pub const WINDOW_PAGES: u64 = 16;
 pub const WINDOW_BYTES: u64 = WINDOW_PAGES * 4096;
+/// The window of who opens the Toren partition or a system slot can be this large instead: two requests of 448 KiB, so that one can be
+/// under way while the other's data is used.
+pub const LARGE_WINDOW_PAGES: u64 = 224;
 
 /// One capability: the window (READ | WRITE | MAP); empty payload, or in install mode a `u32`
 /// `PART_*`. Reply: `u64 blocks`, `u32 block_size`,
-/// `u32 flags` (`FLAG_*`), for the served partition. One client at a time. `ERR_NO_VOLUME`
+/// `u32 flags` (`FLAG_*`), `u32` the bytes that the disk is given at once (more is allowed, but gains nothing)
+/// and `u32` the bytes of the window that requests can use, which can be fewer than it has, for the served partition. One client at a time. `ERR_NO_VOLUME`
 /// when the disk has no partition the driver may serve.
 pub const OPEN: u32 = 1;
 /// `u64 block`, `u32 count`, `u32 window_offset`. The driver fills the window. Reply: empty.
@@ -248,15 +252,15 @@ pub const R_NAME: usize = 48;
 pub const RECORDS_MAX: usize = 32;
 
 /// The range check of `READ` and `WRITE`, shared by both ends: `count` blocks from `block` lie
-/// on a disk of `blocks` blocks, and `count` blocks from `offset` lie in the window.
-pub fn check(blocks: u64, block: u64, count: u32, offset: u32) -> Result<(), u32> {
+/// on a disk of `blocks` blocks, and `count` blocks from `offset` lie in a window of `window` bytes.
+pub fn check(blocks: u64, block: u64, count: u32, window: u64, offset: u32) -> Result<(), u32> {
     let bytes = u64::from(count) * BLOCK;
     let on_disk = block
         .checked_add(u64::from(count))
         .is_some_and(|end| end <= blocks);
     let in_window = u64::from(offset)
         .checked_add(bytes)
-        .is_some_and(|end| end <= WINDOW_BYTES);
+        .is_some_and(|end| end <= window);
     if count == 0 || !u64::from(offset).is_multiple_of(BLOCK) {
         Err(ERR_MALFORMED)
     } else if !on_disk || !in_window {

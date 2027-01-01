@@ -66,6 +66,7 @@ mod native {
     use crate::desktop_settings::{Layout, Writer};
     use crate::display::Display;
     use crate::dock::{self, Change, Entries, Entry};
+    use crate::installed::{Icon, List};
     use crate::launcher::Menu;
     use crate::placement::{Placement as Windows, Point};
     use crate::rect::Rect;
@@ -121,11 +122,18 @@ mod native {
         pub dock_apps: Slots<Option<usize>>,
         /// Installed apps' own icons, for their windows.
         pub dock_pictures: Slots<Option<u8>>,
+        /// The installed program of each window, by its place in the menu's list.
+        pub dock_installed: Slots<Option<u16>>,
         entries: Entries,
         /// The window with the focus, as last drawn in the dock.
         dock_focus: Option<usize>,
         dock_drawn: Rect,
         dock_press: Option<Option<Entry>>,
+        /// The same for the right button.
+        dock_right_press: Option<Entry>,
+        /// For `Managed::trace_dock`: the entries are others than it has said.
+        #[cfg(feature = "test-menu-trace")]
+        pub dock_changed: bool,
         /// The window with the focus and its app, in `APPS`, beside the start
         /// button (`app_chip`).
         chip: Option<(usize, ChipApp)>,
@@ -157,14 +165,19 @@ mod native {
             // The wallpaper is decoded at the panel's physical size.
             #[cfg(feature = "bundled-wallpaper")]
             let physical = display.physical_output();
-            let pins = if pinned {
-                crate::theme::dock_pins()
-            } else {
-                toren_settings::Pins::EMPTY
+            // The installed ones are not known yet.
+            let pins = dock::Pinned {
+                own: if pinned {
+                    crate::theme::dock_pins()
+                } else {
+                    toren_settings::Pins::EMPTY
+                },
+                installed: &[],
             };
             let none = dock::Windows {
                 apps: &[],
                 pictures: &[],
+                installed: &[],
                 order: &[],
             };
             let mut entries = Entries::default();
@@ -191,10 +204,14 @@ mod native {
                 pinned,
                 dock_apps: Slots::new(),
                 dock_pictures: Slots::new(),
+                dock_installed: Slots::new(),
                 entries,
                 dock_focus: None,
                 dock_drawn: Rect(0, 0, 0, 0),
                 dock_press: None,
+                dock_right_press: None,
+                #[cfg(feature = "test-menu-trace")]
+                dock_changed: true,
                 chip: None,
                 chip_drawn: None,
                 chip_app: None,
@@ -361,7 +378,7 @@ mod native {
         /// The scale changed, so the output has another logical size. A component on its way
         /// stays where it is. The wallpaper is in physical pixels: only another
         /// resolution changes it.
-        pub fn rescale(&mut self, windows: &Windows, display: &Display) {
+        pub fn rescale(&mut self, windows: &Windows, installed: &[u16], display: &Display) {
             let _ = self.release(windows.cursor());
             let output = display.output();
             (self.width, self.height) = (output.width, output.height);
@@ -370,7 +387,7 @@ mod native {
                 let output = display.physical_output();
                 self.wallpaper.fit(output.width, output.height);
             }
-            self.sync_dock(windows);
+            self.sync_dock(windows, installed);
             self.dock_drawn = self.rect(Id::Dock);
         }
 
@@ -573,6 +590,7 @@ mod native {
         pub fn make_room(&mut self, windows: usize) -> Result<(), NoRoom> {
             self.entries.make_room(windows)?;
             self.dock_pictures.make_room(windows)?;
+            self.dock_installed.make_room(windows)?;
             self.dock_apps.make_room(windows)
         }
 
@@ -581,6 +599,7 @@ mod native {
             let of = dock::Windows {
                 apps: &self.dock_apps,
                 pictures: &self.dock_pictures,
+                installed: &self.dock_installed,
                 order: windows.order(),
             };
             of.next(front, |slot| {
@@ -588,20 +607,64 @@ mod native {
             })
         }
 
-        /// Recompute the dock's entries from the windows. Returns the area
+        /// Each entry of the dock, and where to click it.
+        #[cfg(feature = "test-menu-trace")]
+        pub fn dock_entries(&self) -> impl Iterator<Item = (Entry, Point)> + '_ {
+            let Rect(x, y, _, height) = self.rect(Id::Dock);
+            let at = move |index| Point(x + self.entries.centre(index), y + height / 2);
+            let entries = self.entries.iter().enumerate();
+            entries.map(move |(index, entry)| (entry, at(index)))
+        }
+
+        /// The other windows of the program that the one in `slot` is of, and that one.
+        pub fn alike(&self, windows: &Windows, slot: usize, other: usize) -> bool {
+            let of = dock::Windows {
+                apps: &self.dock_apps,
+                pictures: &self.dock_pictures,
+                installed: &self.dock_installed,
+                order: windows.order(),
+            };
+            windows.has_window(other) && !windows.is_dialog(other) && of.alike(slot, other)
+        }
+
+        /// The menu has another list of installed programs, which entries name by their places in it.
+        pub fn forget_dock_press(&mut self) {
+            if let Some(entry) = self.dock_press.as_mut() {
+                *entry = None;
+            }
+            self.dock_right_press = None;
+        }
+
+        /// The right button. The entry of the dock that it has clicked, if it has.
+        pub fn right_button(&mut self, cursor: Point, down: bool) -> (bool, Option<Entry>) {
+            let (entry, _) = self.dock_pointer(cursor);
+            if down {
+                self.dock_right_press = entry;
+                return (entry.is_some(), None);
+            }
+            let pressed = self.dock_right_press.take();
+            (pressed.is_some(), pressed.filter(|_| pressed == entry))
+        }
+
+        /// Recompute the dock's entries from the windows, and from what the user has pinned there of the installed programs. Returns the area
         /// to repaint when the dock changed.
-        pub fn sync_dock(&mut self, windows: &Windows) -> Option<Rect> {
+        pub fn sync_dock(&mut self, windows: &Windows, installed: &[u16]) -> Option<Rect> {
             // A modal dialog has no entry of its own: it belongs to its
             // parent's (ADR-0037), and never minimizes on its own.
             let listed = |slot| windows.has_window(slot) && !windows.is_dialog(slot);
-            let pins = if self.pinned {
-                crate::theme::dock_pins()
-            } else {
-                toren_settings::Pins::EMPTY
+            // Without the menu there are no installed ones.
+            let pins = dock::Pinned {
+                own: if self.pinned {
+                    crate::theme::dock_pins()
+                } else {
+                    toren_settings::Pins::EMPTY
+                },
+                installed,
             };
             let of = dock::Windows {
                 apps: &self.dock_apps,
                 pictures: &self.dock_pictures,
+                installed: &self.dock_installed,
                 order: windows.order(),
             };
             let minimized = |slot| windows.minimized(slot);
@@ -612,8 +675,10 @@ mod native {
                 Change::None if same => return None,
                 // A background launch or a pin edit must not retarget a held press.
                 Change::Entries => {
-                    if let Some(entry) = self.dock_press.as_mut() {
-                        *entry = None;
+                    self.forget_dock_press();
+                    #[cfg(feature = "test-menu-trace")]
+                    {
+                        self.dock_changed = true;
                     }
                 }
                 _ => {}
@@ -837,7 +902,12 @@ mod native {
             )
         }
 
-        pub fn paint_dock(&self, display: &Display, cursor: Point) -> Result<(), Error> {
+        pub fn paint_dock(
+            &self,
+            display: &Display,
+            cursor: Point,
+            apps: Option<&List>,
+        ) -> Result<(), Error> {
             if !self.shown(Id::Dock) {
                 return Ok(());
             }
@@ -870,6 +940,7 @@ mod native {
                 let centre = x + self.entries.centre(i);
                 let (app, active, small) = match entry {
                     Entry::App(index) => (Some(index), false, false),
+                    Entry::Installed(_) => (None, false, false),
                     // Of several windows the one in front speaks for all.
                     Entry::Window(slot) | Entry::Group(slot) => (
                         self.dock_apps[slot],
@@ -913,6 +984,10 @@ mod native {
                 let top = y + 5 + u32::from(over && pressed);
                 let picture = match entry {
                     Entry::Window(slot) | Entry::Group(slot) => self.dock_pictures[slot],
+                    Entry::Installed(index) => match apps.map(|apps| apps.icon(index)) {
+                        Some(Icon::At(number)) => Some(number),
+                        _ => None,
+                    },
                     Entry::App(_) => None,
                 };
                 match picture {

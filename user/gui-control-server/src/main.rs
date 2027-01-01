@@ -97,6 +97,8 @@ mod window_switch;
 #[cfg(any(target_os = "none", test))]
 mod plan_view;
 #[cfg(any(target_os = "none", test))]
+mod popup;
+#[cfg(any(target_os = "none", test))]
 mod power_view;
 #[cfg(any(target_os = "none", test))]
 mod programs;
@@ -205,7 +207,9 @@ mod target {
     };
     use super::plan_view;
     use super::pointer::{At, Deliveries};
+    use super::popup::{About, Answer as PopupAnswer, Popup, Row as PopupRow};
     use super::power_view::{Controls, TrustedAction, buttons};
+    use super::programs::Program;
     use super::protect_view;
     use super::rect::Rect;
     use super::sak::KeyEvent;
@@ -544,6 +548,8 @@ mod target {
             unshown: None,
             wifi: WifiPanel::new(start.capability("wifi").is_some()),
             wifi_drawn: None,
+            popup: Popup::default(),
+            popup_drawn: None,
             volume: VolumePanel::new(),
             volume_drawn: None,
         }))
@@ -708,7 +714,7 @@ mod target {
         // Before the first paint, so the desktop starts in the saved theme.
         super::theme::start(settings, notification);
         if let Some(m) = pixels.managed.as_mut() {
-            m.desktop.sync_dock(&m.layout);
+            m.desktop.sync_dock(&m.layout, &[]);
             // No installed app has a window yet.
             m.desktop.sync_chip(&m.layout, |_| None);
         }
@@ -871,6 +877,7 @@ mod target {
                 };
                 let wifi_deadline = pixels.sync_wifi(wifi.as_mut(), trusted.get())?;
                 pixels.sync_volume(sound.as_ref(), trusted.get())?;
+                pixels.sync_popup(trusted.get())?;
                 let clock_deadline = if !trusted.get()
                     && let (Some(_), Some(managed)) =
                         (pixels.displays.first(), pixels.managed.as_mut())
@@ -1019,6 +1026,7 @@ mod target {
                         .and_then(|m| m.menu.as_ref())
                         .map(Menu::state);
                     let mut menu_action = None;
+                    let mut popup_answer = None;
                     // Relative motion arrives one axis at a time. Evaluate
                     // intent once per input batch, after both axes have moved.
                     let mut menu_motion = false;
@@ -1065,6 +1073,7 @@ mod target {
                                     if cycle {
                                         managed.wifi.close();
                                         managed.volume.close();
+                                        managed.popup.close();
                                     }
                                     if consumed {
                                         return Ok(());
@@ -1076,6 +1085,15 @@ mod target {
                                         && (managed.wifi.key(key) || managed.volume.key(key))
                                     {
                                         return Ok(());
+                                    }
+                                    if !matches!(key.scancode, SUPER | OTHER_SUPER)
+                                        && !managed.menu.as_ref().is_some_and(Menu::super_held)
+                                    {
+                                        let (taken, answer) = managed.popup.key(key);
+                                        popup_answer = popup_answer.or(answer);
+                                        if taken {
+                                            return Ok(());
+                                        }
                                     }
                                     // F11 toggles full screen; Esc leaves it unless the
                                     // app uses Esc (ADR-0033 section 8). Their releases
@@ -1125,6 +1143,7 @@ mod target {
                                     if menu.visible {
                                         managed.wifi.close();
                                         managed.volume.close();
+                                        managed.popup.close();
                                     }
                                     #[cfg(feature = "test-menu-trace")]
                                     if handled && !key.pressed {
@@ -1297,6 +1316,12 @@ mod target {
                                 {
                                     return Ok(());
                                 }
+                                if button == PointerButton::Right
+                                    && let Some(managed) = pixels.managed.as_mut()
+                                    && managed.right_button(pressed)
+                                {
+                                    return Ok(());
+                                }
                                 if let Some(managed) = pixels.managed.as_mut()
                                     && !(pressed && managed.holds_press(time)?)
                                 {
@@ -1333,6 +1358,13 @@ mod target {
                                     }
                                     let place = managed.volume_place();
                                     if managed.volume.button(pressed, place, cursor) {
+                                        return Ok(());
+                                    }
+                                    let output = managed.desktop.output();
+                                    let (taken, answer) =
+                                        managed.popup.button(pressed, output, cursor);
+                                    popup_answer = popup_answer.or(answer);
+                                    if taken {
                                         return Ok(());
                                     }
                                     if pressed {
@@ -1419,6 +1451,10 @@ mod target {
                                                 entry => entry,
                                             };
                                             match entry {
+                                                Some(Entry::Installed(app)) => {
+                                                    menu_action =
+                                                        Some(MenuAction::Installed(app, None));
+                                                }
                                                 Some(Entry::App(index)) => {
                                                     menu_action = Some(MenuAction::Launch {
                                                         index: index as u32,
@@ -1582,6 +1618,41 @@ mod target {
                     )
                     .map_err(|_| input_failure(handle))?;
                     left_trusted = core::mem::take(&mut trusted_power.left) && !trusted.get();
+                    if let Some(answer) = popup_answer.filter(|_| !trusted.get())
+                        && let Some(managed) = pixels.managed.as_deref_mut()
+                    {
+                        match answer {
+                            PopupAnswer::Start(id) => {
+                                menu_action = managed.program(&id).map(|program| match program {
+                                    Program::Own(app) => MenuAction::Launch {
+                                        index: app as u32,
+                                        place: "",
+                                    },
+                                    Program::Installed(app) => MenuAction::Installed(app, None),
+                                });
+                            }
+                            PopupAnswer::Pin(id, on) => {
+                                let program = managed.program(&id);
+                                menu_action = program.map(|program| MenuAction::Pin(program, on));
+                            }
+                            PopupAnswer::Close(slot, several) => {
+                                let (desktop, layout) = (&managed.desktop, &managed.layout);
+                                for (other, connection) in slots.iter_mut().enumerate() {
+                                    let same = several && desktop.alike(layout, slot, other);
+                                    if let Some(connection) = connection
+                                        && (other == slot || same)
+                                    {
+                                        window_serial = window_serial
+                                            .checked_add(1)
+                                            .ok_or(Error::InvalidArgument)?;
+                                        connection
+                                            .client
+                                            .request_close(window_serial, clock_get()?);
+                                    }
+                                }
+                            }
+                        }
+                    }
                     if let Some(item) = tray_clicked
                         && !trusted.get()
                         && let Some(managed) = pixels.managed.as_deref_mut()
@@ -1681,6 +1752,13 @@ mod target {
                                 pixels.repaint_managed(rect)?;
                             }
                         }
+                        if let Some(MenuAction::Pin(Program::Own(app), on)) = menu_action
+                            && !super::theme::pin(app, on)
+                        {
+                            let name = super::i18n::text(super::apps::APPS[app].label);
+                            let message = if on { "dock-full" } else { "dock-not-pinned" };
+                            pixels.notify(message, name, true)?;
+                        }
                         if let Some(MenuAction::OpenWithOwn(app)) = menu_action {
                             let path = compositor.picker().opening().map(|(_, path)| path);
                             if let Some(ending) = path.and_then(Ending::of)
@@ -1709,6 +1787,13 @@ mod target {
                             if let Some(MenuAction::Remove(app)) = menu_action {
                                 let apps = menu.apps;
                                 installed.remove(apps.id(app), apps.name(app))?;
+                            }
+                            if let Some(MenuAction::Pin(Program::Installed(app), on)) = menu_action
+                            {
+                                let id = AppId::new(menu.apps.id(app));
+                                if installed.pin(id, on)? {
+                                    menu.docked.set(app, on);
+                                }
                             }
                             if let Some(MenuAction::Move(program, kind)) = menu_action {
                                 let id = menu.id_of(program);
@@ -1740,6 +1825,9 @@ mod target {
                                 managed.start_note.start(ticket, name, clock_get()?);
                                 installed.launch((id, engine), name.as_str(), layout, windows)?;
                             }
+                        }
+                        if matches!(menu_action, Some(MenuAction::Pin(Program::Installed(_), _))) {
+                            pixels.sync_dock()?;
                         }
                         if let Some(MenuAction::Launch { index, place }) = menu_action
                             && let Some(worker) = worker.as_mut()
@@ -2052,7 +2140,11 @@ mod target {
                         Some(InstalledDone::List(apps)) => {
                             let has_openers = apps.openers().next().is_some();
                             compositor.picker().set_has_openers(has_openers);
-                            pixels.show_installed(apps, !trusted.get())?;
+                            pixels.show_installed(
+                                apps,
+                                installed.waiting_pins(),
+                                !trusted.get(),
+                            )?;
                             if let Some((Step::Lists, path)) = compositor.picker().opening() {
                                 let own = super::apps::opener(path);
                                 let next = match own {
@@ -2116,6 +2208,11 @@ mod target {
                             let name = pixels.name_of(id);
                             let paint = !trusted.get();
                             pixels.notify("app-rights-not-changed", name.as_str(), paint)?;
+                        }
+                        Some(InstalledDone::NotPinned(id)) => {
+                            let name = pixels.name_of(id);
+                            let paint = !trusted.get();
+                            pixels.notify("dock-not-pinned", name.as_str(), paint)?;
                         }
                         Some(InstalledDone::Moved(id, kind, is_done)) => {
                             let paint = !trusted.get();
@@ -2322,7 +2419,9 @@ mod target {
                         let (rects, deadline) = managed.desktop.sync_autohide(
                             maximized,
                             menu_open,
-                            managed.wifi.is_open() || managed.volume.is_open(),
+                            managed.wifi.is_open()
+                                || managed.volume.is_open()
+                                || managed.popup.is_open(),
                             clock_get()?,
                         );
                         managed.autohide_deadline = deadline;
@@ -4400,6 +4499,9 @@ mod target {
         wifi: WifiPanel,
         /// Where it is on screen.
         wifi_drawn: Option<Rect>,
+        /// The menu of an entry in the dock, and where that is on screen.
+        popup: Popup,
+        popup_drawn: Option<Rect>,
         /// The volume under the loudspeaker, and where that is on screen.
         volume: VolumePanel,
         volume_drawn: Option<Rect>,
@@ -4495,6 +4597,7 @@ mod target {
         /// Give the windows of installed apps their icons in the dock. True: some got one.
         fn show_pictures(&mut self) -> bool {
             let mut new = false;
+            self.desktop.forget_dock_press();
             for slot in 0..self.desktop.dock_pictures.len() {
                 new |= self.show_picture(slot);
             }
@@ -4508,11 +4611,88 @@ mod target {
                 return false;
             };
             let app = self.started.app(slot).and_then(|id| menu.apps.find(id));
+            self.desktop.dock_installed[slot] = app.and_then(|app| u16::try_from(app).ok());
             // One that is removed keeps its icon as long as it runs.
             let Some(Icon::At(number)) = app.map(|app| menu.apps.icon(app)) else {
                 return false;
             };
             self.desktop.dock_pictures[slot].replace(number) != Some(number)
+        }
+
+        /// The right button, which opens the menu of an entry in the dock. `false`: it is not for that.
+        fn right_button(&mut self, down: bool) -> bool {
+            let was_open = down && self.popup.is_open();
+            if down {
+                self.popup.close();
+            }
+            // What covers the dock takes the click.
+            let covered = self.layout.fullscreen_top().is_some() || self.front_dialog().is_some();
+            if down && (covered || self.wifi.is_open() || self.volume.is_open()) {
+                return was_open;
+            }
+            let cursor = self.layout.cursor();
+            let (taken, entry) = self.desktop.right_button(cursor, down);
+            if let Some(entry) = entry.filter(|_| !covered) {
+                let about = self.about_entry(entry);
+                self.popup.open(cursor, about);
+            }
+            taken || was_open
+        }
+
+        fn about_entry(&self, entry: Entry) -> About {
+            let program = match entry {
+                Entry::App(app) => Some(Program::Own(app)),
+                Entry::Installed(app) => Some(Program::Installed(app)),
+                Entry::Window(slot) | Entry::Group(slot) => {
+                    let own = self.desktop.dock_apps[slot].map(Program::Own);
+                    let installed = self.desktop.dock_installed[slot];
+                    own.or(installed.map(|app| Program::Installed(app.into())))
+                }
+            };
+            // The window that installs Toren has a place of its own, and cannot be there.
+            let setup = super::apps::setup().map(|app| Program::Own(app as usize));
+            let program = program.filter(|program| Some(*program) != setup);
+            let menu = self.menu.as_ref();
+            let known = menu.zip(program);
+            About {
+                id: known.map_or(AppId::EMPTY, |(menu, own)| AppId::new(own.id(menu.apps))),
+                window: match entry {
+                    Entry::Window(slot) | Entry::Group(slot) => Some(slot),
+                    _ => None,
+                },
+                several: matches!(entry, Entry::Group(_)),
+                pinned: known.is_some_and(|(menu, own)| menu.is_pinned(own)),
+            }
+        }
+
+        /// The program with exactly this id.
+        fn program(&self, id: &AppId) -> Option<Program> {
+            let own = super::apps::APPS.iter();
+            let own = own.map(|app| app.id).position(|own| own == id.as_str());
+            let installed = || self.menu.as_ref()?.apps.exactly(id.as_str());
+            let own = own.map(Program::Own);
+            own.or_else(|| installed().map(Program::Installed))
+        }
+
+        /// `gui-dock: <x> <y> <what>` for each entry, with where to click it, and `gui-dock-end` (`apps/menu-groups.py`).
+        #[cfg(feature = "test-menu-trace")]
+        fn trace_dock(&mut self) {
+            use super::input::trace_line;
+            if !core::mem::take(&mut self.desktop.dock_changed) {
+                return;
+            }
+            for (entry, Point(x, y)) in self.desktop.dock_entries() {
+                let about = self.about_entry(entry);
+                let what = match about.window {
+                    Some(_) => "window",
+                    None => "app",
+                };
+                trace_line(format_args!(
+                    "gui-dock: {x} {y} {what} {}",
+                    about.id.as_str()
+                ));
+            }
+            trace_line(format_args!("gui-dock-end"));
         }
 
         fn open_window(&mut self, slot: usize) {
@@ -4624,6 +4804,7 @@ mod target {
             if self.menu.as_ref().is_some_and(|menu| menu.visible)
                 || self.wifi.is_open()
                 || self.volume.is_open()
+                || self.popup.is_open()
                 || (self.desktop.covers(self.layout.cursor()) && !self.on_dialog())
             {
                 return None;
@@ -4711,6 +4892,7 @@ mod target {
             let at = |slot: usize| self.layout.relative(slot).map(|(x, y)| At { slot, x, y });
             let menu_open = self.wifi.is_open()
                 || self.volume.is_open()
+                || self.popup.is_open()
                 || self.menu.as_ref().is_some_and(|menu| menu.visible);
             let under = self
                 .layout
@@ -4745,22 +4927,14 @@ mod target {
             [a, b, c, d, e, f, menu]
         }
 
-        /// The start menu tree (ADR-0031 section 2): groups on the left,
-        /// the selected group's entries on the right. The selection is an
-        /// accent bar and bright text; missing apps are dimmed.
-        fn paint_menu(
+        /// What a menu is drawn on. Returns the colour of its lines.
+        fn paint_menu_panel(
             desktop: &super::desktop::Desktop,
             display: &Display,
-            menu: &Menu,
-            rect: Rect,
-        ) -> Result<(), Error> {
-            use super::i18n::text;
-            use super::installed::Icon;
-            use super::launcher::Hit;
-            use super::launcher::{ENTRIES_WIDTH, GROUPS_WIDTH, Line, ROW_HEIGHT, SCROLLBAR_WIDTH};
-            let Rect(x, y, w, h) = rect;
+            Rect(x, y, w, h): Rect,
+            radius: u32,
+        ) -> Result<[u8; 3], Error> {
             let colours = palette();
-            let radius = u32::from(super::theme::style().corner_radius).min(h / 2);
             let light = core::array::from_fn(|i| {
                 ((u16::from(colours.surface_raised[i]) * 3 + u16::from(colours.text_bright[i])) / 4)
                     as u8
@@ -4786,10 +4960,96 @@ mod target {
                 )?;
             }
             if h == 0 {
-                return Ok(());
+                return Ok(light);
             }
             let inset = super::window_style::inset(radius, 0);
             display.fill_rect(x + inset, y, w - 2 * inset, 1, light)?;
+            Ok(light)
+        }
+
+        /// The menu of an entry in the dock.
+        fn paint_popup(&self, display: &Display, place: Rect) -> Result<(), Error> {
+            use super::launcher::ROW_HEIGHT;
+            let Rect(x, y, width, height) = place;
+            let colours = palette();
+            let radius = u32::from(super::theme::style().corner_radius).min(height / 2);
+            Self::paint_menu_panel(&self.desktop, display, place, radius)?;
+            let id = self.popup.about().map_or(AppId::EMPTY, |about| about.id);
+            let apps = self.menu.as_ref().map(|menu| menu.apps);
+            let program = self.program(&id).zip(apps);
+            for (at, (row, selected, pressed)) in self.popup.rows().enumerate() {
+                let top = y + at as u32 * ROW_HEIGHT;
+                let colour = match selected {
+                    true => colours.text_bright,
+                    false => colours.text,
+                };
+                if selected {
+                    let fill = match pressed {
+                        true => colours.background,
+                        false => colours.surface,
+                    };
+                    for line in 0..20 {
+                        let pad = super::window_style::inset(radius.min(6), line.min(19 - line));
+                        let row = Rect(x + 4 + pad, top + 2 + line, width - 8 - 2 * pad, 1);
+                        display.fill_rect(row.0, row.1, row.2, row.3, fill)?;
+                    }
+                    let mark = if pressed { 4 } else { 3 };
+                    display.fill_rect(x + 4, top + 4, mark, 16, colours.accent)?;
+                }
+                let label = match row {
+                    PopupRow::Text(label) => super::i18n::text(label),
+                    PopupRow::Program => {
+                        if let Some((program, apps)) = program {
+                            Self::paint_icon(display, program.icon(apps), x + 10, top + 2, colour);
+                        }
+                        program.map_or("", |(program, apps)| program.name(apps))
+                    }
+                };
+                // A letter that the font lacks must not stop the compositor.
+                let _ = display.text_in(x + 38, top + 4, width - 46, label, colour);
+            }
+            Ok(())
+        }
+
+        /// A program's icon in a menu.
+        fn paint_icon(
+            display: &Display,
+            icon: super::installed::Icon,
+            x: u32,
+            y: u32,
+            colour: [u8; 3],
+        ) {
+            use super::installed::Icon;
+            match icon {
+                Icon::At(number) => {
+                    display.picture(x, y, 20, super::installed_worker::picture(number));
+                }
+                Icon::Own(app) => {
+                    display.mask(x, y, colour, super::apps::dock_mask(Some(app.into())));
+                }
+                Icon::Unknown | Icon::Missing => {}
+            }
+        }
+
+        /// The start menu tree (ADR-0031 section 2): groups on the left,
+        /// the selected group's entries on the right. The selection is an
+        /// accent bar and bright text; missing apps are dimmed.
+        fn paint_menu(
+            desktop: &super::desktop::Desktop,
+            display: &Display,
+            menu: &Menu,
+            rect: Rect,
+        ) -> Result<(), Error> {
+            use super::i18n::text;
+            use super::launcher::Hit;
+            use super::launcher::{ENTRIES_WIDTH, GROUPS_WIDTH, Line, ROW_HEIGHT, SCROLLBAR_WIDTH};
+            let Rect(x, y, _, h) = rect;
+            let colours = palette();
+            let radius = u32::from(super::theme::style().corner_radius).min(h / 2);
+            let light = Self::paint_menu_panel(desktop, display, rect, radius)?;
+            if h == 0 {
+                return Ok(());
+            }
             display.fill_rect(x + GROUPS_WIDTH - 1, y + 4, 1, h - 8, light)?;
             let rows = h / ROW_HEIGHT;
             let row_y = |row: usize| y + row as u32 * ROW_HEIGHT;
@@ -4876,17 +5136,7 @@ mod target {
                             false => colours.text,
                         };
                         let top = row_y(row);
-                        match icon {
-                            Icon::At(number) => {
-                                let picture = super::installed_worker::picture(number);
-                                display.picture(left + 10, top + 2, 20, picture);
-                            }
-                            Icon::Own(app) => {
-                                let mask = super::apps::dock_mask(Some(app.into()));
-                                display.mask(left + 10, top + 2, colour, mask);
-                            }
-                            Icon::Unknown | Icon::Missing => {}
-                        }
+                        Self::paint_icon(display, icon, left + 10, top + 2, colour);
                         // With no icon too, so that the names stand under each other.
                         display.text_in(left + 38, top + 4, text_width - 30, name, colour)?;
                         continue;
@@ -5251,10 +5501,11 @@ mod target {
                 // window covers them; then only its indicator shows.
                 let covered = managed.layout.fullscreen_top();
                 if covered.is_none() {
+                    let apps = managed.menu.as_ref().map(|menu| menu.apps);
                     managed.desktop.paint_widgets(display)?;
                     managed
                         .desktop
-                        .paint_dock(display, managed.layout.cursor())?;
+                        .paint_dock(display, managed.layout.cursor(), apps)?;
                     if damage.intersect(managed.desktop.clock_rect()).is_some() {
                         managed.desktop.paint_clock(display, self.snapshot)?;
                     }
@@ -5296,6 +5547,9 @@ mod target {
                     let rect =
                         menu.menu_rect(managed.desktop.apps_rect(), managed.desktop.output());
                     Managed::paint_menu(&managed.desktop, display, menu, rect)?;
+                }
+                if let Some(place) = managed.popup.place(managed.desktop.output()) {
+                    managed.paint_popup(display, place)?;
                 }
                 if let Some(place) = managed.wifi_place() {
                     if managed.wifi_asks() {
@@ -5558,7 +5812,15 @@ mod target {
             let Some(managed) = self.managed.as_mut() else {
                 return Ok(());
             };
-            let dock = managed.desktop.sync_dock(&managed.layout);
+            let installed = managed.menu.as_mut().map(|menu| {
+                menu.own_pins = super::theme::dock_pins();
+                menu.docked.places()
+            });
+            let dock = managed
+                .desktop
+                .sync_dock(&managed.layout, installed.unwrap_or(&[]));
+            #[cfg(feature = "test-menu-trace")]
+            managed.trace_dock();
             let menu = managed.menu.as_ref();
             let started = &managed.started;
             let name = |slot| {
@@ -5591,7 +5853,12 @@ mod target {
             super::scale::set(percent);
             let output = display.output();
             managed.layout.rescale(output.width, output.height);
-            managed.desktop.rescale(&managed.layout, display);
+            managed.popup.close();
+            let docked = managed
+                .menu
+                .as_ref()
+                .map_or(&[][..], |menu| menu.docked.places());
+            managed.desktop.rescale(&managed.layout, docked, display);
             if let Some(menu) = managed.menu.as_mut() {
                 menu.dismiss();
             }
@@ -5673,6 +5940,7 @@ mod target {
         fn show_installed(
             &mut self,
             apps: &'static super::installed::List,
+            waiting: impl Iterator<Item = (AppId, bool)>,
             paint: bool,
         ) -> Result<(), Error> {
             let Some(managed) = self.managed.as_deref_mut() else {
@@ -5684,15 +5952,21 @@ mod target {
             let (button, output) = (managed.desktop.apps_rect(), managed.desktop.output());
             let before = menu.menu_rect(button, output);
             menu.set_apps(apps);
+            for (id, on) in waiting {
+                if let Some(app) = apps.exactly(id.as_str()) {
+                    menu.docked.set(app, on);
+                }
+            }
             menu.fit(button, output);
             let after = menu.menu_rect(button, output);
             let open = menu.visible;
-            let dock = managed
-                .show_pictures()
-                .then(|| managed.desktop.rect(toren_settings::Component::Dock));
+            let is_new = managed.show_pictures() || !apps.docked.places().is_empty();
+            let dock = is_new.then(|| managed.desktop.rect(toren_settings::Component::Dock));
             if !paint {
                 return Ok(());
             }
+            // What is pinned can be another, or have its icon now.
+            self.sync_dock()?;
             if let Some(dock) = dock {
                 self.repaint_managed(dock)?;
             }
@@ -5942,6 +6216,38 @@ mod target {
             Ok(())
         }
 
+        /// Show what changed in the menu of an entry in the dock.
+        fn sync_popup(&mut self, secure_attention: bool) -> Result<(), Error> {
+            let Some(managed) = self.managed.as_deref_mut() else {
+                return Ok(());
+            };
+            if secure_attention {
+                // Leaving that view paints everything.
+                managed.popup.interrupt();
+                managed.popup_drawn = None;
+                return Ok(());
+            }
+            if managed.layout.fullscreen_top().is_some() || managed.front_dialog().is_some() {
+                managed.popup.close();
+            }
+            let output = managed.desktop.output();
+            managed.popup.follow(output, managed.layout.cursor());
+            if managed.popup.take_changed() {
+                let place = managed.popup.place(output);
+                let old = core::mem::replace(&mut managed.popup_drawn, place);
+                #[cfg(feature = "test-menu-trace")]
+                if old != place {
+                    let Rect(x, y, _, height) = place.unwrap_or(Rect(0, 0, 0, 0));
+                    super::input::trace_line(format_args!("gui-popup: {x} {y} {height}"));
+                }
+                let old = old.filter(|_| old != place);
+                for rect in [old, place].into_iter().flatten() {
+                    self.repaint_managed(rect)?;
+                }
+            }
+            Ok(())
+        }
+
         /// Hide the notice once its time is up, and say that an app starts when no other notice is in the way. Returns when
         /// to look again.
         fn expire_notice(&mut self) -> Result<Option<u64>, Error> {
@@ -6057,6 +6363,10 @@ mod target {
                     managed.launch_focus.closed(slot);
                     managed.desktop.dock_apps[slot] = None;
                     managed.desktop.dock_pictures[slot] = None;
+                    managed.desktop.dock_installed[slot] = None;
+                    if managed.popup.about().and_then(|about| about.window) == Some(slot) {
+                        managed.popup.close();
+                    }
                     managed.started.closed(slot);
                     managed.titles[slot] = None;
                     managed.pending_titles[slot] = None;

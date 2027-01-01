@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: MIT OR Apache-2.0
 """Boot the ISO and open a photo in Pictures.
 
-Needs an ISO built with `make iso USER_FEATURES=gui-control-server/test-menu-trace
+Needs an ISO built with `make iso TEXT_FIRST=1 USER_FEATURES=gui-control-server/test-menu-trace
 APP_FEATURES=picture-viewer/test-trace,powerbox/test-trace`.
 
 1. The shell copies a JPEG and a file that is no picture from a FAT disk into the home folder.
