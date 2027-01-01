@@ -158,3 +158,14 @@ So **what an app read stays in memory** until others need that memory, and the a
 - A `linux` command and the user's home as a folder are as before: what they read goes with them.
 
 **Turned down:** sharing the parts of a runtime between apps. It would save one more reading for each app, and tell each what the others use.
+
+Measured on the same ThinkPad (KVM, two cores with four threads), four starts in a row after a restart. MB is what was read from the disk until the window showed:
+
+| Start | Window before | Window after | Page before | Page after | MB before | MB after |
+|---|---|---|---|---|---|---|
+| 1 | 14.0 s | 13.4 s | 17.9 s | 19.6 s | 457 | 449 |
+| 2 | 10.3 s | 6.6 s | 14.9 s | 12.6 s | 448 | 85 |
+| 3 | 11.5 s | 5.7 s | 17.3 s | 8.0 s | 439 | 29 |
+| 4 | 11.6 s | 5.7 s | 17.5 s | 7.8 s | 431 | 27 |
+
+The first start after a restart is as slow as before. What is left of the others is not the disk.
