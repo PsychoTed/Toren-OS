@@ -41,6 +41,9 @@ None of this was in the roadmap of 0.4:
 * **Chromium's sandbox on Toren** ([ADR-0063](adr/0063-confining-chromiums-processes.md)), and the first part of the protection against
   fingerprints ([ADR-0068](adr/0068-protection-against-browser-fingerprints.md)).
 * **Touchpads on I2C**, with an interpreter for ACPI's AML in user mode ([ADR-0035](adr/0035-acpi-aml-in-user-space.md)).
+  Since 2027-01-01 a precision touchpad says where each finger is, and `i2c-hid-driver` makes tap to click, right click and
+  two-finger scrolling of it. Not tried on a real pad yet ([#733](https://github.com/PsychoTed/Toren-OS/issues/733)). Left: smooth and sideways
+  scrolling (the kernel takes whole steps of a wheel), a setting for speed and taps, and ignoring the pad while somebody types.
 * **A hardware test image** for outside testers ([HWTEST.md](HWTEST.md)), and logs of crashes, the system and the hardware
   ([ADR-0046](adr/0046-logs-for-crashes-the-system-and-the-hardware.md)).
 * **Import and export of themes** ([THEMES.md](THEMES.md)), time zones, the clock from the network, and a weather app.

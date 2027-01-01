@@ -12,7 +12,12 @@ pub const MAX_REPORT_DESCRIPTOR: usize = 4096;
 pub const MAX_INPUT: usize = 512;
 
 const OPCODE_RESET: u8 = 1;
+const OPCODE_SET_REPORT: u8 = 3;
 const OPCODE_SET_POWER: u8 = 8;
+/// The report type of a feature report in a command (7.1.1.1).
+const FEATURE: u8 = 3 << 4;
+/// The largest command with a feature report of [`crate::precision::MAX_FEATURE`] bytes.
+pub const MAX_COMMAND: usize = 10 + crate::precision::MAX_FEATURE;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Descriptor {
@@ -21,6 +26,7 @@ pub struct Descriptor {
     pub input_register: u16,
     pub max_input_length: u16,
     pub command_register: u16,
+    pub data_register: u16,
     pub vendor: u16,
     pub product: u16,
     pub version: u16,
@@ -50,6 +56,7 @@ impl Descriptor {
             input_register: le16(bytes, 8),
             max_input_length: le16(bytes, 10),
             command_register: le16(bytes, 16),
+            data_register: le16(bytes, 18),
             vendor: le16(bytes, 20),
             product: le16(bytes, 22),
             version: le16(bytes, 24),
@@ -72,6 +79,27 @@ impl Descriptor {
     pub fn reset(&self) -> [u8; 4] {
         let [lo, hi] = self.command_register.to_le_bytes();
         [lo, hi, 0, OPCODE_RESET]
+    }
+
+    /// SET_REPORT (7.2.3) for the feature report `id` with `data`, in `out`. IDs from 15 on go in a byte of their own.
+    pub fn set_feature<'a>(&self, id: u8, data: &[u8], out: &'a mut [u8; MAX_COMMAND]) -> &'a [u8] {
+        let data = &data[..data.len().min(crate::precision::MAX_FEATURE)];
+        let mut used = 0;
+        let mut put = |bytes: &[u8]| {
+            out[used..used + bytes.len()].copy_from_slice(bytes);
+            used += bytes.len();
+        };
+        put(&self.command_register.to_le_bytes());
+        put(&[FEATURE | id.min(15), OPCODE_SET_REPORT]);
+        if id >= 15 {
+            put(&[id]);
+        }
+        put(&self.data_register.to_le_bytes());
+        // The length counts itself and the ID.
+        put(&(data.len() as u16 + 3).to_le_bytes());
+        put(&[id]);
+        put(data);
+        &out[..used]
     }
 }
 
@@ -124,6 +152,15 @@ mod tests {
         assert_eq!(d.set_power(true), [5, 0, 0, 8]);
         assert_eq!(d.set_power(false), [5, 0, 1, 8]);
         assert_eq!(d.reset(), [5, 0, 0, 1]);
+        let mut out = [0; MAX_COMMAND];
+        assert_eq!(
+            d.set_feature(3, &[3, 0], &mut out),
+            [5, 0, 0x33, 3, 6, 0, 5, 0, 3, 3, 0]
+        );
+        assert_eq!(
+            d.set_feature(0x20, &[1], &mut out),
+            [5, 0, 0x3f, 3, 0x20, 6, 0, 4, 0, 0x20, 1]
+        );
     }
 
     #[test]
