@@ -3,7 +3,7 @@
 """Boot the ISO, crash an app on purpose and check that the desktop says so
 (DOS-202).
 
-Needs an ISO built with `make iso APP_FEATURES=calculator/test-trace`: a
+Needs an ISO built with `make iso TEXT_FIRST=1 APP_FEATURES=calculator/test-trace`: a
 test build of an app panics when it gets F12 (apps/toren-app, never in a
 release build).
 

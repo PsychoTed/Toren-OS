@@ -20,10 +20,10 @@ only from a real run.
 
 ## How to report a machine
 
-1. Boot the ISO from USB. Start with the **Toren OS** entry; if it fails,
+1. Boot the ISO from USB. Start with the **Toren OS** entry (Esc shows what it does as text); if it fails,
    try **Toren OS (boot trace)** and the other boot trace entries
    (PCI off, BSP only, PS/2 off), and **Toren OS (USB off)**. For the
-   desktop, use **Toren OS (GUI)**. If a keyboard, disk or touchpad does
+   shell without a desktop, use **Toren OS (text)**. If a keyboard, disk or touchpad does
    not work, boot **Toren OS (hardware log)** and photograph the lines
    that begin with `hw`. Note which entries you tried.
 2. If you reach the shell, run `hwinfo` and take one photo of the

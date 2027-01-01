@@ -3,7 +3,7 @@
 """Boot the ISO on a computer with a sound controller, play files in Music, and listen to what comes out.
 
 Needs an ISO with the sound guest (tools/driver-vm/image.txt), built with
-`make iso USER_FEATURES=gui-control-server/test-menu-trace,sound-service/test-end APP_FEATURES=music-player/test-trace,files/test-trace,powerbox/test-trace`.
+`make iso TEXT_FIRST=1 USER_FEATURES=gui-control-server/test-menu-trace,sound-service/test-end APP_FEATURES=music-player/test-trace,files/test-trace,powerbox/test-trace`.
 
 1. The shell copies an MP3 file, a WAV file and one that is neither from a FAT disk into the home folder.
 2. The WAV file is picked in the system's dialog. It pauses, and goes where the keys and the bar say.

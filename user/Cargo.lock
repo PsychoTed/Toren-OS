@@ -2842,8 +2842,10 @@ name = "unlock"
 version = "0.1.0"
 dependencies = [
  "libtoren",
+ "skrifa",
  "tfs",
  "zeroize",
+ "zune-png",
 ]
 
 [[package]]

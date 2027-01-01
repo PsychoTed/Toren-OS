@@ -19,6 +19,7 @@ extern crate alloc;
 mod acpi;
 mod alarm;
 mod arch;
+mod boot_picture;
 mod boot_table;
 mod cap;
 mod console;
@@ -63,6 +64,7 @@ mod user_shell;
 #[cfg(feature = "selftest")]
 mod usertest;
 
+use boot_picture::Step;
 use console::{BootStage, Color, boot_stage};
 
 pub const OS_NAME: &str = "Toren OS";
@@ -86,6 +88,7 @@ extern "C" fn kmain() -> ! {
 
     let fb = limine::FRAMEBUFFER.response().and_then(|r| r.first());
     console::init(fb);
+    boot_picture::hide_text();
     boot_stage(BootStage::Descriptors);
 
     if !limine::BASE_REVISION.is_supported() {
@@ -233,6 +236,8 @@ extern "C" fn kmain2() -> ! {
     console::finish_boot_diagnostics();
     boot_events(cpus, single_cpu);
     banner();
+    boot_picture::begin();
+    boot_picture::step(Step::Input);
     if usb_probe {
         arch::pci::boot_keyboard_probe();
     }
@@ -244,21 +249,24 @@ extern "C" fn kmain2() -> ! {
         test::set_usb_allowed(usb_input);
         test::run()
     }
+    boot_picture::step(Step::Disk);
     // The test cases start the file service themselves where they use it,
     // so it never counts in their idle RAM.
     match fs::start() {
         Ok(()) => {
             crate::println!("Boot: file service started ({})", fs::SERVER);
-            user_shell::unlock_disk();
+            boot_picture::unlock_disk();
         }
         Err(e) => crate::println!("Boot: no file service ({:?})", e),
     }
     if !fs::offline_boot() {
+        boot_picture::step(Step::Network);
         net::start();
         arch::pci::start_network();
         #[cfg(all(feature = "hypervisor", target_arch = "x86_64"))]
         {
             virtual_guest::host::start_at_boot();
+            boot_picture::step(Step::Guests);
             // Installing needs neither, and the memory is for the disk's key.
             if !fs::install_boot() {
                 match sound_tone {
@@ -274,7 +282,9 @@ extern "C" fn kmain2() -> ! {
     programs::start_acpi_server(usb_input);
     if gui_desktop {
         user_shell::set_desktop_boot();
+        boot_picture::finish();
         start_session("gui-control-server", &[], true);
+        boot_picture::show_text_without_desktop();
     } else if gui_demo {
         start_session("gui-control-server", &["gui-control-client", "gui-control-client-alt"], false);
     }
@@ -320,6 +330,11 @@ static CMDLINE_KEYMAP: core::sync::atomic::AtomicBool = core::sync::atomic::Atom
 /// installed disk has `toren/boot.conf` for them ([`apply_boot_conf`]).
 fn apply_boot_settings() {
     let Some(resp) = limine::CMDLINE.response() else { return };
+    // The text is there for who asks for it, and a test reads the screen or says what has it.
+    let has = |name| boot_option(resp.cmdline(), name).is_some();
+    if has("gui-desktop") && !["boot-text", "boottrace", "hwlog", "test="].into_iter().any(has) {
+        boot_picture::want();
+    }
     for opt in resp.cmdline().split_whitespace() {
         match opt.split_once('=') {
             // Only passed on: the user shell knows the languages.

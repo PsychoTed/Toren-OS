@@ -259,6 +259,21 @@ The full declared `display_info` buffer range must fit in user space. The call w
 The program maps the screen with `mem_map_object(display, addr, MAP_WRITE, 0, 0)`; the page count
 covers `pitch × height` bytes. Pixel `(x, y)` is at `addr + y × pitch + x × bpp / 8`.
 
+**The boot picture** (ABI `boot-picture`). With `gui-desktop` on the boot line, and without `boot-text`, `boottrace`, `hwlog` or
+`test=`, the boot module `unlock` owns the screen until the desktop does, and the console draws nothing. Its startup block has:
+
+| Name | Object | What |
+|---|---|---|
+| `display` | the screen, as above | No `input` comes with it: keys go to the console, which decodes them and can be typed in from the serial port too |
+| `boot-steps` | notification, `RECEIVE` and `SEND` | Bit 0: keys wait at the console (the program binds `console` to it). Bit 1: the kernel has shown its text, or hidden it. Bit 2: end now. Bit 8 and up: step 0 and up has begun (kernel, devices, disk, network, services, desktop) |
+| `boot-asks` | notification, `SEND` | Bit 0: the disk's question is answered, the start goes on. Bit 1: show the text. Bit 2: hide it |
+| `console` | as for `unlock` in the other boot entries | Every question and answer is written there too, so the text is complete |
+| `tfs-unlock` | only in the second of its two starts | The first start is before the file service |
+
+The pixels stay on the screen between the two starts and until the desktop draws. Exit code 3 means that the text was shown when it
+ended; the next start then gets the argument `text=1`. The kernel shows the text by itself when the program ends unasked, when no step
+has begun for 60 seconds outside the question, when no desktop starts, and at a panic.
+
 **Input** (ABI 0.10). With the screen, `display` also gives the program a capability named `input`
 (kind 4, `RECEIVE`, not transferable). While the program owns the screen, the PS/2 keyboard and mouse
 go to its input queue instead of to the console; the serial console stays with the shell. Events are

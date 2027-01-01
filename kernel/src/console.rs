@@ -474,6 +474,9 @@ pub fn enable_grid() {
     let drawn = (c.cy * c.cols + c.cx).min(n);
     cells[..drawn].fill(UNKNOWN);
     c.shown = cells.clone();
+    if PAUSED.load(core::sync::atomic::Ordering::Relaxed) {
+        c.shown.fill(STALE);
+    }
     let cursor = c.cy * c.cols + c.cx;
     c.cursor_at = (cursor < n).then_some(cursor);
     c.grid = alloc::boxed::Box::leak(cells.into_boxed_slice()).as_mut_ptr();

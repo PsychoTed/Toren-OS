@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: MIT OR Apache-2.0
 """Use the file manager as a user does, on the real file service.
 
-Needs an ISO built with `make iso APP_FEATURES=files/test-trace
+Needs an ISO built with `make iso TEXT_FIRST=1 APP_FEATURES=files/test-trace
 USER_FEATURES=gui-control-server/test-menu-trace` (tools/app-ci.py runs it).
 
 1. The shell makes files; `launch` opens Files through the Apps menu: only

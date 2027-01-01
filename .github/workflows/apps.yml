@@ -225,6 +225,8 @@ jobs:
     env:
       # Frame dumps in memory, as user/gui-checks.sh explains.
       TMPDIR: /dev/shm
+      # The checks type in the shell, so the ISOs start that and not the desktop (Makefile).
+      TEXT_FIRST: 1
     steps:
       - uses: actions/checkout@v6
       - uses: ./.github/actions/qemu-build-setup

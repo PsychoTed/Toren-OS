@@ -18,7 +18,7 @@ use crate::input::InputQueue;
 use crate::mm::memobj::MemObject;
 use crate::mm::tryarc::TryArc;
 use crate::mm::{CacheMode, PAGE_SIZE};
-use core::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering};
 
 /// What `display_info` (syscall 23) writes: 24 bytes, little-endian.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -74,6 +74,10 @@ static STATE: AtomicPtr<State> = AtomicPtr::new(core::ptr::null_mut());
 /// a program being started, else its pid.
 static HOLDER: AtomicU64 = AtomicU64::new(0);
 const CLAIMED: u64 = u64::MAX;
+/// The boot picture (`crate::boot_picture`) has the screen: the keys still go to the console.
+static KEYS_STAY: AtomicBool = AtomicBool::new(false);
+/// The process whose picture stays on the screen when it ends. 0 = none.
+static KEEP_PICTURE: AtomicU64 = AtomicU64::new(0);
 /// The process eligible for the session's single restart attempt.
 static RESTART: crate::sync::Mutex<Option<u64>> = crate::sync::Mutex::new(None);
 /// Timestamp of the exit that left the current restart reservation.
@@ -185,6 +189,18 @@ pub fn claim_session() -> Result<Claimed, ClaimError> {
     claim_for(true)
 }
 
+/// For the boot picture: the screen alone.
+pub fn claim_picture() -> Result<Claimed, ClaimError> {
+    let claimed = claim()?;
+    KEYS_STAY.store(true, Ordering::Release);
+    Ok(claimed)
+}
+
+/// When process `pid` ends, leave what it drew until the next program has the screen.
+pub fn keep_picture(pid: u64) {
+    KEEP_PICTURE.store(pid, Ordering::Release);
+}
+
 fn claim_for(restart: bool) -> Result<Claimed, ClaimError> {
     let s = state().ok_or(ClaimError::NoDisplay)?;
     HOLDER.compare_exchange(0, CLAIMED, Ordering::AcqRel, Ordering::Acquire).map_err(|_| ClaimError::Busy)?;
@@ -198,7 +214,7 @@ fn claim_for(restart: bool) -> Result<Claimed, ClaimError> {
 /// keyboard and mouse go there instead of to the console.
 pub fn input_owner() -> Option<&'static InputQueue> {
     let s = state()?;
-    (HOLDER.load(Ordering::Acquire) != 0).then_some(&*s.input)
+    (HOLDER.load(Ordering::Acquire) != 0 && !KEYS_STAY.load(Ordering::Acquire)).then_some(&*s.input)
 }
 
 /// The claimed screen belongs to process `pid` now (before it runs).
@@ -243,6 +259,11 @@ pub fn process_gone(pid: u64, input_failure: bool) {
             return;
         }
         *restart = None;
+    }
+    if KEEP_PICTURE.swap(0, Ordering::AcqRel) == pid {
+        KEYS_STAY.store(false, Ordering::Release);
+        HOLDER.store(0, Ordering::Release);
+        return;
     }
     resume_console();
 }
@@ -292,6 +313,7 @@ fn reset_grants() {
 
 fn resume_console() {
     crate::console::resume();
+    KEYS_STAY.store(false, Ordering::Release);
     HOLDER.store(0, Ordering::Release);
 }
 

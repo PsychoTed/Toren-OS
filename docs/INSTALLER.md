@@ -42,8 +42,8 @@ partitions affected); deleting a foreign partition is then an explicit, per-part
 desktop and the installer on it, terminal, install, and the hardware test with a log that can be sent
 in. Not before the basics work. Starting the installer from the desktop needs an answer to "Where it
 runs" below, which gives whole-disk writes only to the install boot
-([#646](https://github.com/PsychoTed/Toren-OS/issues/646)). A graphical unlock screen is also for
-later ([#647](https://github.com/PsychoTed/Toren-OS/issues/647)).
+([#646](https://github.com/PsychoTed/Toren-OS/issues/646)). The first entry is the
+desktop since 2027-01-01, with a graphical unlock screen ([user/README.md](../user/README.md), "Unlocking the disk at boot").
 
 ## The EFI system partition
 
