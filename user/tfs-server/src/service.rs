@@ -208,6 +208,11 @@ pub fn password_params(budget_kib: u32) -> Option<Argon2Params> {
     })
 }
 
+/// The most a password may cost on a disk that is moved between computers (a USB disk or stick). A computer spends at
+/// most half its free memory on checking one, so this opens with about 600 MiB of free memory (DOS-333).
+#[allow(dead_code)] // the installer's
+pub const PORTABLE_KIB: u32 = 256 * 1024;
+
 /// The unlock budget for `budget_kib` of Argon2id memory: at most the default passes.
 pub fn unlock_limits(budget_kib: u32) -> UnlockLimits {
     UnlockLimits {

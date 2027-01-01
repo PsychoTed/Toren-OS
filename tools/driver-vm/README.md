@@ -83,7 +83,7 @@ disks inside the computer.
 
 ```sh
 tools/driver-vm/build-kernel.sh $W/linux $W/try-graphics graphics try-graphics
-tools/driver-vm/try-graphics-stick.sh $W/try-graphics/arch/x86/boot/bzImage MESA FIRMWARE vendor/limine $W/stick.img
+tools/driver-vm/try-graphics-stick.sh $W/try-graphics/arch/x86/boot/bzImage MESA FIRMWARE vendor/limine-12.13.0 $W/stick.img
 ```
 
 `MESA` is a directory with Mesa's `libvulkan_*.so`. Built from Mesa 26.2.4 with `-Dvulkan-drivers=nouveau,amd,intel,intel_hasvk -Dgallium-drivers=

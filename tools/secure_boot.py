@@ -20,8 +20,8 @@ import subprocess
 import sys
 import tempfile
 
-# Limine 12.12.0, the version that was read and tested for this. Nothing else gets a signature.
-LIMINE_SHA256 = "b44200c2eea9016fbe4df96b532a2f76dcd46401ea41c381cb9e9b965052b75c"
+# Limine 12.13.0, the version that was read and tested for this. Nothing else gets a signature.
+LIMINE_SHA256 = "a5a5aef72101cf90707ffac97c99e55b66a574920d27f789b25f7bf0af319709"
 # The place for the hash in Limine (its `CONFIG_B2SUM_SIGNATURE`), then 128 hexadecimal digits.
 HASH_PLACE = b"++CONFIG_B2SUM_SIGNATURE++"
 NO_HASH = b"0" * 128
@@ -29,7 +29,7 @@ GLOBAL_OPTIONS = {"default_entry", "quiet", "timeout"}
 # The one program that Limine may start by the protocol `efi`, for which the firmware checks the signature
 # (boot/selector). It gets one here.
 START_DISK = "EFI/toren/start-disk.efi"
-ENTRY_OPTIONS = {"protocol", "path", "kaslr", "cmdline", "module_path"}
+ENTRY_OPTIONS = {"protocol", "path", "kaslr", "randomise_hhdm_base", "cmdline", "module_path"}
 
 
 def fail(text):
@@ -89,7 +89,7 @@ def add_hashes(config, root):
 def with_config_hash(limine, config):
     """Limine with the hash of its configuration in it."""
     if hashlib.sha256(limine).hexdigest() != LIMINE_SHA256:
-        fail("this is not the Limine 12.12.0 that was tested for Secure Boot")
+        fail("this is not the Limine 12.13.0 that was tested for Secure Boot")
     place = HASH_PLACE + NO_HASH
     if limine.count(HASH_PLACE) != 1 or limine.count(place) != 1:
         fail("no single place for the hash in Limine")
