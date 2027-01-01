@@ -41,7 +41,7 @@ use toren_linux::{
 libtoren::entry!(run);
 
 // Offsets in the mapping window.
-/// As much of it as the runtime needs (`heap.rs`). With a million mappings in the program that is about 200 MiB.
+/// As much of it as the runtime needs (`heap.rs`). `linux/tests/programs/locked_in.rs` knows how far from [`STACK`] it begins. With a million mappings in the program that is about 200 MiB.
 const HEAP: Range<u64> = 0x1000_0000..0x3000_0000;
 const PROGRAM: u64 = 0x3000_0000;
 const INPUT: u64 = 0x3800_0000;
