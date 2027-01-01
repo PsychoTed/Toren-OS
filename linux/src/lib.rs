@@ -65,10 +65,10 @@ pub use fork::Spawn;
 pub use host::{
     ANYONE, Address, BUS, Bases, Carried, Children, Clock, Connect, Connection, Counter,
     CounterState, End, Entry, Errand, ErrandId, ExtendedState, Files, Flow, Host, HostError, Kind,
-    Letter, Listener, ListenerState, Lock, LockOwner, MAX_MESSAGE, Metadata, News, Node, OpenFile,
-    OpenState, PairChange, PairNumber, PairState, Passed, Peer, Pipe, PipeState, Pipes, Processes,
-    Protection, Received, SOUND_SERVER, Seen, Server, Session, Side, Source, Status, Stream,
-    Target, WINDOW_SERVER, Walk, walk_one,
+    Later, Letter, Listener, ListenerState, Lock, LockOwner, MAX_MESSAGE, Metadata, NetWork, News,
+    Node, OpenFile, OpenState, PairChange, PairNumber, PairState, Passed, Peer, Pipe, PipeState,
+    Pipes, Processes, Protection, Received, SOUND_SERVER, Seen, Server, Session, Side, Source,
+    Spot, Status, Stream, Target, WINDOW_SERVER, Walk, Work, walk_one,
 };
 pub use memory::{AddressSpace, Mapping, Range, SharedFile};
 pub use namespaces::Namespaces;

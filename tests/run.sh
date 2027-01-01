@@ -2285,6 +2285,7 @@ linux-hello-pie hello pie
 linux-edges edges static
 linux-lines lines pie
 linux-disk disk static
+linux-full full static
 linux-many-files many_files static
 linux-threads threads static
 linux-signals signals static
@@ -2312,6 +2313,7 @@ if grep -qE '^(linux-shell|linux-confine|linux-filter) ' <<< "$selected"; then
     linux_programs "$LINUX_SHELL/bin" <<< "linux-processes processes static
 linux-pipes pipes pie
 linux-locks locks static
+linux-turns turns static
 linux-sockets sockets static
 linux-timers timers static
 linux-names names static

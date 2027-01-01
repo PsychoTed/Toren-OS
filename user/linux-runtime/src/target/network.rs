@@ -15,7 +15,9 @@ use libtoren::{
     Deadline, Endpoint, Handle, Message, Notification, OwnedHandle, flags, rights, window,
 };
 use protocol as np;
-use toren_linux::{Interface, NetError, NetSocket, NetState, Network, Phase, Remote, Transport};
+use toren_linux::{
+    Interface, NetError, NetSocket, NetState, NetWork, Network, Phase, Remote, Transport,
+};
 
 #[path = "../../../net-protocol.rs"]
 #[allow(dead_code)] // Shared with the network service and its other users.
@@ -263,36 +265,7 @@ impl Net {
         parts: [&[u8]; 2],
         capability: Option<&OwnedHandle>,
     ) -> Result<(usize, Option<OwnedHandle>), NetError> {
-        let offline = |_| NetError::Offline;
-        let [first, second] = parts;
-        let length = first.len() + second.len();
-        let buffer = &mut self.buffer[..];
-        let size = header(buffer, np::PROTOCOL, np::VERSION, op, 0, length)
-            .map_err(|_| NetError::Invalid)?;
-        let (a, b) = buffer[HEADER_SIZE..size].split_at_mut(first.len());
-        a.copy_from_slice(first);
-        b.copy_from_slice(second);
-        let mut message = Message::new(buffer).map_err(offline)?;
-        message.set_len(size).map_err(offline)?;
-        if let Some(capability) = capability {
-            message.push_cap(capability.handle()).map_err(offline)?;
-        }
-        // The service answers all of these at once.
-        Endpoint(to)
-            .call(&mut message, Deadline::Never)
-            .map_err(offline)?;
-        let mut capabilities = message.caps().map(OwnedHandle::from_received);
-        let capability = capabilities.next();
-        capabilities.for_each(drop);
-        let reply = Packet::decode(message.bytes()).map_err(|_| NetError::Offline)?;
-        match reply.op {
-            np::OK => Ok((reply.payload.len(), capability)),
-            np::FAILURE => Err(reply
-                .payload
-                .try_into()
-                .map_or(NetError::Offline, |code| error(u32::from_le_bytes(code)))),
-            _ => Err(NetError::Offline),
-        }
+        call(&mut self.buffer, to, op, parts, capability)
     }
 
     fn ask(&mut self, id: NetSocket, op: u32, parts: [&[u8]; 2]) -> Result<&[u8], NetError> {
@@ -323,9 +296,23 @@ impl Net {
         Ok(id)
     }
 
-    fn transport(&self, id: NetSocket) -> Result<Transport, NetError> {
+    fn way_to(&self, id: NetSocket) -> Result<Way, NetError> {
         let socket = self.sockets.get(&id).ok_or(NetError::Elsewhere)?;
-        Ok(socket.transport)
+        Ok(Way {
+            door: socket.door.handle(),
+            transport: socket.transport,
+        })
+    }
+
+    /// The way for this step, for a thread without the lock.
+    pub fn way(&self, work: &NetWork<'_>) -> Option<Way> {
+        let (NetWork::Receive(id, _) | NetWork::Send(id, ..)) = work;
+        self.way_to(*id).ok()
+    }
+
+    /// Whether nothing can be received now. `None`: only the service knows.
+    pub fn is_empty(&mut self, id: NetSocket) -> Option<bool> {
+        Some(!self.lent(id)?.can_receive)
     }
 
     /// The state from memory, if the service has it there.
@@ -359,6 +346,127 @@ impl Net {
         }
         let state = np::SocketState::decode(self.ask(id, np::STATE, [&[]; 2])?);
         state.map(net_state).ok_or(NetError::Offline)
+    }
+}
+
+/// One call to the network service. The answer's data is in `buffer`, behind the header, and has the length that is returned.
+fn call(
+    buffer: &mut [u8; MAX_MESSAGE],
+    to: Handle,
+    op: u32,
+    parts: [&[u8]; 2],
+    capability: Option<&OwnedHandle>,
+) -> Result<(usize, Option<OwnedHandle>), NetError> {
+    let offline = |_| NetError::Offline;
+    let [first, second] = parts;
+    let length = first.len() + second.len();
+    let size =
+        header(buffer, np::PROTOCOL, np::VERSION, op, 0, length).map_err(|_| NetError::Invalid)?;
+    let (a, b) = buffer[HEADER_SIZE..size].split_at_mut(first.len());
+    a.copy_from_slice(first);
+    b.copy_from_slice(second);
+    let mut message = Message::new(buffer).map_err(offline)?;
+    message.set_len(size).map_err(offline)?;
+    if let Some(capability) = capability {
+        message.push_cap(capability.handle()).map_err(offline)?;
+    }
+    // The service answers all of these at once.
+    Endpoint(to)
+        .call(&mut message, Deadline::Never)
+        .map_err(offline)?;
+    let mut capabilities = message.caps().map(OwnedHandle::from_received);
+    let capability = capabilities.next();
+    capabilities.for_each(drop);
+    let reply = Packet::decode(message.bytes()).map_err(|_| NetError::Offline)?;
+    match reply.op {
+        np::OK => Ok((reply.payload.len(), capability)),
+        np::FAILURE => Err(reply
+            .payload
+            .try_into()
+            .map_or(NetError::Offline, |code| error(u32::from_le_bytes(code)))),
+        _ => Err(NetError::Offline),
+    }
+}
+
+/// The most that one [`later::Job`](super::later::Job) receives or sends.
+pub const MOST: usize = 16 * np::DATA_MAX;
+
+/// How to receive from a socket and send there. It uses nothing that belongs to the lock.
+pub struct Way {
+    door: Handle,
+    transport: Transport,
+}
+
+impl Way {
+    fn ask<'a>(
+        &self,
+        op: u32,
+        parts: [&[u8]; 2],
+        buffer: &'a mut [u8; MAX_MESSAGE],
+    ) -> Result<&'a [u8], NetError> {
+        let (length, _) = call(buffer, self.door, op, parts, None)?;
+        Ok(&buffer[HEADER_SIZE..HEADER_SIZE + length])
+    }
+
+    /// [`Network::send`].
+    pub fn send(&self, to: Option<Remote>, data: &[u8]) -> Result<usize, NetError> {
+        let mut buffer = [0; MAX_MESSAGE];
+        if let Some(to) = to {
+            if data.len() > DATAGRAM {
+                return Err(NetError::TooLong);
+            }
+            let to = np::encode_remote(to.address, to.port);
+            self.ask(np::SEND, [&to, data], &mut buffer)?;
+            return Ok(data.len());
+        }
+        let mut done = 0;
+        for piece in data.chunks(np::DATA_MAX) {
+            let taken = match self.ask(np::SEND, [piece, &[]], &mut buffer) {
+                Ok(taken) => taken.try_into().map(u32::from_le_bytes),
+                // The next call tells it.
+                Err(_) if done > 0 => break,
+                Err(e) => return Err(e),
+            };
+            let taken = taken.map_err(|_| NetError::Offline)? as usize;
+            done += taken.min(piece.len());
+            if taken < piece.len() {
+                break;
+            }
+        }
+        Ok(done)
+    }
+
+    /// [`Network::receive`].
+    pub fn receive(&self, buf: &mut [u8], peek: bool) -> Result<(usize, Remote), NetError> {
+        let mut buffer = [0; MAX_MESSAGE];
+        let op = if peek { np::PEEK } else { np::RECEIVE };
+        if self.transport == Transport::Udp {
+            let most = (buf.len().min(DATAGRAM) + np::REMOTE_BYTES) as u32;
+            let came = self.ask(op, [&most.to_le_bytes(), &[]], &mut buffer)?;
+            let (from, data) = came
+                .split_at_checked(np::REMOTE_BYTES)
+                .ok_or(NetError::Offline)?;
+            let room = buf.get_mut(..data.len()).ok_or(NetError::Offline)?;
+            room.copy_from_slice(data);
+            return Ok((data.len(), remote(from)?));
+        }
+        let mut done = 0;
+        for piece in buf.chunks_mut(np::DATA_MAX) {
+            let most = piece.len() as u32;
+            let came = match self.ask(op, [&most.to_le_bytes(), &[]], &mut buffer) {
+                Ok(came) => came,
+                Err(_) if done > 0 => break,
+                Err(e) => return Err(e),
+            };
+            let room = piece.get_mut(..came.len()).ok_or(NetError::Offline)?;
+            room.copy_from_slice(came);
+            done += came.len();
+            // Looking again would show the same bytes.
+            if came.len() < most as usize || peek {
+                break;
+            }
+        }
+        Ok((done, Remote::default()))
     }
 }
 
@@ -447,29 +555,7 @@ impl Network for Net {
     }
 
     fn send(&mut self, id: NetSocket, to: Option<Remote>, data: &[u8]) -> Result<usize, NetError> {
-        if let Some(to) = to {
-            if data.len() > DATAGRAM {
-                return Err(NetError::TooLong);
-            }
-            let to = np::encode_remote(to.address, to.port);
-            self.ask(id, np::SEND, [&to, data])?;
-            return Ok(data.len());
-        }
-        let mut done = 0;
-        for piece in data.chunks(np::DATA_MAX) {
-            let taken = match self.ask(id, np::SEND, [piece, &[]]) {
-                Ok(taken) => taken.try_into().map(u32::from_le_bytes),
-                // The next call tells it.
-                Err(_) if done > 0 => break,
-                Err(e) => return Err(e),
-            };
-            let taken = taken.map_err(|_| NetError::Offline)? as usize;
-            done += taken.min(piece.len());
-            if taken < piece.len() {
-                break;
-            }
-        }
-        Ok(done)
+        self.way_to(id)?.send(to, data)
     }
 
     fn receive(
@@ -478,34 +564,7 @@ impl Network for Net {
         buf: &mut [u8],
         peek: bool,
     ) -> Result<(usize, Remote), NetError> {
-        let op = if peek { np::PEEK } else { np::RECEIVE };
-        if self.transport(id)? == Transport::Udp {
-            let most = (buf.len().min(DATAGRAM) + np::REMOTE_BYTES) as u32;
-            let came = self.ask(id, op, [&most.to_le_bytes(), &[]])?;
-            let (from, data) = came
-                .split_at_checked(np::REMOTE_BYTES)
-                .ok_or(NetError::Offline)?;
-            let room = buf.get_mut(..data.len()).ok_or(NetError::Offline)?;
-            room.copy_from_slice(data);
-            return Ok((data.len(), remote(from)?));
-        }
-        let mut done = 0;
-        for piece in buf.chunks_mut(np::DATA_MAX) {
-            let most = piece.len() as u32;
-            let came = match self.ask(id, op, [&most.to_le_bytes(), &[]]) {
-                Ok(came) => came,
-                Err(_) if done > 0 => break,
-                Err(e) => return Err(e),
-            };
-            let room = piece.get_mut(..came.len()).ok_or(NetError::Offline)?;
-            room.copy_from_slice(came);
-            done += came.len();
-            // Looking again would show the same bytes.
-            if came.len() < most as usize || peek {
-                break;
-            }
-        }
-        Ok((done, Remote::default()))
+        self.way_to(id)?.receive(buf, peek)
     }
 
     fn finish(&mut self, id: NetSocket) -> Result<(), NetError> {

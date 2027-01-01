@@ -5,7 +5,7 @@
 //! What the files hold comes straight from Toren's file service, for which every program has the same
 //! capability. The service for the programs only knows what is open, held and locked.
 
-use super::host::{FileService, Folders};
+use super::host::{Direct, FileService, Folders};
 use super::{NOT_STARTED, direct};
 use crate::files::Disk;
 use crate::text::label;
@@ -20,7 +20,7 @@ use toren_linux::shared::{Channel, FileAccess, Member, add_entries, enter, is_of
 use toren_linux::{
     About, Carried, Children, Entry, Errand, ErrandId, Files, HostError, Info, Kind, Known, Letter,
     Lock, LockOwner, Metadata, Namespaces, News, Node, OpenFile, OpenState, Opened, Pipe,
-    Processes, Session, Status, Target, Walk, walk_one,
+    Processes, Session, Spot, Status, Target, Walk, walk_one,
 };
 
 const PROTOCOL: u16 = 0x4C58;
@@ -419,6 +419,58 @@ macro_rules! delegate_by_file {
             }
         })*
     };
+}
+
+impl Shared {
+    /// The way to a file that a thread can go without the lock, and where `spot` is now. `None`: there is none, or it is
+    /// wrong to write there.
+    pub fn direct(&mut self, node: Node, spot: Spot, writes: bool) -> Option<(Direct, u64)> {
+        if is_of_group(node) {
+            return None;
+        }
+        let at = match spot {
+            Spot::At(at) => at,
+            Spot::Next(open) => *self.member.own_position(open)?,
+        };
+        let shares_writes = match writes {
+            true => self.disk.shares_writes(node).ok()?,
+            false => false,
+        };
+        let (FileService(Endpoint(service)), node) = self.disk.service_of(node).ok()?;
+        let file = Direct {
+            service: FileService(Endpoint(*service)),
+            node,
+            shares_writes,
+        };
+        Some((file, at))
+    }
+
+    /// As [`Self::direct`], for what [`Files::sync`] asks.
+    pub fn disk_service(&self) -> Option<FileService> {
+        let (FileService(Endpoint(service)), _) = self.disk.service_of(0).ok()?;
+        Some(FileService(Endpoint(*service)))
+    }
+
+    /// So much was read or written at the position `at` of this open file.
+    pub fn move_on(&mut self, open: OpenFile, at: u64, by: usize) {
+        let next = at.saturating_add(by as u64);
+        if let Some(position) = self.member.own_position(open) {
+            // If not, another thread has set it meanwhile, as if that was after this.
+            if *position == at {
+                *position = next;
+            }
+            return;
+        }
+        // Another process has got it meanwhile.
+        let state = self.member.open_state(open);
+        if state.position == at {
+            let state = OpenState {
+                position: next,
+                ..state
+            };
+            self.member.set_open_state(open, state);
+        }
+    }
 }
 
 impl Files for Shared {
