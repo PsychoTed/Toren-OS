@@ -942,7 +942,11 @@ impl<D: BlockDevice> Service<D> {
         match result.and_then(|()| fs.commit().map(drop)) {
             Ok(()) => Ok(0),
             Err(e) => {
-                self.drop_changes();
+                // Most are refused before anything changes: whoever starts a program makes its folder each time, and
+                // it is there. What was read before is then as true as it was.
+                if fs.is_changed() {
+                    self.drop_changes();
+                }
                 Err(code(e))
             }
         }

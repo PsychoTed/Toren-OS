@@ -339,3 +339,26 @@ fn all<D: BlockDevice>(fs: &mut Fs<D>) -> Vec<(Key, Vec<u8>)> {
     }
     out
 }
+
+/// What is refused before it begins leaves nothing to drop, so the caller may keep what it knows of the files.
+#[test]
+fn a_refused_call_changes_nothing() {
+    let mut fs = Fs::open(base(), false).unwrap().0;
+    assert!(!fs.is_changed());
+    let d = fs.resolve(V, b"/d").unwrap();
+    fs.mkdir(V, ROOT_OBJ, b"d").unwrap_err();
+    fs.create_at(V, d, b"f", None).unwrap_err();
+    fs.unlink(V, d, b"none").unwrap_err();
+    fs.rmdir(V, ROOT_OBJ, b"d").unwrap_err();
+    assert!(!fs.is_changed());
+    fs.mkdir(V, ROOT_OBJ, b"e").unwrap();
+    assert!(fs.is_changed());
+    // Nor does one that is refused hide the change before it.
+    fs.mkdir(V, ROOT_OBJ, b"d").unwrap_err();
+    assert!(fs.is_changed());
+    fs.commit().unwrap();
+    assert!(!fs.is_changed());
+    fs.mkdir(V, ROOT_OBJ, b"h").unwrap();
+    fs.discard().unwrap();
+    assert!(!fs.is_changed());
+}
