@@ -23,7 +23,15 @@ use core::sync::atomic::{AtomicU8, AtomicBool, AtomicU16, AtomicU32, AtomicU64, 
 pub const MAX_CPUS: usize = crate::sync::MAX_CPUS;
 
 /// Räknare för avbrott per kärna (`irq`).
-pub const IRQ_KINDS: [&str; 6] = ["timer", "keyboard", "com1", "tlb_ipi", "spurious", "resched_ipi"];
+pub const IRQ_KINDS: [&str; 14] = ["timer", "keyboard", "com1", "tlb_ipi", "spurious", "resched_ipi", "tlb_sent", "woken", "to_idle", "to_take", "to_take_again", "then_blocked", "then_idled", "core_share"];
+pub const TLB_SENT: usize = 6;
+pub const WOKEN: usize = 7;
+pub const TO_IDLE: usize = 8;
+pub const TO_TAKE: usize = 9;
+pub const TO_TAKE_AGAIN: usize = 10;
+pub const THEN_BLOCKED: usize = 11;
+pub const THEN_IDLED: usize = 12;
+pub const CORE_SHARE: usize = 13;
 pub const IRQ_TIMER: usize = 0;
 pub const IRQ_KEYBOARD: usize = 1;
 pub const IRQ_COM1: usize = 2;
@@ -839,6 +847,7 @@ pub fn tlb_shootdown_on(cpus: u64, start: u64, pages: u64) {
         apic::send_ipi_all_but_self(super::irq::VEC_TLB);
     } else {
         for info in (0..PERCPU.len()).filter(|i| mask & (1 << i) != 0).filter_map(crate::cpu::info) {
+            count_irq(TLB_SENT);
             apic::send_ipi(info.hw_id as u32, super::irq::VEC_TLB);
         }
     }

@@ -364,6 +364,9 @@ struct Cpu {
     wakes_at: u64,
     /// It rested and has been told to look for a thread, but has not done so yet. The next thread that wakes needs another CPU.
     is_called: bool,
+    /// Measuring: interrupts sent to this CPU to take it, which it has not seen yet; and when this CPU last sent one, and for whom.
+    asked: bool,
+    sent: u64,
 }
 
 struct Global {
@@ -390,7 +393,7 @@ static G: Global = Global {
         next_id: 0,
         switches: 0,
     }),
-    cpus: core::cell::UnsafeCell::new([Cpu { current: NONE, prev: NONE, cursor: 0, idle: NONE, since: 0, got: 0, light: Used::NOTHING, is_light: false, wakes_at: u64::MAX, is_called: false }; MAX_CPUS]),
+    cpus: core::cell::UnsafeCell::new([Cpu { current: NONE, prev: NONE, cursor: 0, idle: NONE, since: 0, got: 0, light: Used::NOTHING, is_light: false, wakes_at: u64::MAX, is_called: false, asked: false, sent: 0 }; MAX_CPUS]),
     cores: core::cell::UnsafeCell::new([Core { group: ANYONE, since: 0, wanted: None }; MAX_CPUS]),
 };
 static STARTED: AtomicBool = AtomicBool::new(false);
@@ -1066,6 +1069,7 @@ fn wake_slot(slot: usize) {
 fn wake_found(find: impl FnOnce(&Sched) -> Option<usize>) {
     let kick = with(|s, c| {
         let i = find(s)?;
+        arch::smp::count_irq(arch::smp::WOKEN);
         wake_thread(s, i).then(|| cpu_for(s, c, i)).flatten()
     });
     if let Some(cpu) = kick {
@@ -1292,7 +1296,17 @@ fn held(s: &Sched, c: &[Cpu; MAX_CPUS], cpu: usize) -> Group {
 
 /// The CPU to tell that the thread `i` is ready, if there is one that should not wait for its next tick.
 fn cpu_for(s: &mut Sched, c: &mut [Cpu; MAX_CPUS], i: usize) -> Option<usize> {
-    call_idle_cpu(s, c, i).or_else(|| cpu_to_take(s, c, i))
+    use arch::smp::{TO_IDLE, TO_TAKE, TO_TAKE_AGAIN, count_irq};
+    let me = arch::cpu_index();
+    if let Some(cpu) = call_idle_cpu(s, c, i) {
+        count_irq(TO_IDLE);
+        c[me].sent = arch::monotonic_ns();
+        return Some(cpu);
+    }
+    let cpu = cpu_to_take(s, c, i)?;
+    count_irq(if c[cpu].asked { TO_TAKE_AGAIN } else { TO_TAKE });
+    c[cpu].asked = true;
+    Some(cpu)
 }
 
 /// An idle CPU to tell that the thread `i` is ready. Until it has looked, it is not chosen for another.
@@ -1451,6 +1465,7 @@ fn schedule_locked() {
     let me = arch::cpu_index();
     let (s, c) = data();
     c[me].is_called = false;
+    c[me].asked = false;
     let cur = c[me].current;
     if s.at(cur).state == State::Running {
         s.set_state(cur, State::Ready);
@@ -1496,6 +1511,12 @@ fn schedule_locked() {
         None if c[me].idle != NONE => c[me].idle,
         None => cur,
     };
+    if s.at(cur).state != State::Ready && s.at(cur).state != State::Running && now.saturating_sub(c[me].sent) < 50_000 {
+        arch::smp::count_irq(arch::smp::THEN_BLOCKED);
+        if next == c[me].idle {
+            arch::smp::count_irq(arch::smp::THEN_IDLED);
+        }
+    }
     if siblings != 0 {
         take_core(s, c, me, siblings, cur, next);
     }
@@ -1666,7 +1687,10 @@ fn take_core(s: &Sched, c: &[Cpu; MAX_CPUS], me: usize, siblings: u16, cur: usiz
     }
     match core.wanted {
         // It waits for this CPU, perhaps as the last one.
-        Some((cpu, _)) if cpu != me && new == ANYONE => arch::smp::kick(cpu),
+        Some((cpu, _)) if cpu != me && new == ANYONE => {
+            arch::smp::count_irq(arch::smp::CORE_SHARE);
+            arch::smp::kick(cpu)
+        }
         Some(_) => {}
         // The others may have idled only because of what ran here.
         None if old != new => {
@@ -1678,6 +1702,7 @@ fn take_core(s: &Sched, c: &[Cpu; MAX_CPUS], me: usize, siblings: u16, cur: usiz
                         && (group_of(t) == ANYONE || core == ANYONE || group_of(t) == core)
                 };
                 if s.first_ready(0, s.used, may).is_some() {
+                    arch::smp::count_irq(arch::smp::CORE_SHARE);
                     arch::smp::kick(i);
                 }
             }

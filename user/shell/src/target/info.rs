@@ -762,7 +762,7 @@ impl Shell {
     pub fn irq(&mut self, args: &str) {
         let (json, _) = json_flag(args);
         self.info(kind::IRQ, 0, |s, records, cut| {
-            let mut names = [""; 8];
+            let mut names = [""; 16];
             for r in records.clone().filter(|r| r.tag == 1) {
                 if let Some(slot) = names.get_mut(r.u32(0) as usize) {
                     *slot = r.str(8, 16);
@@ -784,13 +784,13 @@ impl Shell {
             } else {
                 out!(s, "{DIM}  CPU");
                 for n in names.iter().filter(|n| !n.is_empty()) {
-                    out!(s, " {n:>10}");
+                    out!(s, " {n:>13}");
                 }
                 out!(s, "{NORMAL}\n");
                 for r in cpus {
                     out!(s, "  {:>3}", r.u32(0));
                     for i in 0..(r.u32(4) as usize).min(names.len()) {
-                        out!(s, " {:>10}", r.u64(8 + 8 * i));
+                        out!(s, " {:>13}", r.u64(8 + 8 * i));
                     }
                     out!(s, "\n");
                 }
