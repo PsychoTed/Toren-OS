@@ -33,6 +33,20 @@ def wait_for_count(log, marker, n):
     raise TimeoutError(f"missing xHCI marker {marker!r} x{n}")
 
 
+def point(send, log):
+    """Moves the mouse and clicks, for the second half of `usb_keyboard_shell`."""
+    # The test now owns the screen. QEMU switches its pointer input
+    # to the USB mouse on first use: move until the guest sees it.
+    wait_for_marker(log, b"TEST: usb_pointer ready")
+    deadline = time.monotonic() + 10
+    while b"TEST: usb_pointer moved" not in log.read_bytes():
+        if time.monotonic() >= deadline:
+            raise TimeoutError("USB mouse motion did not arrive")
+        send(b"mouse_move 7 5", 0.05)
+    send(b"mouse_button 1", 0.2)
+    send(b"mouse_button 0", 0.2)
+
+
 def type_into_shell(monitor, log, hubs=False):
     """Default-boot keyboard: type, hold a key, replug, type again.
 
@@ -73,16 +87,7 @@ def type_into_shell(monitor, log, hubs=False):
             send(b"sendkey " + bytes([key]) + b" 40")
         send(b"sendkey ret 40")
 
-        # The test now owns the screen. QEMU switches its pointer input
-        # to the USB mouse on first use: move until the guest sees it.
-        wait_for_marker(log, b"TEST: usb_pointer ready")
-        deadline = time.monotonic() + 10
-        while b"TEST: usb_pointer moved" not in log.read_bytes():
-            if time.monotonic() >= deadline:
-                raise TimeoutError("USB mouse motion did not arrive")
-            send(b"mouse_move 7 5", 0.05)
-        send(b"mouse_button 1", 0.2)
-        send(b"mouse_button 0", 0.2)
+        point(send, log)
 
 
 def main():

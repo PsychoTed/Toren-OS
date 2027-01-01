@@ -186,6 +186,7 @@ boot-diag-nops2          uefi max     2 boot_diag_nops2 release
 usb-keyboard-boot        uefi max     2 usb_keyboard_boot release
 usb-keyboard-shell       uefi max     2 usb_keyboard_shell cases
 usb-hub-shell            uefi max     2 usb_keyboard_shell cases
+usb-stall-shell          uefi max     2 usb_keyboard_shell cases
 usb-hardware-log         uefi max     2 usb_hardware_log cases
 hwtest-usb-log           uefi max     2 hwtest          selftest
 hwtest-skipped-acpi      uefi max     2 hwtest          selftest
@@ -732,7 +733,7 @@ run_case_once() {
     [ "$kernel" = cases ] && elf=$KERNEL_CASES
     local fwflag=() accelerator=() devices=() machine=q35 memory=512M
     if [[ "$name" = boot-diag-no-i8042 || "$name" = selftest-no-i8042 || "$name" = usb-keyboard-shell ||
-        "$name" = @(usb-hub-shell|usb-hardware-log|usb-log-save) ]]; then
+        "$name" = @(usb-hub-shell|usb-stall-shell|usb-hardware-log|usb-log-save) ]]; then
         machine=q35,i8042=off
     elif [[ "$name" = high-memory ]]; then
         machine=q35,max-ram-below-4g=2G
@@ -761,6 +762,13 @@ run_case_once() {
         devices=(-device pcie-root-port,id=pci-test-port
             -device nec-usb-xhci,bus=pci-test-port,id=xhci,msi=on
             -device usb-kbd,bus=xhci.0,port=1,id=usbkbd
+            -device usb-mouse,bus=xhci.0,port=2)
+    elif [[ "$name" = usb-stall-shell ]]; then
+        # A keyboard that refuses requests for data, as some real ones do and QEMU's own never does (#529).
+        devices=(-device pcie-root-port,id=pci-test-port
+            -device nec-usb-xhci,bus=pci-test-port,id=xhci,msi=on
+            -chardev "socket,id=keyboard,path=$OUT/$name.usb,server=on,wait=off"
+            -device usb-redir,chardev=keyboard,bus=xhci.0,port=1
             -device usb-mouse,bus=xhci.0,port=2)
     elif [[ "$name" = usb-hub-shell ]]; then
         # The same, behind hubs: keyboard on port 1 of a hub on QEMU USB 2
@@ -1272,6 +1280,10 @@ run_case_once() {
     if [[ "$name" = xhci-driver || "$name" = usb-keyboard-boot || "$name" = usb-keyboard-shell ||
         "$name" = @(usb-hub-shell|usb-hardware-log) ]]; then
         timeout "$TIMEOUT" python3 -I tests/xhci_input.py "$OUT/$name.mon" "$OUT/$name.log" "$name" >"$OUT/$name.input" 2>&1 &
+        input_pid=$!
+    fi
+    if [[ "$name" = usb-stall-shell ]]; then
+        timeout "$TIMEOUT" python3 -I tests/usb_stall_keyboard.py "$OUT/$name.usb" "$OUT/$name.mon" "$OUT/$name.log" >"$OUT/$name.input" 2>&1 &
         input_pid=$!
     fi
     if [[ "$name" = linux-programs ]]; then
@@ -2018,6 +2030,13 @@ sys.exit(0 if ok else 1)
             verdict="FAIL (USB keyboard or mouse input did not arrive)"
         fi
     fi
+    if [[ "$name" = usb-stall-shell && "$verdict" = OK ]]; then
+        if [[ "$input_rc" != 0 ]] ||
+            ! grep -aqE '^TEST: usb_keyboard_shell pass typed=torenAk+ok held=[0-9]+[[:space:]]*$' "$OUT/$name.log" ||
+            ! grep -aqE '^xhci-driver: .* keyboard boot protocol unverified \(GET_PROTOCOL stalled\)' "$OUT/$name.log"; then
+            verdict="FAIL (a keyboard that refuses requests for data does not work)"
+        fi
+    fi
     if [[ "$name" = usb-hub-shell && "$verdict" = OK ]]; then
         if [[ "$input_rc" != 0 ]] ||
             ! grep -aqE '^TEST: usb_keyboard_shell pass typed=torenAk+ok held=[0-9]+[[:space:]]*$' "$OUT/$name.log" ||
@@ -2666,7 +2685,7 @@ while read -r name _; do
                 echo "      -- What each program printed --"
                 sed 's/^/      /' "$OUT/$name.input"
                 ;;
-            xhci-driver*|usb-keyboard-boot|usb-keyboard-shell|usb-hub-shell|usb-hardware-log|usb-log-save|hwtest-*)
+            xhci-driver*|usb-keyboard-boot|usb-keyboard-shell|usb-hub-shell|usb-stall-shell|usb-hardware-log|usb-log-save|hwtest-*)
                 echo "      -- xHCI driver serial output --"
                 grep -aE '^(hw |xhci-driver:|USB probe:|Log |Process |part-server:|fsread:)' "$OUT/$name.log" | tail -45 | sed 's/^/      /'
                 if [ -s "$OUT/$name.input" ]; then
