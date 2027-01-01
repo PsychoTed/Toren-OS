@@ -181,6 +181,7 @@ pub fn model(bytes: &[u8; INQUIRY_SIZE], out: &mut [u8; 40]) -> usize {
 
 /// Write-protected: the WP bit of MODE SENSE(6)'s header is not asked; a write that fails
 /// with DATA PROTECT (sense key 7) shows it instead.
+pub const MEDIUM_ERROR: u8 = 3;
 pub const DATA_PROTECT: u8 = 7;
 pub const NOT_READY: u8 = 2;
 pub const UNIT_ATTENTION: u8 = 6;

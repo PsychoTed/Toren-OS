@@ -148,6 +148,12 @@ pub const MEND: u32 = 22;
 pub const DATA_BASIC: u32 = 0;
 /// For Linux' own file systems.
 pub const DATA_LINUX: u32 = 1;
+/// For memory that programs do not use (ADR-0039): the swap partition of the Toren that runs. `ERR_DENIED`: Toren does not run from the
+/// disk, or it has one already. `block-swap` serves it from then on.
+pub const DATA_SWAP: u32 = 2;
+/// Swap endpoint, before `OPEN`: wait until the disk has a swap partition. Empty payload; the reply, also empty, comes when it has one,
+/// which can be never. `ERR_BUSY`: somebody waits already.
+pub const AWAIT: u32 = 23;
 pub const SPACE_REPLY: usize = 40;
 pub const SPACE_ROOM: u32 = 0;
 /// No partition table that can be added to: none, or an MBR.
@@ -204,6 +210,8 @@ pub const ERR_NO_VOLUME: u32 = 6;
 /// The request is not allowed in the driver's mode or state (install requests outside install
 /// mode, or before `ERASE`).
 pub const ERR_DENIED: u32 = 7;
+/// A `READ`: the disk cannot read some of these blocks. Nothing of the window is good, and the disk goes on: others can be read.
+pub const ERR_UNREADABLE: u32 = 8;
 
 /// `DESCRIBE` reply header: `u64` sectors, `u32` sector size, `u8` table (`TABLE_*`), `u8` table
 /// status (`../gpt.rs` status bits), `u16` served partition number (0: none), `u8` 1 when it is

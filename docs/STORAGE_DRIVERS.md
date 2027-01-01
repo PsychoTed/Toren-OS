@@ -299,6 +299,14 @@ protocol; client side: `user/tfs-server/src/block.rs`.
   reset and retry yet). The client stops calling as well; TFS keeps its
   last committed state on disk, and the file service answers with errors
   until the next boot.
+* **One sector that cannot be read does not stop the disk (DOS-360):** a disk that says so itself (virtio-blk status 1 of a
+  read, an ATA task file error, NVMe's media errors, SCSI's sense key 3) answers the next request as before. The driver says
+  `WARNING`, the request gets `ERR_UNREADABLE` and nothing in its window is good. A file whose blocks cannot be read is lost, the
+  others are not. After 32 such reads in a row (`UNREADABLE_MAX`, `user/disk-serve.rs`) it is a bad disk, and it is stopped. A
+  write or a flush that fails, a timeout and a device that does not come back still stop it at once, and so does everything that
+  an SD card reports. The partition table has to be readable. Swap stops as a whole when a page of it cannot be read. The
+  QEMU cases `unreadable-virtio`, `-ahci` and `-nvme` have such a sector in the middle one of three files; the USB driver's part
+  has no case.
 * **Authority:** the kernel creates the endpoint at boot
   (`kernel/src/fs.rs`), gives RECEIVE to the partition server and SEND +
   GRANT only to `tfs-server`, and holds a sender of its own until the

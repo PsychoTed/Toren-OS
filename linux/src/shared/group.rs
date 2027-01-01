@@ -206,12 +206,24 @@ impl Touched {
     }
 }
 
+/// The position after `len` bytes from `at` were read, of a file of `size` bytes. Beyond the end it stays where it is.
+pub(super) fn moved_on(at: u64, len: u64, size: u64) -> u64 {
+    at.saturating_add(len).min(size).max(at)
+}
+
 impl Process {
     pub(super) fn has(&self, hold: Hold) -> Result<(), BadRequest> {
         self.holds
             .contains_key(&hold)
             .then_some(())
             .ok_or(BadRequest)
+    }
+
+    /// How often it holds this open file if nobody else does, and 0 if somebody does. Nobody else can get it then, unless this
+    /// process gives it away, so it may keep the position itself ([`Member::own_position`](super::Member::own_position)).
+    fn alone(&self, open: OpenFile, opens: &OpenFiles) -> u32 {
+        let own = self.holds.get(&Hold::Open(open)).copied().unwrap_or(0);
+        if opens.held(open) == own { own } else { 0 }
     }
 
     /// Either end.
@@ -1167,7 +1179,8 @@ impl<F: HasOpenFiles, M: Memory> Group<F, M> {
             Call::OpenState { open } => {
                 own.has(Hold::Open(open))?;
                 let state = files.open_state(open);
-                state.put(out);
+                let alone = own.alone(open, files.open_files());
+                (state, alone).put(out);
                 own.told(Source::FlagsChanged(open, state.flags), false);
             }
             Call::SetOpenState { open, state } => {
@@ -1177,11 +1190,10 @@ impl<F: HasOpenFiles, M: Memory> Group<F, M> {
             Call::MoveOn { open, len, size } => {
                 own.has(Hold::Open(open))?;
                 let mut state = files.open_state(open);
-                let at = state.position;
-                // Beyond the end it stays where it is.
-                state.position = at.saturating_add(len).min(size).max(at);
+                let alone = own.alone(open, files.open_files());
+                (state, alone).put(out);
+                state.position = moved_on(state.position, len, size);
                 files.set_open_state(open, state);
-                at.put(out);
             }
             Call::MoveBack { open, from, to } => {
                 own.has(Hold::Open(open))?;

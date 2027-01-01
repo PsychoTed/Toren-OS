@@ -14,6 +14,7 @@
 use super::host::{Direct, FileService};
 use super::network::{self, Way};
 use crate::files::SHARED_FROM;
+use crate::files::told::{AHEAD, Since};
 use crate::protocol::{APPEND, SHARED_BYTES};
 use alloc::boxed::Box;
 use alloc::vec::Vec;
@@ -62,8 +63,8 @@ enum Ask {
 
 enum Answer {
     File(Result<usize, HostError>),
-    /// Memory with so many bytes.
-    Memory(OwnedHandle, usize),
+    /// Memory with so many bytes, and whether they may be kept.
+    Memory(OwnedHandle, usize, bool),
     Network(Result<(usize, Remote), NetError>),
     /// It has to be done in the usual way, and nothing has happened.
     Nothing,
@@ -75,6 +76,8 @@ pub struct Job {
     answer: Answer,
     /// How many bytes at a position that others have too, which has moved on already: they are for this thread alone.
     taken: Option<usize>,
+    /// It reads [`AHEAD`] bytes, to keep what is there.
+    ahead: Option<Since>,
 }
 
 /// What was read or written.
@@ -83,6 +86,8 @@ pub struct Done {
     pub taken: Option<usize>,
     /// `None`: it has to be done in the usual way.
     pub result: Option<Result<usize, HostError>>,
+    /// To keep: what is in the file from `at`, and since when.
+    pub ahead: Option<(Since, Vec<u8>)>,
 }
 
 impl Job {
@@ -92,6 +97,7 @@ impl Job {
             data,
             answer: Answer::Nothing,
             taken: None,
+            ahead: None,
         })
     }
 
@@ -101,7 +107,7 @@ impl Job {
         self.answer = match &self.ask {
             Ask::Read(file, at) => Answer::File(file.read(*at, data)),
             Ask::ReadShared(file, at, len) => match file.service.read_lent(file.node, *at, *len) {
-                Some((memory, len)) => Answer::Memory(memory, len),
+                Some((memory, len, can_be_kept)) => Answer::Memory(memory, len, can_be_kept),
                 None => Answer::Nothing,
             },
             Ask::Write(file, at) => Answer::File(file.write(*at, data)),
@@ -129,7 +135,7 @@ impl Job {
         if let Ask::WriteShared(.., memory) = self.ask {
             core::mem::forget(memory);
         }
-        if let Answer::Memory(memory, _) = self.answer {
+        if let Answer::Memory(memory, ..) = self.answer {
             core::mem::forget(memory);
         }
     }
@@ -180,8 +186,13 @@ pub struct Jobs {
     pub is_busy: bool,
 }
 
-/// At most [`SHARED_BYTES`].
-fn read(file: Direct, at: u64, len: usize) -> Box<Job> {
+/// At most [`SHARED_BYTES`]. With `ahead`, more is read than the thread asks for.
+fn read(file: Direct, at: u64, len: usize, ahead: Option<Since>) -> Box<Job> {
+    if ahead.is_some() {
+        let mut job = Job::new(Ask::ReadShared(file, at, AHEAD), Vec::new());
+        job.ahead = ahead;
+        return job;
+    }
     match len >= SHARED_FROM {
         true => Job::new(Ask::ReadShared(file, at, len), Vec::new()),
         false => Job::new(Ask::Read(file, at), alloc::vec![0; len]),
@@ -307,13 +318,29 @@ impl Jobs {
         else {
             return Step::Now;
         };
+        let mut ahead = None;
         let done = match (work, &job.ask, &job.answer) {
             (Work::Read(_, _, buf), Ask::Read(..), Answer::File(Ok(n))) => {
                 let n = (*n).min(buf.len());
                 buf[..n].copy_from_slice(&job.data[..n]);
                 Some(Ok(n))
             }
-            (Work::Read(_, _, buf), Ask::ReadShared(..), Answer::Memory(memory, len)) => {
+            (
+                Work::Read(_, _, buf),
+                Ask::ReadShared(..),
+                Answer::Memory(memory, len, can_be_kept),
+            ) if let Some(since) = job.ahead => {
+                let mut value = alloc::vec![0; *len];
+                FileService::copy_lent(memory, &mut value).map(|()| {
+                    // Of what was taken from others, no more than that.
+                    let most = job.taken.unwrap_or(buf.len());
+                    let n = value.len().min(buf.len()).min(most);
+                    buf[..n].copy_from_slice(&value[..n]);
+                    ahead = can_be_kept.then_some((since, value));
+                    Ok(n)
+                })
+            }
+            (Work::Read(_, _, buf), Ask::ReadShared(..), Answer::Memory(memory, len, _)) => {
                 let len = (*len).min(buf.len());
                 // `None`: the service needed its memory for somebody else.
                 FileService::copy_lent(memory, &mut buf[..len]).map(|()| Ok(len))
@@ -330,6 +357,7 @@ impl Jobs {
             at: *at,
             taken: job.taken,
             result: done,
+            ahead,
         })
     }
 
@@ -341,18 +369,26 @@ impl Jobs {
         file: Direct,
         at: u64,
         len: usize,
+        ahead: Option<Since>,
     ) {
-        let mut job = read(file, at, len);
+        let mut job = read(file, at, len, ahead);
         job.taken = Some(len);
         self.add(thread, Place::File(place.0, place.1), State::New(job));
     }
 
-    /// `at`: what the spot means now.
-    pub fn add_file(&mut self, thread: usize, work: &Work<'_>, file: Direct, at: u64) -> bool {
+    /// `at`: what the spot means now. `ahead` is for reading.
+    pub fn add_file(
+        &mut self,
+        thread: usize,
+        work: &Work<'_>,
+        file: Direct,
+        at: u64,
+        ahead: Option<Since>,
+    ) -> bool {
         let (place, job) = match work {
             Work::Read(node, spot, buf) => {
                 let len = buf.len().min(SHARED_BYTES);
-                (Place::File(*node, *spot), read(file, at, len))
+                (Place::File(*node, *spot), read(file, at, len, ahead))
             }
             Work::Write(..) if at == APPEND => return false,
             Work::Write(node, spot, data) => {

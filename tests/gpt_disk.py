@@ -53,9 +53,11 @@ Toren's own parser and writer (user/gpt.rs), so the two cross-check each other.
       encrypted pool made by tfs-server's `write_unlock_test_pool`), POOL copied into it.
       For the unlock cases.
   gpt_disk.py swap IMG
-      64 MiB for Toren TFS (1) and 1 GiB to swap to (2), all zero.
+      64 MiB for Toren TFS (1) and 3 GiB to swap to (2), which is more than Toren uses with 512 MiB of memory. All zero.
   gpt_disk.py swapped IMG
       Exit 0 if the swap partition has been written and shows nothing of what the programs of `test=swap` had in memory.
+  gpt_disk.py find IMG TEXT
+      Print the first sector of each block of 4 KiB that holds the text, for a fault there.
   gpt_disk.py middle IMG N
       Print a sector in the first part of partition N, for a fault there.
   gpt_disk.py stick IMG LOGS
@@ -153,11 +155,11 @@ def build(img, corrupt, swaps=False):
 
 def swap(img):
     with open(img, "wb") as f:
-        f.truncate(1090 * MIB)
+        f.truncate(3138 * MIB)
     sgdisk(
         "-o",
         "-n", "1:2048:+64M", "-t", f"1:{TOREN}", "-c", "1:Toren TFS",
-        "-n", "2:0:+1024M", "-t", f"2:{SWAP}", "-c", "2:Toren swap",
+        "-n", "2:0:+3072M", "-t", f"2:{SWAP}", "-c", "2:Toren swap",
         img,
     )
 
@@ -176,6 +178,18 @@ def swapped(img):
                 return False
     print(f"{written} MiB of the swap partition have been used")
     return written > 0
+
+
+def find(img, text):
+    with open(img, "rb") as f:
+        data = f.read()
+    blocks, at = [], data.find(text)
+    while at >= 0:
+        blocks.append(at // 4096 * 4096 // SECTOR)
+        at = data.find(text, at // 4096 * 4096 + 4096)
+    if not blocks:
+        raise SystemExit(f"{text!r} is not on the disk")
+    return blocks
 
 
 def unpack(images, name):
@@ -526,6 +540,9 @@ def main():
         return 0
     if cmd == "swapped":
         return 0 if swapped(img) else 1
+    if cmd == "find":
+        print(*find(img, sys.argv[3].encode()))
+        return 0
     if cmd == "middle":
         print(partition(img, int(sys.argv[3]))[0] + 40 * MIB // SECTOR)
         return 0

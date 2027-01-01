@@ -82,6 +82,11 @@ impl Mapped {
         part.is_some_and(|part| part.writable)
     }
 
+    /// Whether some client can change any part of `file`, and nobody hears when it does.
+    fn is_written_somewhere(&self, file: u64) -> bool {
+        self.of(file).any(|(_, part)| part.writable)
+    }
+
     pub(super) fn clear(&mut self) {
         self.parts.clear();
     }
@@ -142,7 +147,8 @@ impl<D: BlockDevice> Service<D> {
             self.trees.mapped.parts.insert(key, part);
         }
         let part = self.trees.mapped.parts.get_mut(&key).ok_or(ERR_INTERNAL)?;
-        if writable && !part.writable {
+        let begins = writable && !part.writable;
+        if begins {
             // Nobody could change the memory until now, so it is what the file holds.
             let mut data = buffer(MAPPED_BYTES)?;
             part.pages.read(0, &mut data);
@@ -155,7 +161,18 @@ impl<D: BlockDevice> Service<D> {
         if writable {
             self.trees.kept.changed(node, start, start + PART);
         }
+        if begins {
+            // From now on nobody can tell when the file changes.
+            self.tell_of(node);
+        }
+        let part = self.trees.mapped.parts.get(&key).ok_or(ERR_INTERNAL)?;
         Ok((&*part.pages, writable))
+    }
+
+    /// Whether what was just read of `file` is true for as long as its count stays (`TREE_READ_SHARED`).
+    #[allow(dead_code)] // as above
+    pub fn can_be_kept(&self, file: u64) -> bool {
+        !self.trees.mapped.is_written_somewhere(file)
     }
 
     /// The bytes `from..to` of `file` were changed, other than by a program in its memory.

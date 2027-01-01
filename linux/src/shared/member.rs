@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-use super::group::{MAX_PIECE, NUMBERS, only_looks};
+use super::group::{MAX_PIECE, NUMBERS, moved_on, only_looks};
 use super::memory::is_in_memory;
 use super::ring::{Filled, Moved, Phase, Ring, Words};
 use super::told::Told;
@@ -69,7 +69,7 @@ pub struct Member<C: Channel> {
     pid: u32,
     /// The programs that wait while a child has their memory.
     lenders: Vec<(u32, Range<u32>)>,
-    /// The open files that no other process has had, and how often this one holds them.
+    /// The open files that no other process has, as far as this one knows, and how often it holds them.
     own: BTreeMap<OpenFile, (OpenState, usize)>,
     /// For new threads.
     numbers: Range<u32>,
@@ -423,7 +423,7 @@ impl<C: Channel> Member<C> {
     /// Returns where to read, and how much there is, which nobody else reads now.
     pub fn move_on(&mut self, open: OpenFile, len: usize, size: u64) -> (u64, usize) {
         let len = len as u64;
-        let at: u64 = self.ask(&Call::MoveOn { open, len, size });
+        let at = self.ask_to_move_on(open, len, size);
         (at, size.saturating_sub(at).min(len) as usize)
     }
 
@@ -432,8 +432,25 @@ impl<C: Channel> Member<C> {
         if len <= MAX_PIECE as u64 || self.own_position(open).is_some() {
             return None;
         }
-        let at: u64 = self.ask(&Call::MoveOn { open, len, size });
-        Some((at, at.saturating_add(len).min(size).max(at)))
+        let at = self.ask_to_move_on(open, len, size);
+        Some((at, moved_on(at, len, size)))
+    }
+
+    /// Returns where it was.
+    fn ask_to_move_on(&mut self, open: OpenFile, len: u64, size: u64) -> u64 {
+        let (state, alone): (OpenState, u32) = self.ask(&Call::MoveOn { open, len, size });
+        let position = moved_on(state.position, len, size);
+        self.take_back(open, OpenState { position, ..state }, alone);
+        state.position
+    }
+
+    /// The service said that this process holds `open` so often, and nobody else does (0: somebody does). Firefox, for example,
+    /// gets the file where it keeps a film from another process, which closes it then.
+    fn take_back(&mut self, open: OpenFile, state: OpenState, alone: u32) {
+        if alone != 0 {
+            self.flags.remove(&open);
+            self.own.insert(open, (state, alone as usize));
+        }
     }
 
     /// The position of an open file that only this process has. After reading or writing there, add to it.
@@ -881,9 +898,10 @@ impl<C: Channel> Files for Member<C> {
         match self.own.get(&open) {
             Some((state, _)) => *state,
             None => {
-                let state: OpenState = self.ask(&Call::OpenState { open });
+                let (state, alone): (OpenState, u32) = self.ask(&Call::OpenState { open });
                 self.is_not_ready(Source::FlagsChanged(open, state.flags));
                 self.flags.insert(open, state.flags);
+                self.take_back(open, state, alone);
                 state
             }
         }

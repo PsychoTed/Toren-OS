@@ -86,7 +86,7 @@ pub const FLAG_TABLE_WRITES: u32 = 16;
 pub const OK: u32 = 0;
 /// Reply only: `u32` error code, the block protocol's `ERR_*` values (`MALFORMED` 1, `RANGE`
 /// 2, `READ_ONLY` 3, `IO` 4, `BUSY` 5 for a request on an empty slot, `DENIED` 7 for a write
-/// to the partition table outside install mode).
+/// to the partition table outside install mode, `UNREADABLE` 8).
 pub const FAILURE: u32 = 0xffff_ffff;
 pub const ERR_MALFORMED: u32 = 1;
 pub const ERR_RANGE: u32 = 2;
@@ -95,6 +95,9 @@ pub const ERR_IO: u32 = 4;
 pub const ERR_BUSY: u32 = 5;
 /// A write to the partition table's zones outside install mode, without the table key.
 pub const ERR_DENIED: u32 = 7;
+/// A `READ`: the disk answers that it cannot read some of the sectors. Nothing of the window is good, and the disk goes on: others can be
+/// read.
+pub const ERR_UNREADABLE: u32 = 8;
 
 /// The GPT metadata zones of a disk of `sectors` sectors of `size` bytes: sectors
 /// `0..head_end` (protective MBR, primary header, a standard 16 KiB entry array) and
