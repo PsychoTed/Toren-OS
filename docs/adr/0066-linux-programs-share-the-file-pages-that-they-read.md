@@ -152,6 +152,8 @@ So **what an app read stays in memory** until others need that memory, and the a
   the app is removed and another one comes with the same name. Only the desktop's worker and the shell can say it, never the app. What one app read never makes an answer faster for another, also not in a runtime that both use, so nobody finds out what others have read.
 - **What an app can learn** is what it read itself the last time. It could have written that down.
 - **Every request is checked as before.** That a part is in memory gives nobody the right to read it. A part goes when its file changes or is removed, and all of them when the disk is locked.
+- **A change that is refused drops nothing.** Until now every failed request made `tfs-server` drop all that it kept, also one that changed nothing. Whoever starts an app makes its folder, which is there since the
+  first time, so each start began by emptying the memory. Now that happens only when part of a change may have to be taken back (`Fs::is_changed`).
 - **The limits are those above,** and a program that needs memory gets it: then the parts that nobody asked for the longest go first. So less memory looks free after an app has ended.
 - A `linux` command and the user's home as a folder are as before: what they read goes with them.
 
