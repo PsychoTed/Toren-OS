@@ -12,6 +12,7 @@ boot_table
 cap_list
 caps
 caps_smp
+clock_speed
 console_scrollback
 copy
 copy_limits

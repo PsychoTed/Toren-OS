@@ -159,6 +159,7 @@ pub(super) fn dispatch_acknowledged(vector: u8) {
             // Every core schedules and wakes sleepers; time itself comes from the
             // TSC, so no core's interrupt has to run for it to pass (DOS-222).
             count_irq(smp::IRQ_TIMER);
+            super::clock_speed::tick();
         }
         // The mouse shares the i8042 (and its counter) with the keyboard.
         VEC_KEYBOARD | VEC_MOUSE => {

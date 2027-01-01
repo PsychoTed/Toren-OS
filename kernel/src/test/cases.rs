@@ -370,6 +370,10 @@ fn swap_case(fails: bool) -> bool {
         back.extend(crate::syscall::capture_debug_write(|| {
             read = Some(crate::fs::run("cat /swap.txt"));
         }));
+        // What any program said meanwhile was taken, also that `swap-service` has lost its disk (`tests/run.sh` looks for it).
+        if fails && !back.is_empty() {
+            line(format_args!("swap meanwhile {}", alloc::string::String::from_utf8_lossy(&back).trim_end()));
+        }
         // The driver gives the whole disk up at the first error, and the files are on the same one.
         if !fails && !(matches!(written, Ok(ExitStatus::Exited(0))) && alloc::string::String::from_utf8_lossy(&back).contains(&text)) {
             line(format_args!("swap file {files} {written:?} {read:?} {:?}", alloc::string::String::from_utf8_lossy(&back)));
