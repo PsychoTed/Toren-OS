@@ -2,7 +2,7 @@
 //! The list of apps, the search in it, and what the package service is asked to do.
 
 use crate::trouble::explain;
-use crate::{ids, page, picture};
+use crate::{exit, ids, page, picture};
 use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec;
@@ -14,12 +14,14 @@ use toren_gui::app::{
     SCROLL_BAR, Task, Text, TextSize, Timer, WindowSpec, button, canvas, column, every, label,
     list, row,
 };
-use toren_gui_proto::installed::{PROTON, WINE};
+use toren_gui_proto::installed::{FIREFOX, PROTON, WINE};
 use toren_gui_proto::library::{Request, State, Work};
 use toren_shelf::{About, apps, at, find};
 
 /// How often the service is asked how far it is. Only while it does something.
 const POLL: Duration = Duration::from_millis(500);
+/// While the service does nothing. It begins by itself with what was chosen when Toren was installed.
+const POLL_IDLE: Duration = Duration::from_secs(3);
 /// The names of the list of apps, for the focus. It has the other one when it shows something else: a new list begins at its
 /// top.
 const LISTS: [&str; 2] = ["list", "other-list"];
@@ -57,6 +59,7 @@ pub struct Now {
     pub trouble: u32,
     pub done: u64,
     pub of: u64,
+    pub gives_way: bool,
     pub id: String,
 }
 
@@ -70,6 +73,7 @@ impl From<State<'_>> for Now {
             trouble: state.trouble,
             done: state.done,
             of: state.of,
+            gives_way: state.gives_way,
             id: state.id.into(),
         }
     }
@@ -189,6 +193,11 @@ impl<S: System> Library<S> {
     /// Whether the service would do something now. It leaves the pictures for that.
     fn is_free(&self) -> bool {
         self.now.is_some() && matches!(self.work(), Work::Nothing | Work::FetchesIcons)
+    }
+
+    /// Whether it would install or remove an app now. What was chosen when Toren was installed waits for that.
+    fn can_change(&self) -> bool {
+        self.is_free() || self.now.as_ref().is_some_and(|now| now.gives_way)
     }
 
     /// An app's picture, or its first letter.
@@ -330,7 +339,7 @@ impl<S: System> Library<S> {
                 }),
             };
             let Some(one) = one else { continue };
-            if self.installed(app.id).is_some() {
+            if self.installed(app.id).is_some() || self.waits(app.id).is_some() {
                 found[Tab::Installed as usize].push(one);
             }
             if one.is_listed {
@@ -362,7 +371,23 @@ impl<S: System> Library<S> {
 
     /// What is known of the app that is installed.
     fn installed(&self, id: &str) -> Option<About<'_>> {
-        apps(&self.installed).find(|app| app.id == id)
+        apps(&self.installed).find(|app| app.id == id && app.waits().is_none())
+    }
+
+    /// Why an app that comes by itself did not do so yet, or 0. `None` if it is no such app.
+    fn waits(&self, id: &str) -> Option<u32> {
+        apps(&self.installed)
+            .find(|app| app.id == id)
+            .and_then(|app| app.waits())
+    }
+
+    /// The app that the service works with.
+    fn is_coming(&self, id: &str) -> bool {
+        let is_work = !matches!(
+            self.work(),
+            Work::Nothing | Work::Looks | Work::FetchesIcons
+        );
+        is_work && self.now.as_ref().is_some_and(|now| now.id == id)
     }
 
     fn is_outdated(&self, id: &str) -> bool {
@@ -389,7 +414,16 @@ impl<S: System> Library<S> {
         let mb = |bytes: u64| i64::try_from(bytes.div_ceil(1_000_000)).unwrap_or(i64::MAX);
         let app = |id| {
             let now = self.now.as_ref();
-            let name = now.map_or(String::new(), |now| self.name(&now.id));
+            // What the user asked for is done, and the service has done something else since.
+            let about = match &self.ordered {
+                Some(Ordered::App(id) | Ordered::Update(id))
+                    if matches!(self.work(), Work::Nothing | Work::FetchesIcons) =>
+                {
+                    Some(id)
+                }
+                _ => now.map(|now| &now.id),
+            };
+            let name = about.map_or(String::new(), |id| self.name(id));
             let text = Text::id(id).with("app", name);
             match now {
                 Some(now) => text.with("done", mb(now.done)).with("of", mb(now.of)),
@@ -507,7 +541,7 @@ impl<S: System> Library<S> {
         if self.tab == Tab::Installed && outdated > 0 {
             let count = i64::try_from(outdated).unwrap_or(i64::MAX);
             let mut update = button(Text::id(ids::UPDATE_ALL));
-            if self.is_free() {
+            if self.can_change() {
                 update = update.on_press(Msg::UpdateAll);
             }
             let text = label(Text::id(ids::OUTDATED).with("n", count)).align(Align::Start);
@@ -518,15 +552,25 @@ impl<S: System> Library<S> {
             );
         }
         right.push(if self.shown().is_empty() {
+            // Wine comes with Toren, so what is installed says nothing about the list.
+            let has_list =
+                !self.shelf.is_empty() || self.tab == Tab::Installed && !self.all.is_empty();
             let id = match self.tab {
-                _ if self.all.is_empty() && self.work() == Work::Looks => ids::FIRST_TIME,
-                _ if self.all.is_empty() => ids::NO_LIST,
+                _ if !has_list && self.work() == Work::Looks => ids::FIRST_TIME,
+                _ if !has_list => ids::NO_LIST,
                 Tab::Installed if self.typed.is_empty() && self.category == 0 => {
                     ids::NONE_INSTALLED
                 }
                 _ => ids::NOTHING_FOUND,
             };
-            label(Text::id(id)).color(Role::TextDim).fill()
+            // That nothing is installed is not said before it is known. Why it is not known is at the bottom.
+            let is_known = self.now.as_ref().is_some_and(|now| now.installed != 0);
+            label(match id {
+                ids::NONE_INSTALLED if !is_known => Text::data(""), // i18n: data (not known yet)
+                id => Text::id(id),
+            })
+            .color(Role::TextDim)
+            .fill()
         } else {
             let rows = list(self.shown().len(), |at| self.line(at))
                 .row_height(ROW_HEIGHT)
@@ -569,15 +613,26 @@ impl<S: System> Library<S> {
             Some((ids::IS_OUTDATED, Role::Accent))
         } else if self.installed(app.id).is_some() {
             Some((ids::IS_INSTALLED, Role::Ok))
+        } else if self.is_coming(app.id) {
+            Some((ids::IS_COMING, Role::Accent))
+        } else if let Some(why) = self.waits(app.id) {
+            match why {
+                0 => Some((ids::IS_WAITING, Role::TextDim)),
+                exit::UNKNOWN | exit::INCOMPLETE => Some((ids::NOT_POSSIBLE, Role::Warning)),
+                _ => Some((ids::IS_TRIED_AGAIN, Role::Warning)),
+            }
         } else if app.is_incomplete() {
             Some((ids::NOT_POSSIBLE, Role::TextDim))
         } else {
             app.over().map(|_| (ids::IS_OVER, Role::TextDim))
         };
-        let name = app.name(language).unwrap_or(app.id);
+        let name = app.name(language).unwrap_or(plain_name(app.id));
         let picture = self.picture(app.id, name, 32);
         let name = label(Text::data(name)); // i18n: data (the app's own words)
-        let about = label(Text::data(app.summary(language).unwrap_or(""))); // i18n: data (the app's own words)
+        let about = label(match self.waits(app.id) {
+            Some(why) if why != 0 && !self.is_coming(app.id) => explain(why),
+            _ => Text::data(app.summary(language).unwrap_or("")), // i18n: data (the app's own words)
+        });
         let texts = column(vec![
             name.align(Align::Start)
                 .truncate()
@@ -608,17 +663,17 @@ impl<S: System> Library<S> {
         let name = app.name(language).unwrap_or(plain_name(app.id));
         let picture = self.picture(app.id, name, 40);
         let name = label(Text::data(name)); // i18n: data (the app's own words)
-        let is_free = self.is_free();
+        let can_change = self.can_change();
         let act = if installed.is_some() {
             let remove = button(Text::id(ids::REMOVE));
-            if is_free {
+            if can_change {
                 remove.on_press(Msg::Remove)
             } else {
                 remove
             }
         } else {
             let install = button(Text::id(ids::INSTALL));
-            let can = is_free && listed.is_some_and(|app| !app.is_incomplete());
+            let can = can_change && listed.is_some_and(|app| !app.is_incomplete());
             if can {
                 install.on_press(Msg::Install)
             } else {
@@ -643,7 +698,7 @@ impl<S: System> Library<S> {
         let mut top = vec![picture, name.fill()];
         if self.is_outdated(id) {
             let mut update = button(Text::id(ids::UPDATE));
-            if is_free {
+            if can_change {
                 update = update.on_press(Msg::Install);
             }
             top.push(update.length(Length::Fixed(130)));
@@ -653,6 +708,12 @@ impl<S: System> Library<S> {
         if listed.is_some() {
             let (text, role) = page::publisher(&app);
             items.push(hint(text, role));
+        }
+        match self.waits(app.id) {
+            _ if self.is_coming(app.id) => {}
+            Some(0) => items.push(hint(Text::id(ids::IS_WAITING), Role::TextDim)),
+            Some(why) => items.push(hint(explain(why), Role::Warning)),
+            None => {}
         }
         items.push(Element::from(rows).id(PAGE));
         items.push(self.status());
@@ -670,7 +731,12 @@ const PROTON_PAGE: &str = "proton";
 
 /// What an app is called when nothing is known about it.
 fn plain_name(id: &str) -> &str {
-    if id == PROTON { "Proton" } else { id }
+    match id {
+        PROTON => "Proton",
+        FIREFOX => "Firefox",
+        WINE => "Wine",
+        id => id,
+    }
 }
 
 /// Small text of up to two lines.
@@ -805,10 +871,11 @@ impl<S: System> App for Library<S> {
     }
 
     fn timers(&self) -> Vec<Timer<Msg>> {
-        match self.work() {
-            Work::Nothing => Vec::new(),
-            _ => vec![every("service", POLL, Msg::Poll)],
-        }
+        let period = match self.work() {
+            Work::Nothing => POLL_IDLE,
+            _ => POLL,
+        };
+        vec![every("service", period, Msg::Poll)]
     }
 
     /// Typing searches, whatever has the focus.

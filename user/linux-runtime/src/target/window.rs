@@ -6,7 +6,7 @@ use super::PAGE;
 use super::ranges::Range;
 use super::windows::Memory;
 use crate::picks::Pick;
-use crate::pixels::{Scale, over, whole_scale, window_place, window_units};
+use crate::pixels::{Scale, over, parts, window_place, window_units};
 use alloc::vec::Vec;
 use libtoren::{
     Deadline, Endpoint, Error, Handle, Message, Notification, OwnedHandle, flags, mem_create,
@@ -18,6 +18,8 @@ use toren_gui_proto::{
     SizeSpec, Title, WindowAction, WindowState, windows,
 };
 use toren_wayland::{Button, Content, Layer, PointerEvent, Rect, States, Wish};
+
+const _: () = assert!(crate::pixels::PIXEL == toren_wayland::PIXEL);
 
 /// Bytes of a pixel.
 const PIXEL: u64 = 4;
@@ -228,7 +230,8 @@ pub struct ToplevelWindow {
     wanted: Option<(u32, u32, u64)>,
     /// The compositor waits with the new size.
     deferred: bool,
-    percent: u32,
+    /// The screen's scale, in the parts that programs count in.
+    scale: u32,
     /// It changed since the last picture was drawn.
     rescaled: bool,
     /// The size of the program's last picture, in the window's pixels.
@@ -370,7 +373,7 @@ impl ToplevelWindow {
             next: None,
             wanted: None,
             deferred: false,
-            percent: scale.into(),
+            scale: parts(scale.into()),
             rescaled: false,
             picture: (0, 0),
             damage: None,
@@ -480,15 +483,15 @@ impl ToplevelWindow {
         self.minimized
     }
 
-    /// The scale that a program should draw for: pixels for each of its units.
-    pub fn scale(&self) -> i32 {
-        whole_scale(self.percent)
+    /// The scale that a program should draw for, in parts of a pixel for each of its units.
+    pub fn scale(&self) -> u32 {
+        self.scale
     }
 
     /// The window as the program is to know it.
     pub fn told(&self) -> Told {
         let surface = self.next.as_ref().unwrap_or(&self.active);
-        let (mut states, percent) = (States::default(), self.percent);
+        let (mut states, scale) = (States::default(), self.scale);
         if self.focused {
             states = states | States::ACTIVE;
         }
@@ -499,8 +502,8 @@ impl ToplevelWindow {
         }
         Told {
             size: (
-                window_units(surface.width, percent),
-                window_units(surface.height, percent),
+                window_units(surface.width, scale),
+                window_units(surface.height, scale),
             ),
             states,
         }
@@ -510,7 +513,7 @@ impl ToplevelWindow {
     pub fn paint(&mut self, content: &Content<'_, Memory>, changed: &[Rect]) {
         let scale = Scale {
             picture: content.scale.max(1),
-            percent: self.percent.max(1),
+            window: self.scale,
         };
         let shown = (
             scale.shown(0..content.width).end,
@@ -542,7 +545,7 @@ impl ToplevelWindow {
         while let Some(event) = ask(ep, ClientEvent::ReadKey, None)? {
             match event {
                 CompositorEvent::Pointer { x, y, event } => {
-                    let place = [x, y].map(|n| window_place(n, self.percent));
+                    let place = [x, y].map(|n| window_place(n, self.scale));
                     news.mouse.push((place, for_program(event)));
                 }
                 CompositorEvent::KeyInput { code, pressed } => news.keys.push((code, pressed)),
@@ -587,8 +590,8 @@ impl ToplevelWindow {
                     state,
                     scale,
                 }) => {
-                    let before = core::mem::replace(&mut self.percent, scale.into());
-                    self.rescaled |= before != self.percent;
+                    let before = core::mem::replace(&mut self.scale, parts(scale.into()));
+                    self.rescaled |= before != self.scale;
                     self.state = state;
                     self.wanted = Some((width, height, serial));
                     self.deferred = false;

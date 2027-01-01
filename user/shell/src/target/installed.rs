@@ -20,8 +20,8 @@ use libtoren::{
 };
 use linux_image::PAGE;
 use toren_gui_proto::installed::{
-    App, Colours, Ending, Engine, ICON_BYTES, ID, Kind, LAYOUT, Language, MAX_ENCODED, Name,
-    Outcome, PROTON, Request, Rights, WINDOWS, WINE, encode_app, encode_group, encode_icon,
+    App, Colours, Ending, Engine, FIREFOX, ICON_BYTES, ID, Kind, LAYOUT, Language, MAX_ENCODED,
+    Name, Outcome, PROTON, Request, Rights, WINDOWS, WINE, encode_app, encode_group, encode_icon,
     encode_on_desktop, encode_outcome, encode_pin, encode_pinned, encode_rights, own_id,
 };
 use toren_gui_proto::windows;
@@ -312,6 +312,12 @@ fn id_of(tfs: Handle, index: u32) -> Option<Id> {
     Id::new(name_at(tfs, folder.as_str(), index)?.as_str())
 }
 
+/// The app at place `index` of those that the package service is to fetch (`user/toren-packages/src/wanted.rs`).
+fn waiting(tfs: Handle, index: u32) -> Option<Id> {
+    let folder = super::apps::text(format_args!("{}/.wanted", super::apps::FOLDER)).ok()?;
+    Id::new(name_at(tfs, folder.as_str(), index)?.as_str())
+}
+
 /// The version of the app at `place`: Wine's, for its `C:`.
 fn version(place: &str) -> &str {
     place.rsplit('/').next().unwrap_or_default()
@@ -448,6 +454,7 @@ impl Shell {
                         has: 0,
                         kind: Kind::default(),
                         desktop: false,
+                        waits: false,
                     });
                     encode_app(app, &mut out)
                 }
@@ -521,9 +528,10 @@ impl Shell {
         index: u32,
         out: &mut [u8],
     ) -> Result<usize, libtoren::wire::DecodeError> {
-        /// Where the Windows programs begin.
+        /// Where the apps that are still to be fetched begin, and the Windows programs.
+        const WAITING: u32 = 1 << 30;
         const FIRST: u32 = 1 << 31;
-        for index in index..FIRST {
+        for index in index..WAITING {
             let Some(id) = self.tfs.and_then(|tfs| id_of(tfs, index)) else {
                 break;
             };
@@ -543,6 +551,33 @@ impl Shell {
                     has,
                     kind: self.group_of(id, place.as_str()),
                     desktop: false,
+                    waits: false,
+                };
+                return encode_app(Some(app), out);
+            }
+        }
+        for index in index.max(WAITING)..FIRST {
+            let waits = self.tfs.and_then(|tfs| waiting(tfs, index - WAITING));
+            let Some(id) = waits else {
+                break;
+            };
+            let id = id.as_str();
+            if self.find_app(id).is_err() {
+                let (name, kind) = match id {
+                    PROTON => ("Proton", Kind::Game),
+                    FIREFOX => ("Firefox", Kind::Program),
+                    _ => (id, Kind::Program),
+                };
+                let app = App {
+                    next: index + 1,
+                    id,
+                    name: Name::clean(name).unwrap_or(Name::EMPTY),
+                    opens: false,
+                    asks: 0,
+                    has: 0,
+                    kind,
+                    desktop: false,
+                    waits: true,
                 };
                 return encode_app(Some(app), out);
             }
@@ -565,6 +600,7 @@ impl Shell {
                     has,
                     kind: self.group(id.as_str(), None).unwrap_or_default(),
                     desktop: desktop.is_some_and(|wants| wants.unwrap_or(false)),
+                    waits: false,
                 };
                 encode_app(Some(app), out)
             }

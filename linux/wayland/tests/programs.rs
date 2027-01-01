@@ -7,9 +7,9 @@
 
 mod host;
 
-use host::{Running, Shown};
+use host::{Running, SCREEN, Shown};
 use std::path::Path;
-use toren_wayland::{Button, PointerEvent};
+use toren_wayland::{Button, PIXEL, PointerEvent, Screen};
 
 fn start(program: &str, args: &[&str]) -> Running {
     Running::start(program, args)
@@ -237,7 +237,18 @@ fn a_part_that_moves_by_itself() {
 /// It has a thread for each processor to draw with, parts in its window, and wants a clipboard.
 #[test]
 fn a_terminal() {
-    let answer = std::env::temp_dir().join(format!("toren-typed-{}", std::process::id()));
+    a_terminal_on(PIXEL);
+}
+
+/// It draws for any scale, and hears its own from `wp_fractional_scale_v1`.
+#[test]
+fn a_terminal_on_a_screen_without_a_whole_scale() {
+    a_terminal_on(PIXEL + PIXEL / 4);
+}
+
+fn a_terminal_on(scale: u32) {
+    let name = format!("toren-typed-{}-{scale}", std::process::id());
+    let answer = std::env::temp_dir().join(name);
     let shell = "printf '\\033[41m\\033[2J'; read line; echo \"$line\" > \"$0\"";
     let args = [
         "--config=/dev/null",
@@ -246,18 +257,19 @@ fn a_terminal() {
         shell,
         answer.to_str().unwrap(),
     ];
-    let mut running = Running::start("foot", &args)
+    let screen = Screen { scale, ..SCREEN };
+    let mut running = Running::start_on(screen, "foot", &args)
         .unwrap_or_else(|| panic!("foot is missing: sudo apt install foot"));
     // It is all red when the shell is there.
     let is_red = |shown: &Shown| {
-        let middle = shown
-            .pixels
-            .get(shown.pixels.len() / 2 + shown.width as usize / 2);
+        let row = shown.height / 2 * shown.width;
+        let middle = shown.pixels.get((row + shown.width / 2) as usize);
         middle.is_some_and(|pixel| pixel >> 16 & 0xff > 2 * (pixel >> 8 & 0xff))
     };
     assert!(running.run(|w| w.open.iter().any(|(_, s)| is_red(s))));
     let (window, shown) = running.windows.open[0].clone();
-    save("foot", &shown);
+    save(&format!("foot-{scale}"), &shown);
+    assert!(shown.is_exact, "not drawn for a scale of {scale}");
     running.client.focus(&mut running.windows, window, true);
     for code in [0x23, 0x12, 0x17, 0x1c] {
         running.client.key(window, code, true, 1);

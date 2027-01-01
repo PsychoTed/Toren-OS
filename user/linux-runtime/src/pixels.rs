@@ -1,21 +1,24 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! Pictures of Linux programs in Toren's windows: which pixels go where. A program draws for a screen whose units have
-//! a whole number of pixels, and Toren's screen has a scale in percent, so the sizes can differ.
+//! Pictures of Linux programs in Toren's windows: which pixels go where. Some programs can only draw for a screen whose
+//! units have a whole number of pixels, and Toren's screen has a scale in percent, so the sizes can differ.
 
 use core::ops::Range;
 
+/// Parts of a pixel that programs count scales in: `toren_wayland::PIXEL`, which is only there on Toren.
+pub const PIXEL: u32 = 120;
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Scale {
-    /// The picture's pixels for each of the program's units. Not 0.
+    /// The picture's pixels for each of the program's units, in parts ([`PIXEL`]). Not 0.
     pub picture: u32,
-    /// The window's pixels for a hundred of them. Not 0.
-    pub percent: u32,
+    /// The window's, as [`parts`] has them. Not 0.
+    pub window: u32,
 }
 
 impl Scale {
     /// The picture's and the window's side of the fraction.
     fn sides(self) -> (u64, u64) {
-        (u64::from(self.picture) * 100, u64::from(self.percent))
+        (self.picture.into(), self.window.into())
     }
 
     pub fn is_same(self) -> bool {
@@ -63,21 +66,21 @@ pub fn over(top: u32, bottom: u32) -> u32 {
     high << 8 | low
 }
 
-/// Pixels for each of a program's units on a screen with this scale. Programs know only whole numbers, so theirs is
-/// the next one up, and what they draw is made smaller.
-pub fn whole_scale(percent: u32) -> i32 {
-    percent.div_ceil(100).max(1) as i32
+/// Pixels for each of a program's units on a screen with this scale, in parts ([`PIXEL`]). At least 1.
+pub fn parts(percent: u32) -> u32 {
+    let parts = (u64::from(percent) * u64::from(PIXEL) + 50) / 100;
+    parts.clamp(1, u32::MAX.into()) as u32
 }
 
 /// The program's units in so many pixels of a window, at least 1.
-pub fn window_units(pixels: u32, percent: u32) -> u32 {
-    let units = u64::from(pixels) * 100 / u64::from(percent.max(1));
+pub fn window_units(pixels: u32, scale: u32) -> u32 {
+    let units = u64::from(pixels) * u64::from(PIXEL) / u64::from(scale.max(1));
     units.clamp(1, u32::MAX.into()) as u32
 }
 
 /// A place in a window in 256ths of the program's units.
-pub fn window_place(pixels: i32, percent: u32) -> i32 {
-    let place = i64::from(pixels) * 256 * 100 / i64::from(percent.max(1));
+pub fn window_place(pixels: i32, scale: u32) -> i32 {
+    let place = i64::from(pixels) * 256 * i64::from(PIXEL) / i64::from(scale.max(1));
     place.clamp(i32::MIN.into(), i32::MAX.into()) as i32
 }
 
@@ -88,8 +91,10 @@ mod tests {
     #[test]
     fn every_pixel_of_the_window_is_in_the_part_that_shows_its_source() {
         for (picture, percent) in [(1, 100), (1, 200), (2, 200), (2, 150), (2, 125), (1, 133)] {
-            let scale = Scale { picture, percent };
-            assert_eq!(scale.is_same(), picture * 100 == percent);
+            let picture = picture * PIXEL;
+            let window = parts(percent);
+            let scale = Scale { picture, window };
+            assert_eq!(scale.is_same(), picture == window);
             for start in 0..40 {
                 for end in start..40 {
                     let shown = scale.shown(start..end);
@@ -122,15 +127,15 @@ mod tests {
     #[test]
     fn units() {
         let scale = Scale {
-            picture: 2,
-            percent: 150,
+            picture: 2 * PIXEL,
+            window: parts(150),
         };
-        assert_eq!([100, 125, 200, 201].map(whole_scale), [1, 2, 2, 3]);
-        assert_eq!(window_units(300, 150), 200);
-        assert_eq!(window_units(1, 400), 1);
-        assert_eq!(window_place(3, 200), 384);
-        assert_eq!(window_place(-3, 150), -512);
-        assert_eq!(window_place(i32::MIN, 100), i32::MIN);
+        assert_eq!([0, 100, 125, 133, 200].map(parts), [1, 120, 150, 160, 240]);
+        assert_eq!(window_units(300, parts(150)), 200);
+        assert_eq!(window_units(1, parts(400)), 1);
+        assert_eq!(window_place(3, parts(200)), 384);
+        assert_eq!(window_place(-3, parts(150)), -512);
+        assert_eq!(window_place(i32::MIN, PIXEL), i32::MIN);
         assert_eq!(scale.shown(0..400), 0..300);
     }
 }

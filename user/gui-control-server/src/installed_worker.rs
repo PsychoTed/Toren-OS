@@ -711,6 +711,9 @@ fn make_list(apps: Endpoint, list: &mut List) {
         }
         list.set_kind(list.len() - 1, app.kind);
         list.set_for_desktop(list.len() - 1, app.desktop);
+        if app.waits {
+            list.last_waits();
+        }
         at = app.next;
     }
     list.sort();

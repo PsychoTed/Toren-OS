@@ -102,7 +102,7 @@ USER_CARGO_FLAGS ?=
 # Programs that are built with SSE and use the processor's instructions for AES (ADR-0060). Rust's target
 # without an operating system cannot do that, so they are built for musl, with nothing of it linked in.
 SSE_TARGET := x86_64-unknown-linux-musl
-SSE_PROGRAMS := tfs-server
+SSE_PROGRAMS := tfs-server installer
 SSE_APPS := music-player
 SSE_RUSTFLAGS := --cfg toren --check-cfg=cfg(toren) -C relocation-model=pie -C panic=abort -C link-self-contained=no \
 	-C linker=rust-lld -C linker-flavor=ld.lld -C default-linker-libraries=no \
@@ -174,7 +174,7 @@ kernel:
 
 user: user-sse wine-dialogs
 	for p in $(USER_PROGRAMS); do (cd user/$$p && cargo build --locked --release) || exit 1; done
-	TOREN_WINE_DIALOGS=$(abspath $(WINE_DIALOGS)) RUSTFLAGS='$(USER_RUSTFLAGS)' cargo build --locked --manifest-path user/Cargo.toml --release --target $(USER_TARGET) --workspace $(addprefix --exclude ,$(INSTALLER) $(SSE_PROGRAMS)) $(USER_CARGO_FLAGS) $(if $(USER_FEATURES),--features $(USER_FEATURES))
+	TOREN_WINE_DIALOGS=$(abspath $(WINE_DIALOGS)) RUSTFLAGS='$(USER_RUSTFLAGS)' cargo build --locked --manifest-path user/Cargo.toml --release --target $(USER_TARGET) --workspace $(addprefix --exclude ,$(SSE_PROGRAMS)) $(USER_CARGO_FLAGS) $(if $(USER_FEATURES),--features $(USER_FEATURES))
 	RUSTFLAGS='$(USER_RUSTFLAGS)' cargo build --locked --manifest-path apps/Cargo.toml --release --target $(USER_TARGET) --workspace $(addprefix --exclude ,$(SSE_APPS)) $(addprefix --features ,$(call app_features,filter-out))
 
 # What gives Windows programs the desktop's dialog for files (user/wine-dialogs). linux-runtime carries it.
@@ -189,7 +189,7 @@ wine-dialogs:
 	cp user/wine-dialogs/dll/target/i686-pc-windows-msvc/release/comdlg32.dll $(WINE_DIALOGS)/comdlg32-i386.dll
 
 user-sse:
-	RUSTFLAGS='$(SSE_RUSTFLAGS)' cargo $(or $(SSE_CARGO),build) --locked --manifest-path user/Cargo.toml --release --target $(SSE_TARGET) $(addprefix -p ,$(SSE_PROGRAMS)) $(SSE_ARGS)
+	RUSTFLAGS='$(SSE_RUSTFLAGS)' cargo $(or $(SSE_CARGO),build) --locked --manifest-path user/Cargo.toml --release --target $(SSE_TARGET) $(addprefix -p ,$(filter-out $(INSTALLER),$(SSE_PROGRAMS))) $(SSE_ARGS)
 	RUSTFLAGS='$(SSE_RUSTFLAGS)' cargo $(or $(SSE_CARGO),build) --locked --manifest-path apps/Cargo.toml --release --target $(SSE_TARGET) $(addprefix -p ,$(SSE_APPS)) $(addprefix --features ,$(call app_features,filter)) $(SSE_ARGS)
 
 # Secure Boot (docs/BOOT.md): with a key and its certificate (PEM files) the images start on a computer
@@ -316,7 +316,7 @@ update-file: esp-image
 	$(SIGN_UPDATE) pack $(SYSTEM_SPARSE) $(UPDATE_FILE) $(OS_VERSION) $(TOREN_COMMIT) $(TOREN_COMMIT_TIME)
 
 installer: esp-image
-	TOREN_SELECTOR_IMAGE=$(abspath $(SELECTOR_SPARSE)) TOREN_SYSTEM_IMAGE=$(abspath $(SYSTEM_SPARSE)) RUSTFLAGS='$(USER_RUSTFLAGS)' cargo build --locked --manifest-path user/Cargo.toml --release --target $(USER_TARGET) -p $(INSTALLER)
+	TOREN_SELECTOR_IMAGE=$(abspath $(SELECTOR_SPARSE)) TOREN_SYSTEM_IMAGE=$(abspath $(SYSTEM_SPARSE)) RUSTFLAGS='$(SSE_RUSTFLAGS)' cargo build --locked --manifest-path user/Cargo.toml --release --target $(SSE_TARGET) -p $(INSTALLER)
 	python3 -I tools/system_size.py $(SYSTEM_IMAGE) $(SYSTEM_SPARSE) $(call user_program,$(INSTALLER))
 
 kernel-selftest:

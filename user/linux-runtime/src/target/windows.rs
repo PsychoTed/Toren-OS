@@ -294,7 +294,7 @@ impl Program {
             height: side(screen.height),
             millimetres: (0, 0),
             refresh: REFRESH,
-            scale: crate::pixels::whole_scale(screen.scale.into()),
+            scale: crate::pixels::parts(screen.scale.into()),
             card: has_card.then_some(toren_linux::CARD_DEVICE),
         };
         Program {
@@ -619,7 +619,10 @@ impl Host for Desk {
             if open.was_refused {
                 return;
             }
-            let units = |pixels: u32| pixels.div_ceil(content.scale.max(1));
+            let units = |pixels: u32| {
+                let parts = u64::from(pixels) * u64::from(toren_wayland::PIXEL);
+                parts.div_ceil(u64::from(content.scale.max(1))) as u32
+            };
             open.wanted.size = (units(content.width), units(content.height));
             match ToplevelWindow::open(server, open.wanted, &open.title, events, DESKTOP) {
                 Ok(Some(window)) => open.window = Some(window),

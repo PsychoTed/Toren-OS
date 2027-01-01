@@ -1017,37 +1017,19 @@ impl PendingWrites {
     }
 }
 
-fn pending_writes_in(node: &Node, out: &mut PendingWrites) {
+/// What a commit writes for the dirty nodes and data under `node`, which is in the pool's own tree if `owners` is given: then the
+/// blocks of every dirty subtree are added to its owner there (the object number of its key). Clean children write nothing.
+fn pending_in(
+    node: &Node,
+    out: &mut PendingWrites,
+    mut owners: Option<&mut BTreeMap<u64, (u64, u64)>>,
+) {
     out.add_nodes(1);
     match &node.entries {
         Entries::Interior(e) => {
             for (_, c) in e {
                 if let Child::Dirty(d) = c {
-                    pending_writes_in(d, out);
-                }
-            }
-        }
-        Entries::Leaf(e) => {
-            for (_, v) in e {
-                match v {
-                    Val::Data(Data::Dirty(b)) => out.add_value(b.len().div_ceil(BLOCK_SIZE) as u64),
-                    Val::Tree(Some(Child::Dirty(d))) => pending_writes_in(d, out),
-                    _ => {}
-                }
-            }
-        }
-    }
-}
-
-/// Adds the pending writes under the pool-tree node `node`, as [`pending_writes_in`] does, and the blocks
-/// of each dirty subtree to its owner (the object number of its key).
-fn pending_in_pool(node: &Node, out: &mut PendingWrites, by_owner: &mut BTreeMap<u64, (u64, u64)>) {
-    out.add_nodes(1);
-    match &node.entries {
-        Entries::Interior(e) => {
-            for (_, c) in e {
-                if let Child::Dirty(d) = c {
-                    pending_in_pool(d, out, by_owner);
+                    pending_in(d, out, owners.as_deref_mut());
                 }
             }
         }
@@ -1056,10 +1038,12 @@ fn pending_in_pool(node: &Node, out: &mut PendingWrites, by_owner: &mut BTreeMap
                 match v {
                     Val::Data(Data::Dirty(b)) => out.add_value(b.len().div_ceil(BLOCK_SIZE) as u64),
                     Val::Tree(Some(Child::Dirty(d))) => {
-                        let mut own = PendingWrites::default();
-                        pending_writes_in(d, &mut own);
-                        by_owner.entry(k.obj).or_default().0 += own.blocks;
-                        *out = out.plus(own);
+                        let mut subtree = PendingWrites::default();
+                        pending_in(d, &mut subtree, None);
+                        if let Some(owners) = owners.as_deref_mut() {
+                            owners.entry(k.obj).or_default().0 += subtree.blocks;
+                        }
+                        *out = out.plus(subtree);
                     }
                     _ => {}
                 }
@@ -2258,19 +2242,19 @@ impl<D: BlockDevice> Tree<D> {
         self.pending().0
     }
 
-    /// [`Tree::pending_writes`] and [`Tree::pending_space`] with one walk of the changed nodes, for what is asked before
-    /// every write (DOS-368).
+    /// [`pending_writes`](Self::pending_writes) and [`pending_space`](Self::pending_space) at once. They go through everything
+    /// that is not written yet, so who needs both, or one of them twice, asks once.
     pub fn pending(&self) -> (PendingWrites, BTreeMap<u64, (u64, u64)>) {
-        let (mut out, mut by_owner) = (PendingWrites::default(), BTreeMap::new());
+        let (mut writes, mut owners) = (PendingWrites::default(), BTreeMap::new());
         if let Some(Child::Dirty(top)) = &self.root {
-            pending_in_pool(top, &mut out, &mut by_owner);
+            pending_in(top, &mut writes, Some(&mut owners));
         }
         for (owner, p) in &self.to_free {
             if let Some(o) = owner {
-                by_owner.entry(*o).or_default().1 += disk_blocks(p);
+                owners.entry(*o).or_default().1 += disk_blocks(p);
             }
         }
-        (out, by_owner)
+        (writes, owners)
     }
 
     /// Levels of the pool's own tree (`sub = None`) or of the subtree at `sub`: 0 when empty,

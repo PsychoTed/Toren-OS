@@ -6,7 +6,7 @@
 
 use super::{Client, DISPLAY, Done, Host, Kind, NO_MEMORY, NO_METHOD, NO_OBJECT, Window, fault};
 use crate::positioner::{EDGES, Positioner};
-use crate::surface::{Place, Popup, State};
+use crate::surface::{Place, Popup, State, units};
 use crate::wire::{Arguments, event};
 use alloc::vec::Vec;
 
@@ -106,7 +106,7 @@ impl<H: Host> Client<H> {
         };
         // A window without a picture has no size yet, and shows no menus.
         let room = window.view.map_or([0, 0], |(view, _)| {
-            [view.width, view.height].map(|n| n.checked_div(window.scale).unwrap_or(0) as i32)
+            [view.width, view.height].map(|n| units(n, window.scale))
         });
         let parent = self.popup_corner(popup.parent);
         match positioner.place(parent, room) {

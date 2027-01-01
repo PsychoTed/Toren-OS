@@ -1240,9 +1240,12 @@ fn a_language_that_does_not_come_is_asked_for_again() {
 fn what_is_wanted_stays_until_it_came() {
     let mut disk = Memory::new();
     let offline = |disk: &mut Memory| {
-        with(disk, Files::default(), |p| p.still_wanted())
-            .0
-            .unwrap()
+        let all = with(disk, Files::default(), |p| p.still_wanted());
+        let ids = all.0.unwrap().into_iter().map(|(id, language)| {
+            assert_eq!(language, "sv");
+            id
+        });
+        ids.collect::<Vec<_>>()
     };
     assert!(offline(&mut disk).is_empty());
     for id in [
@@ -1250,7 +1253,11 @@ fn what_is_wanted_stays_until_it_came() {
         "org.example.Browser",
         "org.example.Editor",
     ] {
-        with(&mut disk, Files::default(), |p| p.want(id)).0.unwrap();
+        let (wants, _) = with(&mut disk, Files::default(), |p| {
+            p.language = "sv";
+            p.want(id)
+        });
+        wants.unwrap();
     }
     // Neither cleaning nor another app takes them away.
     with(&mut disk, Files::default(), |p| p.clean()).0.unwrap();
