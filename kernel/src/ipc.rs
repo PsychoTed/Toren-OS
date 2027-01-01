@@ -807,8 +807,11 @@ pub fn test_notify_one() -> bool {
     let in_vain = NOTHING_LEFT.load(Ordering::Relaxed) - before;
     // This thread is among those that wait. Once the others have been woken it has waited the longest, is woken, and leaves
     // without having looked. Then one of the others must take the signal.
+    // The one that took the last signal has to be back among them first.
+    crate::time::sleep_ms(50);
     own.waiters.lock().add_current();
-    let passed_on = send(PATIENT) && {
+    let sent = send(PATIENT);
+    let passed_on = {
         let want = TAKEN.load(Ordering::SeqCst) + 1;
         own.raise(1);
         own.leave();
@@ -816,7 +819,7 @@ pub fn test_notify_one() -> bool {
         while TAKEN.load(Ordering::SeqCst) < want && !until.passed() {
             crate::sched::yield_now();
         }
-        TAKEN.load(Ordering::SeqCst) >= want
+        sent && TAKEN.load(Ordering::SeqCst) >= want
     };
     (0..HASTY).for_each(|_| add(true));
     let hasty = send(SIGNALS);
