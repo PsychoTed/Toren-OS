@@ -37,6 +37,8 @@ mod ntp;
 #[cfg(target_os = "none")]
 mod pages;
 #[cfg(any(test, target_os = "none"))]
+mod places;
+#[cfg(any(test, target_os = "none"))]
 #[path = "../../net-protocol.rs"]
 #[allow(dead_code)] // shared with the clients
 mod protocol;

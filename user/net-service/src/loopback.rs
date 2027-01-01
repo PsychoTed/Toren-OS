@@ -5,6 +5,7 @@
 //!
 //! Every TCP socket begins here. One that goes somewhere else moves to `crate::tcp` then.
 
+use crate::places::free_place;
 use crate::protocol::{
     BACKLOG_MAX, CAN_READ, CAN_WRITE, CONNECTED, ENDED, ERR_ADDRESS, ERR_BUSY, ERR_IN_USE,
     ERR_MALFORMED, ERR_NOT_CONNECTED, ERR_REFUSED, ERR_RESET, ERR_WAIT, LISTENING, NO_DELAY,
@@ -90,7 +91,7 @@ fn buffer() -> Option<VecDeque<u8>> {
 impl Loopback {
     pub fn new() -> Self {
         Self {
-            ends: (0..ENDS).map(|_| None).collect(),
+            ends: Vec::with_capacity(ENDS),
             made: 0,
         }
     }
@@ -113,7 +114,7 @@ impl Loopback {
         if ends.filter(|other| other.owner == end.owner).count() >= PER_OWNER {
             return Err(ERR_BUSY);
         }
-        let id = self.ends.iter().position(Option::is_none).ok_or(ERR_BUSY)?;
+        let id = free_place(&mut self.ends, ENDS).ok_or(ERR_BUSY)?;
         self.ends[id] = Some(end);
         Ok(id)
     }

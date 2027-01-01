@@ -259,18 +259,44 @@ fn what_nobody_takes_is_dropped() {
 fn a_program_that_does_not_read_fills_only_its_own_socket() {
     let mut w = World::new();
     let (id, own) = w.known();
-    for _ in 0..500 {
-        w.from(OUTSIDE, (PORT, own), &[9; 1000]);
+    // First it gets more room, and keeps what came before.
+    for n in 0..700u32 {
+        let data = [&n.to_le_bytes()[..], &[9; 996]].concat();
+        w.from(OUTSIDE, (PORT, own), &data);
         w.run(1);
     }
-    let mut count = 0;
-    while w.receive(id).is_ok() {
+    let mut count = 0u32;
+    while let Ok((_, _, data)) = w.receive(id) {
+        assert_eq!((&data[..4], data.len()), (&count.to_le_bytes()[..], 1000));
         count += 1;
     }
-    assert!((50..=65).contains(&count), "{count}");
+    assert!((500..=524).contains(&count), "{count}");
     w.from(OUTSIDE, (PORT, own), b"again");
     w.run(1);
     assert_eq!(w.receive(id).unwrap().2, b"again");
+}
+
+#[test]
+fn only_some_sockets_get_more_room() {
+    let mut w = World::new();
+    let fill = |w: &mut World| {
+        let (id, own) = w.known();
+        for _ in 0..200 {
+            w.from(OUTSIDE, (PORT, own), &[9; 1000]);
+            w.run(1);
+        }
+        let count = std::iter::from_fn(|| w.receive(id).ok()).count();
+        (id, count)
+    };
+    let all = [(); 5].map(|()| fill(&mut w));
+    for (_, count) in &all[..4] {
+        assert_eq!(*count, 200);
+    }
+    assert!((50..=65).contains(&all[4].1), "{}", all[4].1);
+    // One that goes makes room for another.
+    w.stack.release(all[0].0, w.now);
+    w.run(100);
+    assert_eq!(fill(&mut w).1, 200);
 }
 
 #[test]

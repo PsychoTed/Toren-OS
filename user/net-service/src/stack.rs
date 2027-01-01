@@ -352,6 +352,8 @@ pub struct Stack {
     sequence: u16,
     ping_data: [u8; PING_DATA],
     neighbours: Neighbours,
+    /// What `next_hops` returned last. Its memory is used again, as that is asked for every packet.
+    hops: Vec<(Ipv4Address, u64)>,
     connections: Connections,
     datagrams: Sockets,
     /// What each program may do.
@@ -489,6 +491,7 @@ impl Stack {
             sequence: 0,
             ping_data,
             neighbours: Neighbours::default(),
+            hops: vec![],
             connections: Connections::new(),
             datagrams: Sockets::new(),
             rights: Rights::default(),
@@ -655,12 +658,13 @@ impl Stack {
     }
 
     /// The machines to ask for and how often, the same one perhaps more than once.
-    fn next_hops(&self) -> Vec<(Ipv4Address, u64)> {
+    fn next_hops(&mut self) -> Vec<(Ipv4Address, u64)> {
+        let mut hops = core::mem::take(&mut self.hops);
+        hops.clear();
         let Some(config) = self.config else {
-            return vec![];
+            return hops;
         };
         let network = Ipv4Cidr::new(config.address.into(), config.prefix);
-        let mut hops = vec![];
         let mut add = |address, every| {
             let hop = next_hop(network, config.router.into(), address);
             if is_host(address) && !hop.is_unspecified() {
@@ -688,7 +692,8 @@ impl Stack {
     /// See [`Neighbours`].
     fn ask_neighbours(&mut self, link: &mut impl Link, now: u64) {
         let Some(config) = self.config else { return };
-        for (hop, every) in self.next_hops() {
+        let hops = self.next_hops();
+        for &(hop, every) in &hops {
             if now < self.neighbours.ask_at(hop, every, now) || !link.can_send() {
                 continue;
             }
@@ -708,6 +713,7 @@ impl Stack {
             question.emit(&mut ArpPacket::new_unchecked(frame.payload_mut()));
             link.send(&bytes);
         }
+        self.hops = hops;
     }
 
     /// Takes over an address from DHCP, or drops the current one. The server is untrusted: what
@@ -1506,6 +1512,10 @@ impl Stack {
             .interface
             .poll_at(instant(now), &self.sockets)
             .map(|at| (at.total_micros().max(0) as u64).saturating_mul(1000));
+        // Nobody waits for those of a connection: they are asked for when something else happens.
+        let hops = self.next_hops();
+        let waited = hops.iter().filter(|(_, every)| *every == WAITING_NS);
+        let questions = waited.map(|&(hop, every)| self.neighbours.ask_at(hop, every, now));
         let others = self.name_servers.len() > 1;
         let requests = self.requests.iter().flatten().flat_map(|r| {
             let again = match r.work {
@@ -1515,16 +1525,14 @@ impl Stack {
             let next = r.next_name_server().filter(|_| others);
             [Some(r.deadline), next, again].into_iter().flatten()
         });
-        // Nobody waits for those of a connection: they are asked for when something else happens.
-        let hops = self.next_hops().into_iter();
-        let waited = hops.filter(|(_, every)| *every == WAITING_NS);
-        let questions = waited.map(|(hop, every)| self.neighbours.ask_at(hop, every, now));
         let connections = self.connections.next_check();
-        requests
+        let next = requests
             .chain(questions)
             .chain(connections)
             .chain(self.datagrams.next_check())
             .chain(timer)
-            .min()
+            .min();
+        self.hops = hops;
+        next
     }
 }
