@@ -2259,7 +2259,7 @@ impl<D: BlockDevice> Tree<D> {
     }
 
     /// [`Tree::pending_writes`] and [`Tree::pending_space`] with one walk of the changed nodes, for what is asked before
-    /// every write (DOS-366).
+    /// every write (DOS-368).
     pub fn pending(&self) -> (PendingWrites, BTreeMap<u64, (u64, u64)>) {
         let (mut out, mut by_owner) = (PendingWrites::default(), BTreeMap::new());
         if let Some(Child::Dirty(top)) = &self.root {
