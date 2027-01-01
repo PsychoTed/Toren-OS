@@ -2841,6 +2841,43 @@ fn a_full_disk_has_room_right_after_a_removal() {
     assert_eq!(op, WRITE, "{out:?}");
 }
 
+/// A program that makes small changes on a full disk, and each time fails to add something, does not make the disk save again
+/// and again for that.
+#[test]
+fn requests_that_fail_do_not_save_each_time() {
+    let shared = service();
+    let mut files = open(&shared, 0);
+    let root = files.root();
+    let mut rng = tfs::dev::sim::SimRng::new(5);
+    let mut add = |files: &mut Disk<Client>, file, len| {
+        // Nothing that packs well.
+        let data: Vec<u8> = (0..len).map(|_| rng.below(256) as u8).collect();
+        files.append(file, &data).is_ok()
+    };
+    let [small, large] =
+        [b"small", b"large"].map(|name| files.create(root, name, Kind::File, 0o644).unwrap());
+    assert!(add(&mut files, small, 100 << 10));
+    while add(&mut files, large, 32 << 10) || add(&mut files, large, 1 << 10) {}
+    let txg = || {
+        let service = &mut shared.borrow_mut().0;
+        service.fs().unwrap().0.tree().pool().txg()
+    };
+    let before = txg();
+    let names = [b"large", b"other"];
+    for i in 0..100 {
+        files
+            .rename(root, names[i % 2], root, names[(i + 1) % 2])
+            .unwrap();
+        assert!(!add(&mut files, large, 32 << 10));
+    }
+    let saves = txg() - before;
+    // It would be 33 for each.
+    assert!(saves < 800, "{saves}");
+    // But what a removal gives back is there at once, however little it is.
+    files.remove(root, b"small").unwrap();
+    assert!(add(&mut files, large, 32 << 10));
+}
+
 #[test]
 fn a_removal_that_fails_takes_nothing() {
     let shared = with_large_file();
