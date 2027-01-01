@@ -1014,6 +1014,10 @@ impl<D: BlockDevice> Service<D> {
         {
             return answer;
         }
+        if op == TREE_LIST {
+            // The installer has this service without the loop that tells changes, and the lists that are kept must know of them.
+            self.tell_changes();
+        }
         let tree = self.trees.list.get_mut(&id).ok_or(ERR_INTERNAL)?;
         let (fs, vol) = (self.fs.as_mut().ok_or(ERR_INTERNAL)?, self.vol);
         fs.set_time(now_ns);
