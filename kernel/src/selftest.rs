@@ -82,6 +82,7 @@ pub const TESTS: &[Test] = &[
     Test { id: "mem_protect", run: test_mem_protect },
     Test { id: "user_protect", run: crate::programs::test_user_protect },
     Test { id: "user_code", run: crate::programs::test_user_code },
+    Test { id: "user_replace", run: crate::programs::test_user_replace },
     Test { id: "user_protection", run: crate::programs::test_user_protection },
     Test { id: "user_upcall", run: crate::programs::test_user_upcall },
     Test { id: "user_copy", run: crate::programs::test_user_copy },
@@ -139,6 +140,8 @@ pub const TESTS: &[Test] = &[
     Test { id: "threads", run: test_threads },
     #[cfg(target_arch = "x86_64")]
     Test { id: "user_counter", run: test_user_counter },
+    #[cfg(target_arch = "x86_64")]
+    Test { id: "clock_speed", run: arch::test_clock_speed },
     Test { id: "many_threads", run: test_many_threads },
     Test { id: "many_objects", run: crate::mm::memobj::test_many_objects },
     Test { id: "smp", run: test_smp },

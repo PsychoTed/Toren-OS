@@ -805,6 +805,83 @@ fn try_wrmsr(msr: u32, v: u64) -> Result<(), PinnedBitCleared> {
     Ok(())
 }
 
+unsafe extern "C" {
+    fn toren_try_rdmsr(msr: u32, value: *mut u64) -> bool;
+    fn toren_try_wrmsr(msr: u32, value: u64) -> bool;
+    static toren_try_rdmsr_at: u8;
+    static toren_try_wrmsr_at: u8;
+}
+
+core::arch::global_asm!(
+    ".section .text,\"ax\"",
+    // Global (and hidden) so Rust code in any codegen unit can link to them (DOS-189).
+    ".global toren_try_rdmsr, toren_try_rdmsr_at, toren_try_wrmsr, toren_try_wrmsr_at, toren_msr_resume",
+    ".hidden toren_try_rdmsr, toren_try_rdmsr_at, toren_try_wrmsr, toren_try_wrmsr_at, toren_msr_resume",
+    "toren_try_rdmsr:",
+    "mov ecx, edi",
+    "toren_try_rdmsr_at: rdmsr",
+    "shl rdx, 32",
+    "or rax, rdx",
+    "mov [rsi], rax",
+    "mov eax, 1",
+    "ret",
+    "toren_try_wrmsr:",
+    "mov ecx, edi",
+    "mov eax, esi",
+    "mov rdx, rsi",
+    "shr rdx, 32",
+    "toren_try_wrmsr_at: wrmsr",
+    "mov eax, 1",
+    "ret",
+    // The fault's frame is at `rdi`: back to who called, with what that function must keep, and the answer no.
+    "toren_msr_resume:",
+    "mov rbx, [rdi + {rbx}]",
+    "mov rbp, [rdi + {rbp}]",
+    "mov r12, [rdi + {r12}]",
+    "mov r13, [rdi + {r13}]",
+    "mov r14, [rdi + {r14}]",
+    "mov r15, [rdi + {r15}]",
+    "mov rsp, [rdi + {rsp}]",
+    "xor eax, eax",
+    "ret",
+    rbx = const core::mem::offset_of!(super::idt::Frame, rbx),
+    rbp = const core::mem::offset_of!(super::idt::Frame, rbp),
+    r12 = const core::mem::offset_of!(super::idt::Frame, r12),
+    r13 = const core::mem::offset_of!(super::idt::Frame, r13),
+    r14 = const core::mem::offset_of!(super::idt::Frame, r14),
+    r15 = const core::mem::offset_of!(super::idt::Frame, r15),
+    rsp = const core::mem::offset_of!(super::idt::Frame, rsp),
+);
+
+/// Model-specific register `msr`, or `None` if this CPU does not have it. Only with interrupts off: a fault leaves them off.
+pub(super) fn try_rdmsr(msr: u32) -> Option<u64> {
+    debug_assert!(!crate::arch::interrupts_enabled());
+    let mut value = 0;
+    // SAFETY: reading has no effect here, and `resume_msr` takes care of the fault.
+    unsafe { toren_try_rdmsr(msr, &mut value) }.then_some(value)
+}
+
+/// Write `msr`, for a register that this CPU may lack; `false` then. Interrupts as in [`try_rdmsr`].
+pub(super) fn try_wrmsr_probe(msr: u32, value: u64) -> bool {
+    debug_assert!(!crate::arch::interrupts_enabled());
+    debug_assert!(msr != EFER);
+    // SAFETY: the caller chose a register that has nothing to do with memory, and `resume_msr` takes care of the fault.
+    unsafe { toren_try_wrmsr(msr, value) }
+}
+
+/// A fault in [`try_rdmsr`] or [`try_wrmsr_probe`] is their answer, and does not return here.
+pub(crate) fn resume_msr(f: &super::idt::Frame) {
+    unsafe extern "C" {
+        fn toren_msr_resume(f: &super::idt::Frame) -> !;
+    }
+    let at = [core::ptr::addr_of!(toren_try_rdmsr_at) as u64, core::ptr::addr_of!(toren_try_wrmsr_at) as u64];
+    if f.vector == 13 && f.cs & 3 == 0 && at.contains(&f.rip) {
+        // SAFETY: the fault came in one of the two functions, which has nothing on the stack but its return address,
+        // in ring 0, so on the same stack as this.
+        unsafe { toren_msr_resume(f) }
+    }
+}
+
 #[inline(always)]
 unsafe fn write_msr_raw(msr: u32, v: u64) {
     unsafe {

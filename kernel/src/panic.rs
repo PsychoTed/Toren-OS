@@ -344,6 +344,7 @@ pub extern "C" fn exception(f: &arch::idt::Frame) -> ! {
     if f.vector == 2 && other_cpu_panicking() {
         arch::smp::stop_this_cpu()
     }
+    arch::cpu::resume_msr(f);
     // Undantag i användarläge avslutar processen, inte kärnan. Inte för
     // vektorer med egen IST-stack (NMI 2, dubbelfel 8, maskinkontroll 18):
     // den stacken får inte lämnas genom ett trådbyte, och felen är kärnans

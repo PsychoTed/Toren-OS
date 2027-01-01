@@ -156,6 +156,8 @@ disks. Those had grown to 68 KiB of it (732 KiB with them, 664 without).
   page is lost; `user_protect` does it from a program, with a second thread that uses the page 2000 times
   right after a change, and with a last access that must end the program. QEMU's TCG looks up a page again before it
   faults, so a missing shootdown after added access would show only in the count, under KVM or on hardware.
+  `user_replace` runs two programs at once that give a page back and take a new one at the same address 500 times, while their other
+  threads read there: one whose CPU still had the old page would find what the other program wrote.
   `user_code` does the same with code (ADR-0047): what is refused, in a native program everything, then new code in the same
   place 1000 times, which two threads run, and a last access that must end the program. It also makes pages that are filled from the
   start (ADR-0061), and `map_filled` checks from the kernel that a bad source leaves nothing behind.

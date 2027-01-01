@@ -291,8 +291,8 @@ decided by the first CPU, and another one that differs from it gets no work.
 A switch saves with XSAVEOPT where the processor has it, which skips what is unused, so a program that leaves AVX alone does not pay for it.
 AVX-512 would make the area 2,688 bytes for every thread, and has not been tried.
 * **Limitations (still true on `main`):** memory only at fixed addresses and without executable (JIT
-comes with its own capability); no PCID (every switch of space flushes the TLB); shootdown to all
-cores; no AVX-512 in programs (see above).
+comes with its own capability); every switch of space flushes the TLB (PCID only keeps the
+kernel's and the program's root apart on a CPU that isolates them, `arch/x86_64/isolation.rs`); no AVX-512 in programs (see above).
 
 ## Synchronization (0.3)
 

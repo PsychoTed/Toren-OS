@@ -155,11 +155,12 @@ isolation"). Both count against its memory quota.
   space takes over, marks the new space active on the core **before** the switch and the old one left
   **after**. `Drop` halts the kernel (`address_space_active`) if any core is still marked.
   Without PCID, the CR3 switch flushes all non-global TLB entries and page table caches, so a core that has
-  left the space has nothing left of it. With PCID (later) that must be supplemented with a flush of
-  the space's PCID before the tables are freed.
+  left the space has nothing left of it. On a CPU that isolates the kernel, with PCID, the switch flushes the kernel's
+  PCID, and the program's is flushed on the way out, before any program runs (`isolation::prepare`).
 - **`unmap` in a space:** the entry is removed under the lock, then TLB shootdown, and only after that is
-  the page returned. The shootdown goes to all cores for now; sending only to the cores in
-  the space's `active` mask is an optimization for later.
+  the page returned. Only the cores in the space's `active` mask are asked (`AddressSpace::forget`).
+  The entry is written before the mask is read, and a core marks itself before it loads the tables. So a core
+  that is not in the mask either has left, and forgot everything then, or finds the new entry.
 - **W^X and address limits:** a page is never both writable and executable (`WriteAndExecute`), and only
   addresses in `0x1_0000..0x0000_8000_0000_0000` are accepted (the first 64 KiB, like Linux `mmap_min_addr`,
   are never mapped). User pages are never global.

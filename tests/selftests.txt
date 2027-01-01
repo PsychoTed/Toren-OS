@@ -12,6 +12,7 @@ boot_table
 cap_list
 caps
 caps_smp
+clock_speed
 console_scrollback
 copy
 copy_limits
@@ -118,6 +119,7 @@ user_preempt
 user_protect
 user_protection
 user_relro
+user_replace
 user_smp
 user_tls
 user_upcall
