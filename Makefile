@@ -135,7 +135,7 @@ endif
 boot_conf_config = sed -e 's/^\(    cmdline:.*\)lang=en keymap=us */\1/' -e '/^    cmdline: *$$/d' \
 	$(if $(SECURE_BOOT_KEY),,-e '/^    path: boot():\/boot\/kernel$$/a\    module_path: boot(001):/toren/boot.conf')
 # An installed disk starts without a menu on the screen and without Limine's line for every file: the
-# firmware's picture stays until Toren's. A key in the first three seconds shows the menu.
+# screen is black until Toren's picture. A key in the first three seconds shows the menu.
 quiet_config = sed -e 's/^timeout: .*/timeout: 3\nquiet: yes/'
 # Expand the `# apps` line of every boot entry into one module per app manifest.
 apps_config = awk -v apps="$(APP_PROGRAMS) $(APP_SERVICES)" '/^    \# apps: /{ n = split(apps, a, " "); \
