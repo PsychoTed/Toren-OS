@@ -812,7 +812,7 @@ pub fn process_spawn(
     grants: &[SpawnGrant<'_>],
     args: &str,
 ) -> Result<OwnedHandle, Error> {
-    process_spawn_as(NATIVE, spawner, image, image_len, flags, grants, args)
+    process_spawn_as(NATIVE, None, spawner, image, image_len, flags, grants, args)
 }
 
 /// Personality of a process: only Toren's own system calls.
@@ -820,9 +820,13 @@ pub const NATIVE: u32 = 0;
 /// Personality of a process: it may use [`syscall_redirect`] (ABI 0.46).
 pub const LINUX: u32 = 1;
 
-/// [`process_spawn`] with a personality ([`NATIVE`] or [`LINUX`]).
+/// [`process_spawn`] with a personality ([`NATIVE`] or [`LINUX`]). `beside`: a process that the new one works for or with, as parts
+/// of one app (ABI `spawn-beside`). When a part of an app locks itself in, the parts may share a core with each other, but not with
+/// other programs.
+#[allow(clippy::too_many_arguments)]
 pub fn process_spawn_as(
     personality: u32,
+    beside: Option<Handle>,
     spawner: Handle,
     image: Handle,
     image_len: u64,
@@ -846,7 +850,7 @@ pub fn process_spawn_as(
             spawner.raw().into(),
             request.as_ptr() as u64,
             request.len() as u64,
-            0,
+            beside.map_or(0, |beside| beside.raw().into()),
             0,
             0,
         ],

@@ -427,11 +427,12 @@ fn hand_over(p: &Process, child: Result<Arc<Process>, SpawnError>, record: TryAr
 
 /// `process_spawn(spawner, request, request_len)` → process handle.
 #[inline(never)] // its own stack frame: see `syscall::dispatch`
-pub fn sys_spawn(spawner: u64, request: u64, request_len: u64) -> (u64, u64) {
+/// `beside`: a process (`WRITE`) whose app the new one is part of, or 0 for an app of its own.
+pub fn sys_spawn(spawner: u64, request: u64, request_len: u64, beside: u64) -> (u64, u64) {
     let Some(p) = crate::sched::current_process() else { return (INVALID_ARGUMENT, 0) };
     #[cfg(feature = "selftest")]
     let step = no_memory::arm();
-    let result = spawn(&p, spawner, request, request_len);
+    let result = spawn(&p, spawner, request, request_len, beside);
     #[cfg(feature = "selftest")]
     no_memory::disarm(step, &result);
     match result {
@@ -440,7 +441,7 @@ pub fn sys_spawn(spawner: u64, request: u64, request_len: u64) -> (u64, u64) {
     }
 }
 
-fn spawn(p: &Process, spawner: u64, request: u64, request_len: u64) -> Result<u32, u64> {
+fn spawn(p: &Process, spawner: u64, request: u64, request_len: u64, beside: u64) -> Result<u32, u64> {
     let spawner = spawner_with(p, spawner, rights::SEND)?;
     if request_len != REQUEST_SIZE as u64 {
         return Err(INVALID_ARGUMENT);
@@ -454,6 +455,16 @@ fn spawn(p: &Process, spawner: u64, request: u64, request_len: u64) -> Result<u3
         return Err(INVALID_ARGUMENT);
     }
     let personality = Personality::from_raw(personality).map_err(|_| NOT_SUPPORTED)?;
+    let app = if beside == 0 {
+        None
+    } else {
+        let beside = u32::try_from(beside).map_err(|_| INVALID_HANDLE)?;
+        match p.caps().object(beside, rights::WRITE).map_err(cap_err)? {
+            // One that has ended has nothing to share.
+            Object::Process(beside) => beside.process.upgrade().map(|beside| beside.app.clone()),
+            _ => return Err(CAP_DENIED),
+        }
+    };
 
     // Arguments: UTF-8, at most a page (the startup block checks the rest).
     if args_len > PAGE_SIZE {
@@ -530,7 +541,7 @@ fn spawn(p: &Process, spawner: u64, request: u64, request_len: u64) -> Result<u3
         let out = unsafe { core::slice::from_raw_parts_mut(dst, n) };
         read_object(&image, off, out);
     };
-    hand_over(p, process::spawn_filled(Identity { name: CHILD_NAME, personality, account: Account::Apps }, &segments, entry, None, &init, Some(&fill)), record, spawn_flags)
+    hand_over(p, process::spawn_filled(Identity { name: CHILD_NAME, personality, account: Account::Apps }, &segments, entry, None, &init, Some(&fill), app), record, spawn_flags)
 }
 
 /// `process_clone(spawner, request, request_len)` → process handle (ADR-0050).

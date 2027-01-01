@@ -233,7 +233,7 @@ pub fn give_up_syscalls(mask: u64) -> Result<(), ()> {
         }
     });
     // It is about to run what it trusts least, such as a web page.
-    crate::sched::guard_current();
+    p.app.guard(p.id);
     Ok(())
 }
 
@@ -319,6 +319,8 @@ pub struct Process {
     /// How many places its threads, and those of every process that is a copy of it or that it is a copy of, have in the scheduler's
     /// table. A Linux app starts its processes as copies, so this is the whole app. Counted by the scheduler.
     pub family: Arc<AtomicI32>,
+    /// The app that the process is part of: its copies have it too, and the process that it was started beside (`process_spawn`).
+    pub app: Arc<App>,
     exit_waiter: AtomicU64,
     /// The process's capabilities (0.5, ADR-0023). Closed when the last
     /// thread ends, not when the last `Arc` goes (the shell may hold one).
@@ -387,9 +389,25 @@ pub fn ending() -> bool {
     crate::sched::current_process().is_some_and(|p| p.status().is_some())
 }
 
+/// What an app's processes have in common: 0, or once one of them has locked itself in the group that they share their cores in
+/// (`cpu::Threads::Guard`). Never 0 again.
+pub struct App(AtomicU64);
+
+impl App {
+    /// Process `id` of it has locked itself in, as what runs a web page does. From now on the whole app shares no core with other programs.
+    fn guard(&self, id: u64) {
+        crate::sched::change_groups(|| self.0.compare_exchange(0, id, Ordering::AcqRel, Ordering::Relaxed).is_ok());
+    }
+
+    /// Its group, if it has cores for itself.
+    pub fn guarded(&self) -> Option<u64> {
+        Some(self.0.load(Ordering::Acquire)).filter(|&id| id != 0)
+    }
+}
+
 impl Process {
     /// With one thread, which the caller starts, and no capabilities.
-    fn new(name: &'static str, personality: Personality, space: Arc<AddressSpace>, place: StackPlace, image: core::ops::Range<u64>, family: Arc<AtomicI32>) -> Result<Arc<Process>, SpawnError> {
+    fn new(name: &'static str, personality: Personality, space: Arc<AddressSpace>, place: StackPlace, image: core::ops::Range<u64>, family: Arc<AtomicI32>, app: Arc<App>) -> Result<Arc<Process>, SpawnError> {
         let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
         let caps = crate::cap::Table::for_process(id, space.account()).map_err(|_| SpawnError::NoMemory)?;
         crate::mm::try_arc(Process {
@@ -405,6 +423,7 @@ impl Process {
             status: AtomicU64::new(0),
             threads: AtomicU32::new(1),
             family,
+            app,
             exit_waiter: AtomicU64::new(0),
             caps,
             ipc: crate::ipc::Pending::new(),
@@ -435,7 +454,7 @@ impl Process {
         self.space.account()
     }
 
-    /// It has given up system calls for good, or is a copy of one that had. Then it gets a core for itself (`cpu::Threads::Guard`).
+    /// It has given up system calls for good, or is a copy of one that had. Then its app gets cores for itself (`App`).
     pub fn locked_in(&self) -> bool {
         self.given_up.load(Ordering::Relaxed) != 0
     }
@@ -810,7 +829,7 @@ pub fn spawn_with(
     cpu: Option<usize>,
     init: &dyn Fn(&Process) -> Result<u64, SpawnError>,
 ) -> Result<Arc<Process>, SpawnError> {
-    spawn_filled(identity, segments, entry, cpu, init, None)
+    spawn_filled(identity, segments, entry, cpu, init, None, None)
 }
 
 /// Fills page `page` (counted from 0) of segment `segment` after the
@@ -828,13 +847,18 @@ pub fn spawn_filled(
     cpu: Option<usize>,
     init: &dyn Fn(&Process) -> Result<u64, SpawnError>,
     fill: Option<Fill>,
+    app: Option<Arc<App>>,
 ) -> Result<Arc<Process>, SpawnError> {
     let Identity { name, personality, account } = identity;
     let pages = check_image(segments, entry)? + USER_STACK_PAGES;
     let place = StackPlace::random();
     let space = when_there_is_memory(account, pages, || fill_space(account, segments, place, fill))?;
     let family = crate::mm::try_arc(AtomicI32::new(0)).map_err(|_| SpawnError::NoMemory)?;
-    let p = Process::new(name, personality, space, place, random_image(segments), family)?;
+    let app = match app {
+        Some(app) => app,
+        None => crate::mm::try_arc(App(AtomicU64::new(0))).map_err(|_| SpawnError::NoMemory)?,
+    };
+    let p = Process::new(name, personality, space, place, random_image(segments), family, app)?;
     let arg = init(&p)?;
     crate::sched::spawn_user(p.clone(), cpu, name, (entry, place.top, arg), start).map_err(SpawnError::Thread)?;
     Ok(p)
@@ -906,7 +930,7 @@ pub fn copy(original: &Process, name: &'static str, start_at: Start, init: impl 
         MapNewError::Quota => SpawnError::TooLarge,
         MapNewError::BadRange | MapNewError::NoMemory => SpawnError::NoMemory,
     })?;
-    let p = Process::new(name, original.personality, space, original.place, original.image.clone(), original.family.clone())?;
+    let p = Process::new(name, original.personality, space, original.place, original.image.clone(), original.family.clone(), original.app.clone())?;
     // A copy of a confined process is confined the same way, before it runs its first instruction.
     p.given_up.store(original.given_up.load(Ordering::Relaxed), Ordering::Relaxed);
     init(&p)?;

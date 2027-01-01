@@ -267,7 +267,7 @@ pub fn dispatch(nr: u64, args: [u64; 6], given_up: u64) -> (u64, u64) {
         SYS_POINTER_PUSH => pointer_push(args),
         SYS_POWER => power(args),
         SYS_RANDOM_FILL => random_fill(args),
-        SYS_PROCESS_SPAWN => crate::programs::spawn::sys_spawn(args[0], args[1], args[2]),
+        SYS_PROCESS_SPAWN => crate::programs::spawn::sys_spawn(args[0], args[1], args[2], args[3]),
         SYS_PROCESS_CTL => crate::programs::spawn::sys_ctl(args[0], args[1], args[2], args[3]),
         SYS_CONSOLE_READ => crate::terminal::sys_read(args[0], args[1], args[2]),
         SYS_CONSOLE_BIND => crate::terminal::sys_bind(args[0], args[1], args[2]),

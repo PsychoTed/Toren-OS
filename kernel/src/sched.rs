@@ -864,7 +864,6 @@ fn spawn_boxed(
     t.fpu = fpu;
     if let Some((p, start)) = process {
         t.group = p.id;
-        t.guarded = p.locked_in();
         t.process = Some(p);
         t.user_start = Some(start);
     }
@@ -1283,13 +1282,21 @@ fn siblings_apart(cpu: usize) -> u16 {
 }
 
 fn group_of(t: &Thread) -> Group {
-    if t.group == ANYONE || t.guarded || sharing() != Threads::Guard { t.group } else { COMMON }
+    if t.group == ANYONE || t.guarded || sharing() != Threads::Guard {
+        return t.group;
+    }
+    t.process.as_ref().and_then(|p| p.app.guarded()).unwrap_or(COMMON)
 }
 
-/// The current process has locked itself in, with this thread as its only one.
-pub fn guard_current() {
-    with(|s, c| s.at(c[arch::cpu_index()].current).guarded = true);
-    // Its core may have others on it.
+/// Threads that may be running get another group by `change` (`process::App::guard`), if it returns true. Under the scheduler's lock, so that
+/// nobody is given a CPU by the old groups and counted by the new ones.
+pub fn change_groups(change: impl FnOnce() -> bool) {
+    if !with(|_, _| change()) {
+        return;
+    }
+    let me = arch::cpu_index();
+    // Whatever now runs beside one of another group has to leave.
+    arch::smp::cpus().map(|(cpu, _)| cpu).filter(|&cpu| cpu != me).for_each(arch::smp::kick);
     yield_now();
 }
 

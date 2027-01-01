@@ -1111,6 +1111,7 @@ impl Shell {
         grants.add(net.map(|net| shared("net", net, rights::SEND)));
         let first = process_spawn_as(
             LINUX,
+            Some(service_process.handle()),
             spawner,
             image.handle(),
             plan.len,
