@@ -117,6 +117,9 @@ Needs `gcc`, `make`, `flex`, `bison`, `bc`, `cpio`, the headers of libelf and Op
 |---|---|
 | `guest.txt` | The guest that main publishes |
 | `image.txt`, `fetch-guest.sh` | The published guest that `make iso` puts into an image |
+| `packages/`, `build-graphics-release.sh`, `licenses-graphics.txt` | The driver package for NVIDIA's cards: what main publishes, and how it is built |
+| `try-package.sh` | Starts that package in plain QEMU, without a card |
+| `devices/`, `device-list.py` | Which PCI devices each guest has drivers for |
 | `build-release.sh`, `licenses.txt` | The whole guest, its source and its licenses |
 | `build-test-guest.sh` | After it: the same guest with the imitated access point, and the one that attacks |
 | `fetch-firmware.sh`, `pack-firmware.sh` | The firmware: some in the RAM disk, the rest in an archive from which Toren gives Linux what it asks for |

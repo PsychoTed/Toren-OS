@@ -1,0 +1,18 @@
+The driver package for NVIDIA's graphics cards of the GTX 16 and RTX 20 series, for Toren OS: a small Linux system that runs the card's
+driver in a virtual machine. It is a separate program and not part of Toren. Its parts, each under its own license, with the texts below:
+
+Linux (one line of a Makefile changed)          GPL-2.0-only with the syscall note
+Our driver in Linux (toren-area.c)              MIT OR GPL-2.0
+Mesa, unchanged                                 MIT, and others for some files
+  with the Rust crate rustc-hash                MIT OR Apache-2.0
+virglrenderer (virglrenderer.patch)             MIT
+Our first program (tools/driver-vm/graphics)    MIT OR Apache-2.0
+  with Rust's standard library and libc crate   MIT OR Apache-2.0
+  and musl                                      MIT, Copyright (C) 2005-2020 Rich Felker, et al.
+Libraries of Ubuntu's, unchanged                as listed below for each
+Firmware of NVIDIA's cards, unmodified          NVIDIA's terms. They allow it to be passed on only for operating systems
+                                                under an open source license, unmodified and with the terms, and to be
+                                                used only with NVIDIA's processors
+
+The source of all of these except the firmware, and the scripts that build them, is published with them as
+`driver-graphics-nvidia-sources.tar`, on https://github.com/PsychoTed/Toren-OS/releases. Start at sources/tools/driver-vm/README.md.

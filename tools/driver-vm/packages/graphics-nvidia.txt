@@ -1,0 +1,6 @@
+# The driver package for NVIDIA's cards that main publishes (ADR-0071, section 3): the name of its release, which list in `devices/` says what it
+# drives, and its files: what each is for, its length in bytes, its SHA-384 and its name. Changed only together, with a new name.
+release driver-graphics-nvidia-26.2.4-1
+devices graphics
+file linux 2462720 b1a48a7c80a52da0750426e18b005116ef2a864963af809cb67e294bd71dd64256a51afedf471af31ffe0e46c5e9145e driver-graphics-nvidia-linux
+file ramdisk 23637359 963e2f8ba9dbb5f94b25abd5b5d07b9727e0c3318c98f69baf27dd4d1c26384f034b2d3159ae71752e862e09a15bf4d9 driver-graphics-nvidia-ramdisk

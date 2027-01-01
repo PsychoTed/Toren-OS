@@ -652,6 +652,16 @@ without hardware virtualization, 4.4 s on an i5-3230M with Toren in KVM.
   to come along, and Broadcom's names countries that it may not be exported to. Every file is listed in
   [THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md). (Read by an engineer, not a lawyer.)
 
+### The driver package for NVIDIA's cards
+
+The graphics guest is not in an image. It is a package of its own, to be fetched by computers that have such a card (ADR-0071, section 3): 26 MB, with the
+firmware for the GTX 16 and RTX 20 series. `tools/driver-vm/build-graphics-release.sh` builds it in nine minutes on four cores, with its licenses and the source of every part, also of the
+libraries that come from Ubuntu. `.github/workflows/driver-package.yml` does that, starts it in QEMU until its program is ready, and on main publishes what
+`packages/graphics-nvidia.txt` names. Two builds give the same bytes. **Toren does not fetch it yet.**
+
+NVIDIA's terms allow its firmware to be passed on "solely for use on operating systems distributed under the terms of an OSI-approved open source license", unmodified and with
+the terms (`LICENCE.nvidia`, 2.1.2). The owner has agreed to publish it (2027-01-01).
+
 ## What the guest can and cannot do
 
 * It is **untrusted**. It cannot reach Toren's memory, files, screen or other devices.
