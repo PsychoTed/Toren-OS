@@ -1,8 +1,8 @@
 //! Kontrollregister, MSR:er och CPU-funktioner.
 
 use core::arch::asm;
-use core::sync::atomic::{AtomicU32, Ordering};
-use crate::arch::Buffers;
+use core::sync::atomic::{AtomicU8, AtomicU32, Ordering};
+use crate::arch::{Buffers, Divider};
 
 pub fn cpuid(leaf: u32, sub: u32) -> [u32; 4] {
     let r = core::arch::x86_64::__cpuid_count(leaf, sub);
@@ -491,6 +491,48 @@ fn serialize_lfence() {
     }
 }
 
+/// `FP_CFG` on AMD's Zen 1 and Hygon's processors. With bit 9 the divider leaves nothing of a division behind (CVE-2025-54505, AMD-SB-7053).
+const FP_CFG: u32 = 0xc001_1028;
+const DIVIDER_LEAVES_NOTHING: u64 = 1 << 9;
+
+/// What was found and done on the CPUs so far, as `Divider`: the worst of them.
+static DIVIDER: AtomicU8 = AtomicU8::new(Divider::Unknown as u8);
+
+/// Does an AMD or Hygon processor leave parts of a division for the next program? `signature` is EAX of leaf 1. The models are those that Linux
+/// counts as Zen 1 (Zen and Zen+), and all of Hygon's family 18h.
+const fn divider_leaks(signature: u32) -> bool {
+    let family = (signature >> 8 & 0xf) + (signature >> 20 & 0xff);
+    let model = signature >> 4 & 0xf | signature >> 12 & 0xf0;
+    family == 0x18 || family == 0x17 && matches!(model, 0x00..=0x2f | 0x50..=0x5f)
+}
+
+/// On each CPU, before it runs a program (DOS-361).
+fn keep_divisions_apart() {
+    let [_, ebx, ecx, edx] = cpuid(0, 0);
+    let found = if !is_amd_family_vendor(ebx, edx, ecx) || !divider_leaks(cpuid(1, 0)[0]) {
+        Divider::Unneeded
+    } else if is_virtual() {
+        // It is the host's, and the register may not be there.
+        Divider::Left
+    } else {
+        let before = rdmsr(FP_CFG);
+        if before & DIVIDER_LEAVES_NOTHING == 0 {
+            wrmsr(FP_CFG, before | DIVIDER_LEAVES_NOTHING);
+        }
+        if rdmsr(FP_CFG) & DIVIDER_LEAVES_NOTHING != 0 { Divider::Prevented } else { Divider::Left }
+    };
+    DIVIDER.fetch_max(found as u8, Ordering::Relaxed);
+}
+
+pub(super) fn divider() -> Divider {
+    match DIVIDER.load(Ordering::Relaxed) {
+        1 => Divider::Unneeded,
+        2 => Divider::Prevented,
+        3 => Divider::Left,
+        _ => Divider::Unknown,
+    }
+}
+
 /// For the log: whether `LFENCE` held back what comes after it before Toren saw to it, and whether it does now. `None` where nothing
 /// had to be done.
 #[cfg(feature = "selftest")]
@@ -592,6 +634,20 @@ const _: () = {
     assert!(!lfence_needs_bit(0x00a6_0f12, 1 << 2));
     assert!(!lfence_needs_bit(0x0002_0f12, 0));
     assert!(!lfence_needs_bit(0x0020_0f31, 0));
+    // Zen 1: Ryzen 7 1700, 2700X, 2400G, 3400G and an Athlon 3000G (Dali, model 20h); Hygon's first and a later one.
+    assert!(divider_leaks(0x0080_0f11));
+    assert!(divider_leaks(0x0080_0f82));
+    assert!(divider_leaks(0x0081_0f10));
+    assert!(divider_leaks(0x0081_0f81));
+    assert!(divider_leaks(0x0082_0f01));
+    assert!(divider_leaks(0x0090_0f01));
+    assert!(divider_leaks(0x0091_0f00));
+    // Zen 2 in the same family (EPYC 7002, 4800H, 3700X), Zen 3, E2-9000e.
+    assert!(!divider_leaks(0x0083_0f10));
+    assert!(!divider_leaks(0x0086_0f01));
+    assert!(!divider_leaks(0x0087_0f10));
+    assert!(!divider_leaks(0x00a2_0f12));
+    assert!(!divider_leaks(0x0067_0f00));
     // Ryzen 7 3700X, with and without IBRS; 5700X3D; E2-9000e.
     assert!(barrier_at_entry(0x0087_0f10, AMD_IBPB));
     assert!(barrier_at_entry(0x0087_0f10, AMD_IBPB | AMD_IBRS));
@@ -824,6 +880,7 @@ fn supported_cr4_pins() -> u64 {
 /// on the kernel's root (CR4.PCIDE can only be set with PCID 0 in CR3).
 pub fn enable_protections() {
     serialize_lfence();
+    keep_divisions_apart();
     let cr4 = supported_cr4_pins();
     // With isolation no kernel page may stay in the TLB while a program runs:
     // no global pages, also if the firmware or the bootloader had them on.

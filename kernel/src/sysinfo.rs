@@ -608,6 +608,7 @@ fn security(out: &mut Out) {
         bits |= (crate::arch::smp::branches() as u32) << 23;
     }
     bits |= (sec.buffers as u32) << 25;
+    bits |= (sec.divider as u32) << 30;
     #[cfg(all(feature = "hypervisor", target_arch = "x86_64"))]
     {
         let (cards, restart) = crate::virtual_guest::host::cards_now();
