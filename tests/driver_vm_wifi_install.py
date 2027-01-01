@@ -59,6 +59,7 @@ def main():
     for file, name in ((linux, "driver-vm-linux"), (ramdisk, "driver-vm-ramdisk")):
         subprocess.run(["mcopy", "-o", "-i", slot, file, f"::/boot/user/{name}"], check=True, env={**os.environ, "MTOOLS_SKIP_CHECK": "1"})
     qemu = ["qemu-system-x86_64", "-M", "q35", "-cpu", CPU, "-m", window["MEMORY"], "-smp", "2"]
+    beside.hand.text_first(disk)
     with beside.Machine(work, "disk", qemu, window["virtio"](disk) + ["-device", "VGA"]) as pc:
         pc.unlock()
         pc.type(window["DESKTOP"])

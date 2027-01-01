@@ -377,7 +377,8 @@ impl Terminal {
         let n = q.ring.len().min(out.len());
         for slot in out[..n].iter_mut() {
             let Some(at) = q.ring.pop() else { break };
-            *slot = q.keys[at];
+            // It may be a letter of the disk's password: no copy stays here.
+            *slot = core::mem::take(&mut q.keys[at]);
         }
         n
     }

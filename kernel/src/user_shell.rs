@@ -213,7 +213,7 @@ fn start_module(name: &str, terminal: &crate::mm::tryarc::TryArc<Terminal>, wind
 }
 
 /// The boot module that asks for the disk's password or recovery key.
-const UNLOCK: &str = "unlock";
+pub const UNLOCK: &str = "unlock";
 
 /// Before the shell or the desktop: if the file service found an encrypted
 /// pool, let `unlock` ask for its password or recovery key on the console

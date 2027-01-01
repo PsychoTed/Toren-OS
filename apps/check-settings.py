@@ -3,7 +3,7 @@
 """Export the look from the Settings app, import it again and try it, as a
 user does.
 
-Needs an ISO built with `make iso APP_FEATURES=settings/test-trace
+Needs an ISO built with `make iso TEXT_FIRST=1 APP_FEATURES=settings/test-trace
 USER_FEATURES=gui-control-server/test-menu-trace` (tools/app-ci.py runs it).
 
 1. The shell sets a corner radius, and `launch` opens Settings through the

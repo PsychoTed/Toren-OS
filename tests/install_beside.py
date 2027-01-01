@@ -301,6 +301,8 @@ def main():
         pc.wait(rb"installer: done\. The new version is on the disk", 180)
         pc.wait(PROMPT)
         pc.shut_down()
+    # A start with the desktop counts as working only while the desktop runs, and this machine has no screen.
+    hand.text_first(disk)
     with Machine(out, "trial", qemu, virtio(disk)) as pc:
         pc.stop_countdown("Toren OS, new version (not tried)")
         pc.key("down")
