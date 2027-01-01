@@ -1972,6 +1972,13 @@ sys.exit(0 if ok else 1)
             ! grep -aqE '^TEST: cpu .* meltdown=true isolation=true[[:space:]]*$' "$OUT/$name.log"; then
             verdict="FAIL (page table isolation is not on)"
         fi
+        # `max` has AVX. QEMU's Skylake says nothing of the microcode that keeps its registers from leaking.
+        local vectors=""
+        [[ "$name" = selftest-uefi ]] && vectors='programs may use AVX'
+        [[ "$name" = selftest-*-intel ]] && vectors='AVX is off: this processor leaks its registers'
+        if [[ -n "$vectors" ]] && ! grep -aqF "Boot: $vectors" "$OUT/$name.log"; then
+            verdict="FAIL (not in the log: $vectors)"
+        fi
         if [ "$name" = ram-sparse ] &&
             ! grep -aqF 'Boot direct map mismatch: skipping physical range 0x4000000..0x4001000' "$OUT/$name.log"; then
             verdict="FAIL (bootstrap HHDM rejection was not logged)"
@@ -2323,6 +2330,7 @@ linux-full full static
 linux-many-files many_files static
 linux-threads threads static
 linux-signals signals static
+linux-vectors vectors static
 linux-code32 code32 static
 linux-memory memory static
 linux-shared shared static

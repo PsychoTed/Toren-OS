@@ -17,6 +17,7 @@
 //! process.
 
 use super::threads::{self, Event, FREE, LAST_CALL, Place};
+use crate::vectors::Vectors;
 use core::arch::{global_asm, naked_asm};
 use core::convert::Infallible;
 use core::mem::offset_of;
@@ -49,10 +50,6 @@ pub struct Area {
     pub bases: Bases,
     pub vectors: Vectors,
 }
-
-/// What `fxsave64` writes.
-#[repr(C, align(16))]
-pub struct Vectors([u8; 512]);
 
 impl Area {
     pub const EMPTY: Area = Area {
@@ -87,13 +84,12 @@ impl Area {
         way_out: 0,
         jump: 0,
         bases: Bases { fs: 0, gs: 0 },
-        vectors: Vectors([0; 512]),
+        vectors: Vectors::EMPTY,
     };
 
     /// Keep the program's floating point and vector registers, for a new thread.
     pub fn save_vectors(&mut self) {
-        // SAFETY: the field has the size and the alignment that the instruction wants.
-        unsafe { core::arch::asm!("fxsave64 [{}]", in(reg) &raw mut self.vectors) };
+        self.vectors.save();
     }
 }
 
@@ -392,7 +388,7 @@ unsafe extern "C" fn copy_started(area: *mut Area) -> ! {
         let Ok(number) = ready else {
             super::fail("a copy of the program cannot start");
         };
-        core::arch::asm!("fxrstor64 [{}]", in(reg) &raw const (*area).vectors);
+        (*area).vectors.load();
         threads::go_on((*area).place, number, &mut (*area).registers);
         linux_resume()
     }
@@ -422,7 +418,7 @@ unsafe extern "C" fn started(area: *mut Area) -> ! {
             super::fail("a thread cannot start");
         }
         threads::wait_for_start((*area).place);
-        core::arch::asm!("fxrstor64 [{}]", in(reg) &raw const (*area).vectors);
+        (*area).vectors.load();
         linux_resume()
     }
 }

@@ -686,11 +686,11 @@ fn processors(cpus: u32) -> String {
         .collect()
 }
 
-/// What the processor says about itself (`cpuid`), in the words of Linux. Nothing about AVX, which Toren does
-/// not switch on.
+/// What the processor says about itself (`cpuid`), in the words of Linux. AVX only where the system has
+/// turned it on.
 #[cfg(target_arch = "x86_64")]
 fn describe_processor() -> String {
-    use core::arch::x86_64::__cpuid;
+    use core::arch::x86_64::{__cpuid, __cpuid_count};
     let text = |registers: &[u32]| {
         let bytes: Vec<u8> = registers.iter().flat_map(|r| r.to_le_bytes()).collect();
         let text = String::from_utf8_lossy(&bytes);
@@ -741,11 +741,46 @@ fn describe_processor() -> String {
         (25, "aes"),
         (30, "rdrand"),
     ];
+    // With the registers of AVX, which OSXSAVE stands for.
+    let avx = [(12, "fma"), (26, "xsave"), (28, "avx"), (29, "f16c")];
+    let wide = [(5, "avx2")];
+    let more = [
+        (3, "bmi1"),
+        (8, "bmi2"),
+        (9, "erms"),
+        (18, "rdseed"),
+        (19, "adx"),
+        (29, "sha_ni"),
+    ];
+    let wide_keys = [(9, "vaes"), (10, "vpclmulqdq")];
+    let amd = [(0, "lahf_lm"), (5, "abm"), (8, "3dnowprefetch")];
+    let seven = if vendor.eax >= 7 {
+        let seven = __cpuid_count(7, 0);
+        [seven.ebx, seven.ecx]
+    } else {
+        [0; 2]
+    };
+    let vectors = |register: u32| if one.ecx >> 27 & 1 != 0 { register } else { 0 };
+    let extended = __cpuid(0x8000_0000).eax >= 0x8000_0001;
+    let extended = if extended {
+        __cpuid(0x8000_0001).ecx
+    } else {
+        0
+    };
     let flags = |register: u32, names: &[(u32, &'static str)]| {
         let names = names.iter().filter(|(bit, _)| register >> bit & 1 != 0);
         names.map(|(_, name)| *name).collect::<Vec<_>>()
     };
-    let flags = [flags(one.edx, &low), flags(one.ecx, &high)].concat();
+    let flags = [
+        flags(one.edx, &low),
+        flags(one.ecx, &high),
+        flags(vectors(one.ecx), &avx),
+        flags(vectors(seven[0]), &wide),
+        flags(seven[0], &more),
+        flags(vectors(seven[1]), &wide_keys),
+        flags(extended, &amd),
+    ]
+    .concat();
     format!(
         "vendor_id\t: {}\ncpu family\t: {family}\nmodel\t\t: {model}\nmodel name\t: {}\n\
          stepping\t: {}\nflags\t\t: {} lm\n",

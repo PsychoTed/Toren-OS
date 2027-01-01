@@ -160,10 +160,12 @@ core::arch::global_asm!(
     "toren_ut_xstack: sub rsp, 16",
     "mov word ptr [rsp], 0x0b0f",
     "jmp rsp",
-    // DOS-233: AVX (`vxorps ymm0, ymm0, ymm0`) and `xgetbv` are off. An
-    // unmasked x87 exception (1/0, raised by the `fwait`).
+    // DOS-233: AVX (`vxorps ymm0, ymm0, ymm0`) and `xgetbv`, which can be off, AVX-512 (`vpxord zmm0, zmm0, zmm0`), which is,
+    // and `xsetbv`, which is the kernel's. An unmasked x87 exception (1/0, raised by the `fwait`).
     ".global toren_ut_avx", "toren_ut_avx: .byte 0xC5, 0xFC, 0x57, 0xC0",
     ".global toren_ut_xgetbv", "toren_ut_xgetbv: xor ecx, ecx", "xgetbv",
+    ".global toren_ut_avx512", "toren_ut_avx512: .byte 0x62, 0xF1, 0x7D, 0x48, 0xEF, 0xC0",
+    ".global toren_ut_xsetbv", "toren_ut_xsetbv: xor ecx, ecx", "xor edx, edx", "mov eax, 7", "xsetbv",
     ".global toren_ut_mf",
     "toren_ut_mf: push 0x037B",
     "fldcw word ptr [rsp]", "fld1", "fldz", "fdivp st(1), st", "fwait",
@@ -558,6 +560,10 @@ unsafe extern "C" {
     static toren_ut_avx: u8;
     #[cfg(target_arch = "x86_64")]
     static toren_ut_xgetbv: u8;
+    #[cfg(target_arch = "x86_64")]
+    static toren_ut_avx512: u8;
+    #[cfg(target_arch = "x86_64")]
+    static toren_ut_xsetbv: u8;
     #[cfg(target_arch = "x86_64")]
     static toren_ut_mf: u8;
     #[cfg(target_arch = "x86_64")]
@@ -1052,7 +1058,7 @@ pub fn test_user_preempt() -> bool {
 /// stacken och ogiltig instruktion. Sist ett systemanrop på användarhalvans
 /// sista byte, vars returadress inte är kanonisk (`sysret`, CVE-2012-0217),
 /// and a program whose `iretq` into ring 3 faults (DOS-204).
-/// AVX and `xgetbv` raise #UD (off, DOS-233), and an unmasked x87
+/// AVX-512, and AVX and `xgetbv` where they are off, raise #UD (DOS-233), and an unmasked x87
 /// exception (#MF) ends only the program (SSE's #XM: `fpu::test_user_fpu`).
 pub fn test_user_faults() -> bool {
     let threads = crate::sched::list().len();
@@ -1077,7 +1083,7 @@ pub fn test_user_faults() -> bool {
     };
     // SAFETY: symboler från global_asm ovan (varje fel slutar vid nästa).
     #[cfg(target_arch = "x86_64")]
-    let cases: [(&'static str, &'static u8, &'static u8, u8); 12] = unsafe {
+    let cases: [(&'static str, &'static u8, &'static u8, u8); 14] = unsafe {
         [
             ("user-hlt", &toren_ut_hlt, &toren_ut_cli, 13),
             ("user-cli", &toren_ut_cli, &toren_ut_in, 13),
@@ -1088,13 +1094,19 @@ pub fn test_user_faults() -> bool {
             ("user-wcode", &toren_ut_wcode, &toren_ut_xstack, 14),
             ("user-xstack", &toren_ut_xstack, &toren_ut_avx, 14),
             ("user-avx", &toren_ut_avx, &toren_ut_xgetbv, 6),
-            ("user-xgetbv", &toren_ut_xgetbv, &toren_ut_mf, 6),
+            ("user-xgetbv", &toren_ut_xgetbv, &toren_ut_avx512, 6),
+            ("user-avx512", &toren_ut_avx512, &toren_ut_xsetbv, 6),
+            ("user-xsetbv", &toren_ut_xsetbv, &toren_ut_mf, 13),
             ("user-mf", &toren_ut_mf, &toren_ut_cs32, 16),
             ("user-cs32", &toren_ut_cs32, &toren_ut_end, 13),
         ]
     };
     let mut ok = true;
     for (name, start, end, vector) in cases {
+        #[cfg(target_arch = "x86_64")]
+        if matches!(name, "user-avx" | "user-xgetbv" | "user-xsetbv") && crate::arch::fpu::has_avx() != (name == "user-xsetbv") {
+            continue;
+        }
         EXPECTED_FAULTS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         let got = run_wait(name, bytes(start, end), None);
         if got != Some(ExitStatus::Faulted(vector)) {

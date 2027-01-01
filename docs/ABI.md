@@ -48,8 +48,10 @@ On aarch64 every register other than `x0` and `x1` is unchanged after the call, 
   masked, round to nearest) and everything else empty or zero; it inherits nothing from the thread that made it.
   An exception that the program unmasks itself (#MF, #XM) terminates the process like any other.
   The last x87 instruction, data and opcode pointers may read as zero after a thread switch.
-- **AVX** does not exist yet: it raises #UD and terminates the process, and so does `xgetbv`. Check
-  `OSXSAVE` in `cpuid` (leaf 1, ECX bit 27) before AVX, as on any system, not only the AVX bit.
+- **AVX** (and AVX2, FMA and F16C) works where the processor has it, with the same rules: each thread has its own registers, and a
+  new one starts with zeros. Check `OSXSAVE` and `AVX` in `cpuid` (leaf 1, ECX bits 27 and 28) and bits 1 and 2 of `xgetbv`
+  first, as on any system. It is off, and raises #UD as `xgetbv` does, without XSAVE and on a processor that leaks these
+  registers between programs because its microcode is too old (ARCHITECTURE.md). AVX-512 and AMX are always off.
 - An exception in the program terminates the process and emits the event `USER_FAULT`, unless it is a Linux program whose runtime
   receives it (`thread_upcall`). A syscall whose
   return address does not lie in the user half also terminates the process.
@@ -915,7 +917,7 @@ timelines in [ADR-0017](adr/0017-personalities-and-abi-preparations.md):
    (`mem_create`, `mem_map_object`); copy-on-write clones not yet.
 6. **Thread state:** per-thread FS/GS base via syscalls (FSGSBASE disabled until DOS-029 is resolved),
    XSAVE area of the right size, GDT slot for 32-bit user code. *Exists since 0.4:*
-   `thread_set_base` (no. 9); 32-bit code since ABI `code-32-bit`; x87 and SSE registers since ABI 0.45 (FXSAVE); XSAVE comes with AVX.
+   `thread_set_base` (no. 9); 32-bit code since ABI `code-32-bit`; x87 and SSE registers since ABI 0.45, those of AVX since ABI `avx` (XSAVE).
 7. **One wait call** for notifications, queues and wait words.
 
 Fast paths in the kernel for Linux calls are added only after measurements with the performance suite (ADR-0017,

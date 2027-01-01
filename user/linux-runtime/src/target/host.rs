@@ -17,6 +17,7 @@ use crate::protocol::{
     TREE_PAGES, TREE_PICKS, TREE_READ, TREE_READ_SHARED, TREE_SYNC, TREE_WRITE, TREE_WRITE_SHARED,
 };
 use crate::text::{Output, for_console};
+use crate::vectors::Vectors;
 use alloc::boxed::Box;
 use alloc::format;
 use alloc::vec::Vec;
@@ -1302,50 +1303,11 @@ impl Host for Toren {
     }
 
     fn extended_state(&mut self) -> Result<ExtendedState, HostError> {
-        let mut area = Area([0; AREA]);
-        // SAFETY: `area` has the size and the alignment that the instruction wants.
-        unsafe { core::arch::asm!("fxsave64 [{}]", in(reg) &raw mut area) };
-        let [parts, ..] = &mut area.0[LEGACY..] else {
-            return Err(HostError::Fault);
-        };
-        *parts = FEATURES as u8;
-        Ok(ExtendedState {
-            features: FEATURES,
-            bytes: area.0.into(),
-        })
+        Ok(Vectors::state())
     }
 
     fn set_extended_state(&mut self, bytes: &[u8]) -> Result<(), HostError> {
-        let mut area = Area([0; AREA]);
-        if !bytes.is_empty() {
-            if bytes.len() != AREA {
-                return Err(HostError::Fault);
-            }
-            area.0.copy_from_slice(bytes);
-        }
-        let word = |at: usize| {
-            let bytes = area.0[at..].first_chunk().copied();
-            bytes.map_or(0, u64::from_le_bytes)
-        };
-        let (parts, mxcsr) = (word(LEGACY), word(MXCSR) as u32);
-        // Unknown parts, or the compact form.
-        if parts & !FEATURES != 0 || word(LEGACY + 8) != 0 {
-            return Err(HostError::Fault);
-        }
-        if parts & X87 == 0 {
-            area.0[..MXCSR].fill(0);
-            area.0[32..160].fill(0);
-            area.0[..2].copy_from_slice(&0x37f_u16.to_le_bytes());
-        }
-        if parts & SSE == 0 {
-            area.0[160..LEGACY].fill(0);
-            area.0[MXCSR..MXCSR + 4].copy_from_slice(&0x1f80_u32.to_le_bytes());
-        } else if mxcsr & !0xffff != 0 {
-            // The processor refuses it.
-            return Err(HostError::Fault);
-        }
-        // SAFETY: as for saving. The runtime and the library do not use these registers.
-        unsafe { core::arch::asm!("fxrstor64 [{}]", in(reg) &raw const area) };
+        Vectors::checked(bytes).ok_or(HostError::Fault)?.load();
         Ok(())
     }
 
@@ -1511,15 +1473,3 @@ impl Host for Toren {
         Ok(())
     }
 }
-
-/// `fxsave64` writes 512 bytes, and the 64 after them say which parts are there (the standard form
-/// of `XSAVE`).
-const LEGACY: usize = 512;
-const AREA: usize = LEGACY + 64;
-const MXCSR: usize = 24;
-const X87: u64 = 1;
-const SSE: u64 = 2;
-const FEATURES: u64 = X87 | SSE;
-
-#[repr(C, align(16))]
-struct Area([u8; AREA]);

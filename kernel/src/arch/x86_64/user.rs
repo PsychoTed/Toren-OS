@@ -250,7 +250,8 @@ unsafe extern "C" {
 
 /// Systemanropen på den här kärnan: MSR:erna för `syscall`, och användarens
 /// GS-bas (0). Anropas en gång per kärna, efter GDT:n.
-pub fn init_cpu() {
+#[must_use]
+pub fn init_cpu(first: bool) -> bool {
     super::smp::init_user_speculation();
     // STAR: the kernel CS (and SS = CS + 8) for `syscall`; for `sysret` in
     // 64-bit mode CS = base + 16 and SS = base + 8. DOS-203: the base must
@@ -277,8 +278,9 @@ pub fn init_cpu() {
     wrmsr(KERNEL_GS_BASE, 0);
     wrmsr(FS_BASE, 0);
     cpu::enable_syscall();
-    super::fpu::init_cpu();
+    let same = super::fpu::init_cpu(first);
     disable_fsgsbase();
+    same
 }
 
 /// This CPU (`local`) guards each entry from now on, or not (`cpu::way_in`, which is not `ENTRY_OPEN`). Interrupts are off. A system call

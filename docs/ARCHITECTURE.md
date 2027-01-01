@@ -273,8 +273,8 @@ other threads terminate at the next syscall or interrupt in user mode (at least 
 the timer). The process counts as finished once status is set and all threads have terminated. Who is the last
 thread is determined by the decrement itself (compare-exchange), and the last one sets status (`Exited(0)` if
 none was set before) before the counter reaches 0 (DOS-030): 0 threads always means status exists.
-* **x87 and SSE in user mode, never in the kernel** (DOS-233). Every user thread has a 512-byte save area
-(FXSAVE), allocated with the thread; no memory for it is an error from its creation. The scheduler saves the registers
+* **x87, SSE and AVX in user mode, never in the kernel** (DOS-233). Every user thread has a save area of 832 bytes
+(XSAVE, or FXSAVE on a processor without AVX), allocated with the thread; no memory for it is an error from its creation. The scheduler saves the registers
 of the user thread it leaves and loads those of the one it enters, at every switch, never on demand
 through CR0.TS and #NM: that way leaks registers speculatively (LazyFP, CVE-2018-3665). New threads load
 defined initial values, so nothing is left from the thread before. The x87 pointers are cleared before every load, since some
@@ -282,10 +282,17 @@ processors do not load them (CVE-2006-1056). While the kernel runs, the register
 `tests/check-kernel-simd.py` checks that no instruction in the finished kernel uses them.
 Toren's own programs are built without SSE, except those that gain from it
 ([ADR-0060](adr/0060-programs-that-use-sse-and-aes.md)): `tfs-server`.
-AVX stays off (CR4.OSXSAVE clear, #UD) until the area is saved with XSAVE.
+AVX is on (XCR0 has x87, SSE and AVX) where its registers stay private. Two families of processors leak them between programs unless
+their microcode is new enough: Intel's from Skylake to Rocket Lake (GDS or Downfall, CVE-2022-40982) and AMD's Zen 2
+(Zenbleed, CVE-2023-20593). Toren loads no microcode. On such an Intel processor AVX stays off (CR4.OSXSAVE clear, #UD) until
+the computer's firmware brings the microcode, which Linux leaves to the user (`gather_data_sampling=force`). On Zen 2 the kernel sets the bit in `DE_CFG`
+that stops the leak; in a virtual machine it cannot, and AVX stays off there. The log says which it is at start. All of this is
+decided by the first CPU, and another one that differs from it gets no work.
+A switch saves with XSAVEOPT where the processor has it, which skips what is unused, so a program that leaves AVX alone does not pay for it.
+AVX-512 would make the area 2,688 bytes for every thread, and has not been tried.
 * **Limitations (still true on `main`):** memory only at fixed addresses and without executable (JIT
 comes with its own capability); every switch of space flushes the TLB (PCID only keeps the
-kernel's and the program's root apart on a CPU that isolates them, `arch/x86_64/isolation.rs`); no AVX in programs (see above).
+kernel's and the program's root apart on a CPU that isolates them, `arch/x86_64/isolation.rs`); no AVX-512 in programs (see above).
 
 ## Synchronization (0.3)
 

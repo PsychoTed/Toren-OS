@@ -512,6 +512,14 @@ fn signals_and_handlers() {
 }
 
 #[test]
+fn registers_of_avx() {
+    for linked in [Linked::Static, Linked::Dynamic] {
+        let ours = compare(compile("vectors", linked), &[], b"");
+        assert_eq!(ours.status, Some(0));
+    }
+}
+
+#[test]
 fn sockets() {
     for linked in [Linked::Static, Linked::Dynamic] {
         let ours = compare(compile("sockets", linked), &[], b"");

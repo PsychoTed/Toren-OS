@@ -44,6 +44,7 @@ RUNS = [
     ("linux-threads", ["alone"], 120, ""),
     ("linux-threads", ["crash"], 30, FAULT),
     ("linux-signals", [], 120, ""),
+    ("linux-vectors", [], 60, ""),
     ("linux-signals", ["alarm"], 30, SIGNAL),
     ("linux-signals", ["null"], 30, FAULT),
     ("linux-signals", ["overflow"], 30, SIGNAL),

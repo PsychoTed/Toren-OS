@@ -627,8 +627,17 @@ extern "C" fn ap_main() -> ! {
     idt::load();
     cpu::enable_protections();
     super::isolation::init_cpu(entry);
-    super::user::init_cpu();
+    let same = super::user::init_cpu(false);
     LEFT_BOOTLOADER.fetch_add(1, Ordering::Release);
+    if !same {
+        // It never counts as online, so nobody waits for it or gives it work.
+        crate::println!("Boot: CPU {index} is not used: its vector registers are not as the first one's");
+        IN_SCHED.fetch_add(1, Ordering::Release);
+        loop {
+            // SAFETY: interrupts are off on this CPU, and nothing will need it again.
+            unsafe { core::arch::asm!("hlt", options(nomem, nostack, preserves_flags)) };
+        }
+    }
     apic::init_ap();
     // The first core does the same meanwhile (`start_aps`).
     let until = cpu::rdtsc().saturating_add(apic::tsc_per_ms());
