@@ -12,6 +12,7 @@ mod lock;
 mod memory;
 mod network;
 mod ranges;
+mod room;
 mod service;
 mod sound;
 mod threads;
