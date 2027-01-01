@@ -257,7 +257,7 @@ impl FileService {
         file: Node,
         offset: u64,
         data: &[u8],
-    ) -> Option<Result<u64, HostError>> {
+    ) -> Option<Result<(u64, usize), HostError>> {
         const REQUEST: usize = 20;
         let pages = (data.len() as u64).div_ceil(PAGE);
         // A new one each time, so nobody sees more than this write.
@@ -284,8 +284,12 @@ impl FileService {
         self.0.call(&mut message, Deadline::Never).ok()?;
         let reply = protocol::decode(message.bytes()).ok()?;
         let end = reply.payload.first_chunk();
-        match (reply.op, end) {
-            (TREE_WRITE_SHARED, Some(end)) => Some(Ok(u64::from_le_bytes(*end))),
+        let len = reply.payload.get(8..).and_then(<[u8]>::first_chunk);
+        match (reply.op, end.zip(len)) {
+            (TREE_WRITE_SHARED, Some((end, len))) => {
+                let written = (u32::from_le_bytes(*len) as usize).min(data.len());
+                Some(Ok((u64::from_le_bytes(*end), written)))
+            }
             // It has understood, and could not do it.
             (FAILURE, _) if reply.payload != ERR_MALFORMED.to_le_bytes() => {
                 Some(Err(HostError::Io))
@@ -351,7 +355,7 @@ impl Service for FileService {
         file: Node,
         offset: u64,
         data: &[u8],
-    ) -> Option<Result<u64, HostError>> {
+    ) -> Option<Result<(u64, usize), HostError>> {
         let written = self.try_to_write_shared(file, offset, data);
         if written.is_none() {
             let _ = debug_write("linux: large writes take the slow way\n");

@@ -57,14 +57,14 @@ pub trait Service {
         None
     }
 
-    /// Write `data`, at most [`SHARED_BYTES`], through shared memory, as `TREE_WRITE` does. Returns where it ends. `None`: this way
-    /// does not work, and messages have to do from now on.
+    /// Write `data`, at most [`SHARED_BYTES`], through shared memory, as `TREE_WRITE` does. Returns where what was written
+    /// ends, and how much that is. `None`: this way does not work, and messages have to do from now on.
     fn write_shared(
         &mut self,
         _file: Node,
         _offset: u64,
         _data: &[u8],
-    ) -> Option<Result<u64, HostError>> {
+    ) -> Option<Result<(u64, usize), HostError>> {
         None
     }
 
@@ -474,7 +474,7 @@ impl<S: Service> Disk<S> {
         service.read_shared(file, offset, buf)
     }
 
-    fn write_shared(&mut self, file: Node, offset: u64, data: &[u8]) -> Option<u64> {
+    fn write_shared(&mut self, file: Node, offset: u64, data: &[u8]) -> Option<(u64, usize)> {
         let (place, file) = split(file);
         let place = self.places.get_mut(place)?;
         if !place.shares_writes {
@@ -501,9 +501,10 @@ impl<S: Service> Disk<S> {
             let rest = &data[done..];
             if rest.len() >= SHARED_FROM {
                 let piece = &rest[..rest.len().min(SHARED_BYTES)];
-                if let Some(now) = self.write_shared(file, at, piece) {
+                // Of a piece that did not fit there can be less.
+                if let Some((now, written @ 1..)) = self.write_shared(file, at, piece) {
                     end = now;
-                    done += piece.len();
+                    done += written;
                     continue;
                 }
             }

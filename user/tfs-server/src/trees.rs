@@ -29,7 +29,7 @@ use crate::protocol::{
     TREE_CREATE_LINK, TREE_DOOR_FILE, TREE_HOLD, TREE_IN_USE, TREE_LIST, TREE_LOOKUP,
     TREE_MAKE_ROOM, TREE_MODIFIED, TREE_PERMISSIONS, TREE_PICKS, TREE_READ, TREE_READ_LINK,
     TREE_RELEASE, TREE_REMOVE, TREE_RENAME, TREE_SIZE, TREE_SPACE, TREE_STAT, TREE_SYNC, TREE_WALK,
-    TREE_WRITE,
+    TREE_WRITE, TREE_WRITE_SHARED,
 };
 use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, BTreeSet};
@@ -371,38 +371,51 @@ fn unlinked_name(obj: u64) -> [u8; 16] {
     core::array::from_fn(digit)
 }
 
-/// Write `data` to `node` from `offset` with `write`, which takes the payload of a `TREE_WRITE` and answers as that does. Returns
-/// the last answer: that to the first that fails, if one does.
+/// Write `data` to `node` from `offset` with `write`, which takes the payload of a `TREE_WRITE` and answers as that does. The
+/// answer is that of `TREE_WRITE_SHARED`. If something fails after the first piece it tells how much was written, so that nobody
+/// appends it again (DOS-354), and before that it is the failure.
 #[allow(dead_code)] // the installer, which shares this file, has no trees
 pub fn write_pieces<E>(
     node: u64,
-    mut offset: u64,
+    offset: u64,
     data: &[u8],
     out: &mut [u8],
     mut write: impl FnMut(&[u8], &mut [u8]) -> Result<(u32, usize), E>,
 ) -> Result<(u32, usize), E> {
     const PIECE: u64 = 1 << super::CHUNK_LOG2;
     let mut rest = data;
+    // Where the last piece ends.
+    let mut end = None;
     let mut request = Vec::with_capacity(16 + PIECE as usize);
-    loop {
+    while !rest.is_empty() || end.is_none() {
+        // Others can append between two pieces, so each goes to the end that there is then.
+        let at = match offset {
+            APPEND => APPEND,
+            offset => end.unwrap_or(offset),
+        };
         // Up to where one of the file's pieces ends, which makes the least work.
-        let room = match offset {
-            APPEND => PIECE,
-            offset => PIECE - offset % PIECE,
+        let room = match (at, end) {
+            (APPEND, None) => PIECE,
+            (APPEND, Some(end)) => PIECE - end % PIECE,
+            (at, _) => PIECE - at % PIECE,
         };
         let (piece, more) = rest.split_at(rest.len().min(room as usize));
         request.clear();
         request.extend_from_slice(&node.to_le_bytes());
-        request.extend_from_slice(&offset.to_le_bytes());
+        request.extend_from_slice(&at.to_le_bytes());
         request.extend_from_slice(piece);
         let (op, len) = write(&request, out)?;
-        // The answer is where the piece ends.
         match out.first_chunk().filter(|_| op == TREE_WRITE) {
-            Some(end) if !more.is_empty() => offset = u64::from_le_bytes(*end),
-            _ => return Ok((op, len)),
+            Some(now) => end = Some(u64::from_le_bytes(*now)),
+            None if end.is_none() => return Ok((op, len)),
+            None => break,
         }
         rest = more;
     }
+    let written = (data.len() - rest.len()) as u32;
+    out[..8].copy_from_slice(&end.unwrap_or_default().to_le_bytes());
+    out[8..12].copy_from_slice(&written.to_le_bytes());
+    Ok((TREE_WRITE_SHARED, 12))
 }
 
 impl<D: BlockDevice> Service<D> {

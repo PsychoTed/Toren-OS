@@ -328,9 +328,10 @@ pub const TREE_MAKE_ROOM: u32 = 67;
 /// [`FIRST_OFF_DISK`] can be kept so. Not through a door.
 pub const TREE_COUNTS: u32 = 68;
 /// As `TREE_WRITE`, but the bytes are in memory that the client shares: `u64 file`, `u64 offset`, `u32` how many, up to
-/// [`SHARED_BYTES`], and a capability to map that object read-only. They are its first ones. Reply: as `TREE_WRITE`, once the server
-/// does not use the memory any more. After a failure some of the bytes may be in the file. Not through a door, whose holder
-/// cannot send capabilities.
+/// [`SHARED_BYTES`], and a capability to map that object read-only. They are its first ones. Reply: `u64`, where what
+/// was written ends, and `u32` how many bytes that is, once the server does not use the memory any more. If there are fewer than
+/// was asked for, something went wrong with the next one, and after a failure none of them is in the file. Not through a door,
+/// whose holder cannot send capabilities.
 pub const TREE_WRITE_SHARED: u32 = 69;
 pub const COUNTS: usize = 512;
 /// Nodes from here on are not on the disk ([`PICKED`]).
