@@ -6,7 +6,7 @@
 //! runtime are hundreds of megabytes and one is a few, so only its files are fetched, each by itself.
 
 use crate::fetch::{Came, FILES, TREE};
-use crate::{Disk, Error, NEW, Packages, Result, Server};
+use crate::{Disk, Error, NEW, Packages, Result, Server, version};
 use alloc::collections::BTreeSet;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
@@ -116,11 +116,13 @@ impl<S: Server, D: Disk> Packages<'_, S, D> {
             }
             came.folders.insert(folder, data);
         }
-        self.folder(&[NEW, FILES])?;
+        let new = version(&all.commit);
+        self.drop_new(&new)?;
+        self.folder(&[NEW, &new, FILES])?;
         for file in &files {
-            self.fetch_loose(file, FILE_MAX, &mut came, &mut |_| ())?;
+            self.fetch_loose(&new, file, FILE_MAX, &mut came, &mut |_| ())?;
         }
-        self.put_in_folders(&root, &came)?;
+        self.put_in_folders(&new, &root, &came)?;
         self.disk.save()?;
 
         let place: Vec<_> = what.place.iter().map(String::as_str).collect();
@@ -129,8 +131,8 @@ impl<S: Server, D: Disk> Packages<'_, S, D> {
             // Empty, or it would not be fetched.
             self.disk.remove(to, language)?;
         }
-        let new = self.folder(&[NEW])?;
-        self.disk.rename(new, TREE, to, language)?;
+        let from = self.folder(&[NEW, &new])?;
+        self.disk.rename(from, TREE, to, language)?;
         self.disk.save()?;
         Ok(true)
     }
