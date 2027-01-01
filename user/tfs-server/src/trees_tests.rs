@@ -2766,6 +2766,44 @@ fn removed_files_give_their_room_back() {
     }
 }
 
+/// A file is removed to make room, and what comes next gets that room at once (DOS-357).
+#[test]
+fn a_full_disk_has_room_right_after_a_removal() {
+    let shared = service();
+    let mut files = open(&shared, 0);
+    let root = files.root();
+    let mut rng = tfs::dev::sim::SimRng::new(3);
+    let mut fill = |files: &mut Disk<Client>| {
+        let file = files.create(root, b"large", Kind::File, 0o644).unwrap();
+        let mut done = 0;
+        loop {
+            // Nothing that packs well.
+            let data: Vec<u8> = (0..32 << 10).map(|_| rng.below(256) as u8).collect();
+            match files.append(file, &data) {
+                Ok((len, _)) => done += len,
+                Err(error) => break assert_eq!(error, HostError::NoSpace),
+            }
+        }
+        files.remove(root, b"large").unwrap();
+        done
+    };
+    let first = fill(&mut files);
+    for _ in 0..3 {
+        let again = fill(&mut files);
+        assert!(again > first / 10 * 9, "{again} of {first}");
+    }
+    // The other way to the same files.
+    fill(&mut files);
+    let service = &mut shared.borrow_mut().0;
+    let mut payload = vec![0; 8];
+    payload.extend_from_slice(&[6, 0]);
+    payload.extend_from_slice(b"/small");
+    payload.extend_from_slice(&[1; 1000]);
+    let mut out = [0; 64];
+    let (op, _) = service.handle(Access::General, WRITE, &payload, &mut out, 9);
+    assert_eq!(op, WRITE, "{out:?}");
+}
+
 #[test]
 fn a_removal_that_fails_takes_nothing() {
     let shared = with_large_file();
