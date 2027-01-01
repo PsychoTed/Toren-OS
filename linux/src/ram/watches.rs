@@ -101,6 +101,8 @@ pub struct WatchTable {
     last_move: u32,
     /// Something was put in a queue.
     news: bool,
+    /// Counts what can make somebody want to hear of more.
+    grown: u64,
 }
 
 impl WatchTable {
@@ -111,6 +113,27 @@ impl WatchTable {
     /// Whether anybody watches anything.
     pub fn any(&self) -> bool {
         !self.watches.is_empty()
+    }
+
+    /// What was not worth telling can be from now on: a new watch, or a file has come to another folder.
+    pub fn grow(&mut self) {
+        self.grown = self.grown.wrapping_add(1).max(1);
+    }
+
+    /// Another number when more can be worth telling than before. 0 while nobody watches anything.
+    pub fn wanted(&self) -> u64 {
+        if self.any() { self.grown } else { 0 }
+    }
+
+    /// The `IN_*` that somebody wants to hear of this node, as [`WatchTable::tell_both`] tells them.
+    pub fn wanted_of(&self, node: Node, folder: Option<Node>) -> u32 {
+        let watches = self.watches_of(node);
+        let all = watches.chain(
+            folder
+                .into_iter()
+                .flat_map(|folder| self.watches_of(folder)),
+        );
+        all.fold(0, |all, (_, watch)| all | watch.events) & raw::IN_ALL_EVENTS
     }
 
     /// Whether anybody got an event since the last call.
@@ -198,6 +221,7 @@ impl WatchTable {
 
     pub fn watch(&mut self, watcher: Watcher, node: Node, mask: u32) -> Result<i32, HostError> {
         let events = mask & (raw::IN_ALL_EVENTS | OPTIONS);
+        self.grow();
         if let Some(watch) = self.watches.get_mut(&(node, watcher)) {
             if mask & raw::IN_MASK_CREATE != 0 {
                 return Err(HostError::Exists);
