@@ -534,8 +534,10 @@ pub struct AnswerEnd {
     pub ahead: Vec<(Pipe, Vec<u8>)>,
     /// Pipes that the process can have in memory that it shares with the one at the other end ([`super::ring`]).
     pub direct: Vec<Pipe>,
-    /// A program watches files.
-    pub watched: bool,
+    /// Another number when somebody can want to hear more of files than before. 0 while no program watches any.
+    pub watched: u64,
+    /// The `IN_*` that somebody wants to hear of these open files, which the process told something of.
+    pub wanted: Vec<(OpenFile, u32)>,
 }
 
 impl AnswerEnd {
@@ -543,7 +545,10 @@ impl AnswerEnd {
         let start = out.len();
         let changed = self.changed.as_deref().unwrap_or_default();
         // Usually nothing has changed.
-        let differs = !(changed.is_empty() && self.states.is_empty() && self.direct.is_empty());
+        let differs = !(changed.is_empty()
+            && self.states.is_empty()
+            && self.direct.is_empty()
+            && self.wanted.is_empty());
         if differs {
             changed.len().put(out);
             changed.iter().for_each(|one| one.put(out));
@@ -554,6 +559,7 @@ impl AnswerEnd {
                 data.as_slice().put(out);
             }
             self.direct.put(out);
+            self.wanted.put(out);
             out.len().saturating_sub(start).put(out);
         }
         self.watched.put(out);
@@ -564,8 +570,11 @@ impl AnswerEnd {
     /// Take it from the end.
     pub fn take(answer: &mut Vec<u8>) -> Option<AnswerEnd> {
         let mut flag = || Some(answer.pop()? != 0);
-        let (differs, listens, watched) = (flag()?, flag()?, flag()?);
-        let (changed, states, ahead, direct) = if differs {
+        let (differs, listens) = (flag()?, flag()?);
+        let (rest, watched) = answer.split_last_chunk()?;
+        let (len, watched) = (rest.len(), u64::from_le_bytes(*watched));
+        answer.truncate(len);
+        let (changed, states, ahead, direct, wanted) = if differs {
             let (rest, len) = answer.split_last_chunk()?;
             let len = usize::try_from(u64::from_le_bytes(*len)).ok()?;
             let start = rest.len().checked_sub(len)?;
@@ -577,6 +586,7 @@ impl AnswerEnd {
                     .into_iter()
                     .map(|(pipe, data)| (pipe, data.to_vec()))
                     .collect(),
+                Vec::take(&mut all)?,
                 Vec::take(&mut all)?,
             );
             answer.truncate(start);
@@ -590,6 +600,7 @@ impl AnswerEnd {
             ahead,
             direct,
             watched,
+            wanted,
         })
     }
 }
