@@ -22,7 +22,7 @@ use linux_image::PAGE;
 use toren_gui_proto::installed::{
     App, Colours, Ending, Engine, ICON_BYTES, ID, Kind, LAYOUT, Language, MAX_ENCODED, Name,
     Outcome, PROTON, Request, Rights, WINDOWS, WINE, encode_app, encode_group, encode_icon,
-    encode_outcome, encode_rights, own_id,
+    encode_outcome, encode_pin, encode_pinned, encode_rights, own_id,
 };
 use toren_gui_proto::windows;
 
@@ -479,6 +479,11 @@ impl Shell {
                     encode_rights(Rights { asks, has, is_done }, &mut out)
                 }
                 Ok(Request::Group { id, kind }) => encode_group(self.group(id, kind), &mut out),
+                Ok(Request::Pinned { place }) => {
+                    let id = self.pinned(place);
+                    encode_pinned(id.as_ref().map_or("", |id| id.as_str()), &mut out)
+                }
+                Ok(Request::Pin { id, on }) => encode_pin(self.pin(id, on).is_ok(), &mut out),
                 Ok(Request::Icon { id }) => {
                     icon = self.icon(id).ok();
                     encode_icon(&mut out)
