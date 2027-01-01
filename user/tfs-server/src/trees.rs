@@ -673,6 +673,40 @@ impl<D: BlockDevice> Service<D> {
         Ok(waits(self)? && self.finish(Ok(())).and_then(|_| waits(self))?)
     }
 
+    /// Carry out a request that changes nothing when it fails. If there is no room for it, but some was given back that is not
+    /// free yet, that is made free first. Others wait for this, and so only as much as is needed, and only on a full disk.
+    pub(super) fn with_room(
+        &mut self,
+        out: &mut [u8],
+        mut request: impl FnMut(&mut Self, &mut [u8]) -> (u32, usize),
+    ) -> (u32, usize) {
+        loop {
+            let (op, len) = request(self, out);
+            let is_full = op == FAILURE && out.get(..len) == Some(&ERR_NO_SPACE.to_le_bytes());
+            if !is_full || !self.make_some_room() {
+                return (op, len);
+            }
+        }
+    }
+
+    /// Whether there is more room than before.
+    fn make_some_room(&mut self) -> bool {
+        let free = |service: &mut Self| {
+            let fs = service.fs();
+            fs.map_or(0, |(fs, _)| fs.tree().space().free_blocks())
+        };
+        let before = free(self);
+        loop {
+            let more = self.make_room() == Ok(true);
+            if free(self) > before {
+                return true;
+            }
+            if !more {
+                return false;
+            }
+        }
+    }
+
     /// Remove the next part of the files that are gone, in a transaction of its own. Whether there is more.
     pub fn remove_step(&mut self) -> bool {
         if self.trees.removing.is_empty() && self.wants_room() {
@@ -880,13 +914,15 @@ impl<D: BlockDevice> Service<D> {
         out: &mut [u8],
         now_ns: u64,
     ) -> (u32, usize) {
-        match self.tree_request(id, op, payload, out, now_ns) {
-            Ok(len) => (op, len),
-            Err(code) => {
-                let len = put(out, 0, &code.to_le_bytes()).unwrap_or(0);
-                (FAILURE, len)
+        self.with_room(out, |service, out| {
+            match service.tree_request(id, op, payload, out, now_ns) {
+                Ok(len) => (op, len),
+                Err(code) => {
+                    let len = put(out, 0, &code.to_le_bytes()).unwrap_or(0);
+                    (FAILURE, len)
+                }
             }
-        }
+        })
     }
 
     fn tree_request(
