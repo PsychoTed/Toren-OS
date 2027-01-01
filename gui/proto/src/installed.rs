@@ -15,6 +15,8 @@
 //! | 10 `RIGHTS` | `u8` 0 to look, or 1 and `u8` the [`rights`] that the app has from now on, also if it is open, of those that it asks for (and [`rights::SAID`]), and its id. One of Toren's own apps, whose id has no point, asks for the internet and sound here, and the desktop knows whether it really does (`RUNS` is for those that are open). For a Windows program they are those of all that is on its `C:` | `u8` 1 if that was done, else 0, `u8` the rights that it asks for and `u8` those that it has, with [`rights::SAID`] |
 //! | 11 `RUNS` | about one of Toren's own apps that is open: `u64` the badge that the network service knows it by and `u64` the sound service's, each 0 if it has none, and `u8` the [`rights`] that it has from now on | as `RIGHTS`, where only whether it was done says anything |
 //! | 12 `GROUP` | `u8` a [`Kind`] and an app's id ([`own_id`]), also one of Toren's own: the user wants it in that group of the menu from now on. 0: which group did the user choose? | `u8` the [`Kind`] that the user has chosen for it, 0 for none, also if it could not be saved |
+//! | 13 `PINNED` | `u32` a place in the dock, from 0 | the id of the installed program that the user has pinned there, also if it is not installed any more; empty after the last |
+//! | 14 `PIN` | `u8` 1 and the id of an installed program: pin it, last; or 0 and the id: not any more | `u8` 1 if that was done, else 0 |
 //! | 3 `ICON` | the app's id | nothing, with a memory object to read if it has an icon that can be shown: `u32` width, `u32` height, eight bytes of nothing, and four bytes (red, green, blue, opacity) for each pixel |
 //!
 //! The icon has [`EDGE`] pixels on each side. It is a stranger's picture, decoded by a process that gets nothing but the file.
@@ -24,7 +26,7 @@
 use libtoren::wire::{DecodeError, HEADER_SIZE, Packet, header};
 
 pub const PROTOCOL: u16 = 14;
-pub const VERSION: u16 = 14;
+pub const VERSION: u16 = 15;
 /// As long as a file's name can be.
 pub const ID: usize = 255;
 /// More than fits in a row of the menu.
@@ -61,6 +63,8 @@ const FORGET: u32 = 9;
 const RIGHTS: u32 = 10;
 const RUNS: u32 = 11;
 const GROUP: u32 = 12;
+const PINNED: u32 = 13;
+const PIN: u32 = 14;
 
 /// The groups that the menu has its programs in. Where a program is says nothing about what it may do: its maker chooses what it is,
 /// and the user can move it.
@@ -290,6 +294,15 @@ pub enum Request<'a> {
     Group {
         id: &'a str,
         kind: Option<Kind>,
+    },
+    /// Which installed program the user has pinned to the dock at this place.
+    Pinned {
+        place: u32,
+    },
+    /// Pin this installed program to the dock, or not any more.
+    Pin {
+        id: &'a str,
+        on: bool,
     },
     /// A program that is not installed (ADR-0045 section 8).
     StartFile {
@@ -524,6 +537,8 @@ impl<'a> Request<'a> {
             | Request::Runs { .. }
             | Request::Opener { .. }
             | Request::Group { .. }
+            | Request::Pinned { .. }
+            | Request::Pin { .. }
             | Request::Forget { .. } => 0,
             Request::Start { .. } => 1,
             Request::StartFile { .. } | Request::Open { .. } | Request::OpenWith { .. } => 2,
@@ -589,6 +604,17 @@ impl<'a> Request<'a> {
                 let (first, rest) = out[HEADER_SIZE..len].split_at_mut(1);
                 first[0] = Kind::encode(kind);
                 rest.copy_from_slice(id.as_bytes());
+                Ok(len)
+            }
+            Request::Pinned { place } => {
+                let len = header(out, PROTOCOL, VERSION, PINNED, 0, 4)?;
+                out[HEADER_SIZE..len].copy_from_slice(&place.to_le_bytes());
+                Ok(len)
+            }
+            Request::Pin { id, on } => {
+                let len = header(out, PROTOCOL, VERSION, PIN, 0, 1 + id.len())?;
+                out[HEADER_SIZE] = on.into();
+                out[HEADER_SIZE + 1..len].copy_from_slice(id.as_bytes());
                 Ok(len)
             }
             Request::Runs { badges, has } => {
@@ -683,6 +709,18 @@ impl<'a> Request<'a> {
                 check_id(id)?;
                 let kind = Kind::decode(*kind)?;
                 Ok(Request::Group { id, kind })
+            }
+            (PINNED, place) => {
+                let place = place.try_into().map_err(|_| DecodeError::Length)?;
+                let place = u32::from_le_bytes(place);
+                Ok(Request::Pinned { place })
+            }
+            (PIN, rest) => {
+                let (on, id) = rest.split_first().ok_or(DecodeError::Length)?;
+                let id = core::str::from_utf8(id).map_err(|_| DecodeError::Value)?;
+                check_id(id)?;
+                let on = decode_bool(*on)?;
+                Ok(Request::Pin { id, on })
             }
             (op @ (ICON | REMOVE), id) => {
                 let id = core::str::from_utf8(id).map_err(|_| DecodeError::Value)?;
@@ -800,6 +838,49 @@ pub fn decode_group(bytes: &[u8]) -> Result<Option<Kind>, DecodeError> {
     match payload(bytes)? {
         (GROUP, &[kind]) => Kind::decode(kind),
         (GROUP, _) => Err(DecodeError::Length),
+        _ => Err(DecodeError::Operation),
+    }
+}
+
+fn decode_bool(byte: u8) -> Result<bool, DecodeError> {
+    match byte {
+        0 => Ok(false),
+        1 => Ok(true),
+        _ => Err(DecodeError::Value),
+    }
+}
+
+/// The answer to `PINNED`. Empty: there are no more.
+pub fn encode_pinned(id: &str, out: &mut [u8]) -> Result<usize, DecodeError> {
+    let len = header(out, PROTOCOL, VERSION, PINNED, 0, id.len())?;
+    out[HEADER_SIZE..len].copy_from_slice(id.as_bytes());
+    Ok(len)
+}
+
+/// `None`: there are no more.
+pub fn decode_pinned(bytes: &[u8]) -> Result<Option<&str>, DecodeError> {
+    match payload(bytes)? {
+        (PINNED, []) => Ok(None),
+        (PINNED, id) => {
+            let id = core::str::from_utf8(id).map_err(|_| DecodeError::Value)?;
+            check_id(id)?;
+            Ok(Some(id))
+        }
+        _ => Err(DecodeError::Operation),
+    }
+}
+
+/// The answer to `PIN`: whether it was done.
+pub fn encode_pin(is_done: bool, out: &mut [u8]) -> Result<usize, DecodeError> {
+    let len = header(out, PROTOCOL, VERSION, PIN, 0, 1)?;
+    out[HEADER_SIZE] = is_done.into();
+    Ok(len)
+}
+
+pub fn decode_pin(bytes: &[u8]) -> Result<bool, DecodeError> {
+    match payload(bytes)? {
+        (PIN, &[is_done]) => decode_bool(is_done),
+        (PIN, _) => Err(DecodeError::Length),
         _ => Err(DecodeError::Operation),
     }
 }
@@ -1073,6 +1154,33 @@ mod tests {
         let none = Request::Group { id: "", kind: None };
         let len = none.encode(&mut bytes).unwrap();
         assert_eq!(Request::decode(&bytes[..len]), Err(DecodeError::Value));
+    }
+
+    #[test]
+    fn pins_there_and_back() {
+        let mut bytes = [0; MAX_ENCODED];
+        for on in [false, true] {
+            let request = Request::Pin { id: KMINES, on };
+            let len = request.encode(&mut bytes).unwrap();
+            assert_eq!(Request::decode(&bytes[..len]), Ok(request));
+            bytes[HEADER_SIZE] = 2;
+            assert_eq!(Request::decode(&bytes[..len]), Err(DecodeError::Value));
+            let len = encode_pin(on, &mut bytes).unwrap();
+            assert_eq!(decode_pin(&bytes[..len]), Ok(on));
+            bytes[HEADER_SIZE] = 2;
+            assert_eq!(decode_pin(&bytes[..len]), Err(DecodeError::Value));
+        }
+        let none = Request::Pin { id: "", on: true };
+        let len = none.encode(&mut bytes).unwrap();
+        assert_eq!(Request::decode(&bytes[..len]), Err(DecodeError::Value));
+        let request = Request::Pinned { place: 7 };
+        let len = request.encode(&mut bytes).unwrap();
+        assert_eq!(Request::decode(&bytes[..len]), Ok(request));
+        for id in [Some(KMINES), None] {
+            let len = encode_pinned(id.unwrap_or(""), &mut bytes).unwrap();
+            assert_eq!(decode_pinned(&bytes[..len]), Ok(id));
+        }
+        assert!(decode_pin(&bytes[..HEADER_SIZE]).is_err());
     }
 
     #[test]

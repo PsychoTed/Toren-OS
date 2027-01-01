@@ -35,7 +35,7 @@ commands and [Security model](SECURITY_MODEL.md) before touching the reader.
 - #619, #622–#624, #630 and #634 cover Start, hover categories, dock, status
   and focused title bars. Start defaults to top left, status to top right and
   dock to bottom centre. Keep panel placement and auto-hide independent of
-  colours. Preserve six ordered dock pins by app ID, including missing apps.
+  colours. Preserve the ordered dock pins by app ID, including missing apps.
 - #654 and #658 added private snapshots. Try `theme export day review`,
   `theme list`, `theme check review`, `theme set review`, then `theme reset`.
   Reset keeps files. `theme replace review` explicitly replaces an existing

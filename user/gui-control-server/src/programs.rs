@@ -6,7 +6,7 @@
 use toren_gui_proto::installed::Kind;
 
 use crate::apps::{APPS, App};
-use crate::installed::{List, MOST};
+use crate::installed::{Icon, List, MOST};
 
 /// One program.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -22,6 +22,13 @@ impl Program {
         match self {
             Self::Own(index) => APPS.get(index).map_or("", |app| app.id),
             Self::Installed(index) => apps.id(index),
+        }
+    }
+
+    pub fn icon(self, apps: &List) -> Icon {
+        match self {
+            Self::Own(index) => u8::try_from(index).map_or(Icon::Missing, Icon::Own),
+            Self::Installed(index) => apps.icon(index),
         }
     }
 
