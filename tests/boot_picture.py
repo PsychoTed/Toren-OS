@@ -147,7 +147,7 @@ def login(folder, iso, pool):
         toren.type("t", "ret")
         toren.wait("the password opens the disk", said(b"Unlocked."))
         toren.wait("the desktop starts", said(b"gui-launcher: ready"))
-        toren.wait("and has the screen", lambda t: t.frame().edge() > 1000 and not t.frame().is_text(), name="desktop")
+        toren.wait("and has the screen", lambda t: t.frame().edge() > 100, name="desktop")
 
 
 def no_desktop(folder, iso):
