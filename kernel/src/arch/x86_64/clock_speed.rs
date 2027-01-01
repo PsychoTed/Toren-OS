@@ -22,6 +22,8 @@ const HWP_CAPABILITIES: u32 = 0x771;
 const HWP_REQUEST: u32 = 0x774;
 const AMD_PSTATE_CONTROL: u32 = 0xc001_0062;
 
+/// CPUID 6: the processor chooses its speed, and can be told what it should prefer.
+const HWP: u32 = 1 << 7 | 1 << 10;
 /// In `PERF_CTL`: no turbo, whatever speed is asked for.
 const NO_TURBO: u64 = 1 << 32;
 /// Intel's processors count their speed in steps of this from Sandy Bridge on.
@@ -57,7 +59,8 @@ fn way() -> Way {
     let (vendor, family, model, _) = super::cpu_signature(&mut vendor);
     let power = if cpuid(0, 0)[0] >= 6 { cpuid(6, 0) } else { [0; 4] };
     match vendor {
-        "GenuineIntel" if power[0] & 1 << 7 != 0 => Way::Limits,
+        // Without the preference (bit 10) it is the first version, which some Broadwells have and nobody uses. It cannot be turned off again.
+        "GenuineIntel" if power[0] & HWP == HWP => Way::Limits,
         "GenuineIntel" if cpuid(1, 0)[2] & 1 << 7 == 0 => Way::None("the processor has one speed"),
         "GenuineIntel" if !takes_ratio(family, model) => Way::None("an unknown processor"),
         "GenuineIntel" => Way::Ratio { turbo: power[0] & 1 << 1 != 0 },
