@@ -432,23 +432,46 @@ impl Shared {
             Spot::At(at) => at,
             Spot::Next(open) => *self.member.own_position(open)?,
         };
-        let shares_writes = match writes {
-            true => self.disk.shares_writes(node).ok()?,
-            false => false,
-        };
+        let mut file = self.direct_to(node)?;
+        if writes {
+            file.shares_writes = self.disk.shares_writes(node).ok()?;
+        }
+        Some((file, at))
+    }
+
+    /// To read `node`.
+    fn direct_to(&self, node: Node) -> Option<Direct> {
         let (FileService(Endpoint(service)), node) = self.disk.service_of(node).ok()?;
-        let file = Direct {
+        Some(Direct {
             service: FileService(Endpoint(*service)),
             node,
-            shares_writes,
-        };
-        Some((file, at))
+            shares_writes: false,
+        })
+    }
+
+    /// The same, to read at a position that other processes have too: [`Self::take_next`].
+    pub fn direct_for_others(&mut self, node: Node, open: OpenFile) -> Option<Direct> {
+        if is_of_group(node) || self.member.own_position(open).is_some() {
+            return None;
+        }
+        self.direct_to(node)
     }
 
     /// As [`Self::direct`], for what [`Files::sync`] asks.
     pub fn disk_service(&self) -> Option<FileService> {
         let (FileService(Endpoint(service)), _) = self.disk.service_of(0).ok()?;
         Some(FileService(Endpoint(*service)))
+    }
+
+    /// The next `len` bytes of a file on the disk, or those that there are, for this process to read. The position is not its own.
+    pub fn take_next(
+        &mut self,
+        open: OpenFile,
+        file: Node,
+        len: usize,
+    ) -> Result<(u64, usize), HostError> {
+        let size = self.metadata(file)?.size;
+        Ok(self.member.move_on(open, len, size))
     }
 
     /// So much was read or written at the position `at` of this open file.
@@ -553,7 +576,11 @@ impl Files for Shared {
         buf: &mut [u8],
     ) -> Result<usize, HostError> {
         let Some(position) = self.member.own_position(open) else {
-            return self.member.read_next(open, file, buf);
+            if is_of_group(file) {
+                return self.member.read_next(open, file, buf);
+            }
+            let (at, len) = self.take_next(open, file, buf.len())?;
+            return self.read_file(file, at, &mut buf[..len]);
         };
         let at = *position;
         let n = self.read_file(file, at, buf)?;

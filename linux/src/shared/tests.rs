@@ -1285,6 +1285,15 @@ fn positions() {
     parent.flush();
     assert_eq!(child.read_next(kept, file, &mut buf), Ok(3));
     assert_eq!(&buf[..3], b"fgh");
+
+    // Who reads the file itself moves the position first, up to the end and not back from beyond it.
+    parent.set_open_state(kept, state);
+    parent.flush();
+    assert_eq!(child.move_on(kept, 2, 8), (5, 2));
+    assert_eq!(parent.move_on(kept, 9, 8), (7, 1));
+    assert_eq!(child.move_on(kept, 9, 8), (8, 0));
+    assert_eq!(parent.move_on(kept, 9, 3), (8, 0));
+    assert_eq!(child.open_state(kept).position, 8);
 }
 
 /// Abstract names of sockets belong to a namespace for the network, which copies share.
@@ -1777,6 +1786,11 @@ fn call() -> impl Strategy<Value = Call<'static>> {
             sources: vec![Source::PipeChanged(pipe, end, 0)]
         }),
         (open.clone(), 0..9u64).prop_map(|(open, len)| Call::ReadNext { open, file: 2, len }),
+        (open.clone(), any::<[u64; 2]>()).prop_map(|(open, [len, size])| Call::MoveOn {
+            open,
+            len,
+            size
+        }),
         open.prop_map(|open| Call::WriteNext {
             open,
             file: 1 << 63,

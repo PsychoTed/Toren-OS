@@ -2,7 +2,7 @@
 //! What the library needs from the system, with Toren's system calls.
 
 use super::heap::{MAP_ON_DEMAND, MAP_WRITE};
-use super::later::{Jobs, Step};
+use super::later::{Done, Jobs, Step};
 use super::link::{Link, Shared};
 use super::network::Net;
 use super::threads::Threads;
@@ -13,8 +13,8 @@ use crate::files::{self, Service};
 use crate::pages::{FilePages, Pages, State};
 use crate::protocol::{
     self, COUNTS, ERR_GRANTS_FULL, ERR_MALFORMED, FAILURE, MAP_IF_WRITTEN, MAP_OR_COPY,
-    MAPPED_BYTES, PICKED_FILE, SHARED_PAGES, TREE_COUNTS, TREE_DOOR, TREE_MAP, TREE_PAGES,
-    TREE_PICKS, TREE_READ, TREE_READ_SHARED, TREE_SYNC, TREE_WRITE, TREE_WRITE_SHARED,
+    MAPPED_BYTES, PICKED_FILE, SHARED_BYTES, SHARED_PAGES, TREE_COUNTS, TREE_DOOR, TREE_MAP,
+    TREE_PAGES, TREE_PICKS, TREE_READ, TREE_READ_SHARED, TREE_SYNC, TREE_WRITE, TREE_WRITE_SHARED,
 };
 use crate::text::{Output, for_console};
 use alloc::boxed::Box;
@@ -32,9 +32,9 @@ use linux_image::input::{Input, Mode};
 use linux_image::places::{GRANTS, MOST};
 use toren_linux::shared::{FileAccess, Member, is_in_memory};
 use toren_linux::{
-    Bases, Cards, Clock, CounterClock, Exception, ExtendedState, Host, HostError, Later, NetError,
-    NetSocket, NetWork, Network, Node, Protection, Registers, Remote, SentSocket, SharedFile,
-    Source, Spawn, Spot, Stream, Terminal, Transport, Watching, Work,
+    Bases, Cards, Clock, CounterClock, Exception, ExtendedState, Files, Host, HostError, Later,
+    NetError, NetSocket, NetWork, Network, Node, Protection, Registers, Remote, SentSocket,
+    SharedFile, Source, Spawn, Spot, Stream, Terminal, Transport, Watching, Work,
 };
 
 /// The most that the kernel maps in one call.
@@ -924,11 +924,48 @@ impl Host for Toren {
         match self.jobs.file(thread, &mut work) {
             Step::Now => Later::Now,
             Step::Busy => Later::Soon,
-            Step::Done((at, done)) => {
-                if let (Spot::Next(open), Ok(n)) = (spot, done) {
-                    self.shared.move_on(open, at, n);
+            Step::Done(Done {
+                at,
+                taken: Some(len),
+                result,
+            }) => Later::Done(match (result, work) {
+                // Nobody else gets the rest, so it has to be read here.
+                (None | Some(Ok(_)), Work::Read(_, _, buf)) => {
+                    let n = result.and_then(Result::ok).unwrap_or(0);
+                    let len = len.min(buf.len());
+                    match buf.get_mut(n..len).filter(|rest| !rest.is_empty()) {
+                        Some(rest) => {
+                            let more =
+                                Files::read_file(&mut self.shared, node, at + n as u64, rest);
+                            more.map(|more| n + more)
+                        }
+                        None => Ok(n),
+                    }
                 }
-                Later::Done(done)
+                (result, _) => result.unwrap_or(Err(HostError::Io)),
+            }),
+            Step::Done(Done { at, result, .. }) => match result {
+                Some(result) => {
+                    if let (Spot::Next(open), Ok(n)) = (spot, result) {
+                        self.shared.move_on(open, at, n);
+                    }
+                    Later::Done(result)
+                }
+                None => Later::Now,
+            },
+            Step::New
+                if let (Spot::Next(open), Work::Read(_, _, buf)) = (spot, &work)
+                    && let Some(file) = self.shared.direct_for_others(node, open) =>
+            {
+                let len = buf.len().min(SHARED_BYTES);
+                match self.shared.take_next(open, node, len) {
+                    Ok((_, 0)) => Later::Done(Ok(0)),
+                    Ok((at, len)) => {
+                        self.jobs.add_taken(thread, (node, spot), file, at, len);
+                        Later::Soon
+                    }
+                    Err(e) => Later::Done(Err(e)),
+                }
             }
             Step::New => match self.shared.direct(node, spot, writes) {
                 Some((file, at)) => match self.jobs.add_file(thread, &work, file, at) {
