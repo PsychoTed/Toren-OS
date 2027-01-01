@@ -22,7 +22,7 @@ use linux_image::PAGE;
 use toren_gui_proto::installed::{
     App, Colours, Ending, Engine, ICON_BYTES, ID, Kind, LAYOUT, Language, MAX_ENCODED, Name,
     Outcome, PROTON, Request, Rights, WINDOWS, WINE, encode_app, encode_group, encode_icon,
-    encode_outcome, encode_pin, encode_pinned, encode_rights, own_id,
+    encode_on_desktop, encode_outcome, encode_pin, encode_pinned, encode_rights, own_id,
 };
 use toren_gui_proto::windows;
 
@@ -447,6 +447,7 @@ impl Shell {
                         asks: 0,
                         has: 0,
                         kind: Kind::default(),
+                        desktop: false,
                     });
                     encode_app(app, &mut out)
                 }
@@ -484,6 +485,11 @@ impl Shell {
                     encode_pinned(id.as_ref().map_or("", |id| id.as_str()), &mut out)
                 }
                 Ok(Request::Pin { id, on }) => encode_pin(self.pin(id, on).is_ok(), &mut out),
+                Ok(Request::OnDesktop { id }) => {
+                    let programs = self.tfs.map(wine::Programs::open);
+                    let done = programs.map(|own| own?.set_on_desktop(id));
+                    encode_on_desktop(matches!(done, Some(Ok(()))), &mut out)
+                }
                 Ok(Request::Icon { id }) => {
                     icon = self.icon(id).ok();
                     encode_icon(&mut out)
@@ -536,6 +542,7 @@ impl Shell {
                     asks,
                     has,
                     kind: self.group_of(id, place.as_str()),
+                    desktop: false,
                 };
                 return encode_app(Some(app), out);
             }
@@ -543,9 +550,11 @@ impl Shell {
         // Without Wine they cannot start, and their files are still there.
         let programs = self.tfs.filter(|_| self.find_app(WINE).is_ok());
         let programs = programs.and_then(|tfs| wine::Programs::open(tfs).ok());
-        let found = programs.and_then(|own| own.next(index.saturating_sub(FIRST)).ok().flatten());
+        let found = programs.as_ref();
+        let found = found.and_then(|own| own.next(index.saturating_sub(FIRST)).ok().flatten());
         match found {
             Some((next, id, name)) => {
+                let desktop = programs.map(|own| own.wants_desktop(id.as_str()));
                 let [asks, has] = self.listed_rights(id.as_str());
                 let app = App {
                     next: FIRST + next,
@@ -555,6 +564,7 @@ impl Shell {
                     asks,
                     has,
                     kind: self.group(id.as_str(), None).unwrap_or_default(),
+                    desktop: desktop.is_some_and(|wants| wants.unwrap_or(false)),
                 };
                 encode_app(Some(app), out)
             }

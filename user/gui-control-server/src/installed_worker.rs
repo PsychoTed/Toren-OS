@@ -8,8 +8,8 @@ use core::sync::atomic::{AtomicU32, Ordering, fence};
 use libtoren::{Deadline, Endpoint, Error, Handle, Message, Notification, OwnedHandle, window};
 use toren_gui_proto::installed::{
     EDGE, Ending, Engine, ICON_BYTES, ICON_HEAD, Kind, Language, MAX_ENCODED, Name, Outcome,
-    Request, Rights, WINE, decode_app, decode_group, decode_icon, decode_outcome, decode_pin,
-    decode_pinned, decode_rights, own_id, rights,
+    Request, Rights, WINE, decode_app, decode_group, decode_icon, decode_on_desktop,
+    decode_outcome, decode_pin, decode_pinned, decode_rights, own_id, rights,
 };
 
 use crate::apps::APPS;
@@ -87,6 +87,8 @@ struct Slot {
     group: Option<(AppId, Kind)>,
     /// As for `remove`: this program is in the dock from now on, or not any more.
     pin: Option<(AppId, bool)>,
+    /// As for `remove`: this program gets its shortcut on the desktop now, and not again.
+    desktop: Option<AppId>,
     /// The list is the one that the menu has, with more icons.
     icons: bool,
     /// Which of [`LISTS`] to make: the one that the menu does not have.
@@ -112,6 +114,8 @@ enum Answer {
     Moved(AppId, Kind, bool),
     /// Whether the program is in the dock, or not any more, was saved.
     Pinned(AppId, bool),
+    /// That the program gets its shortcut on the desktop is written down, or it is not.
+    OnDesktop(AppId, bool),
 }
 
 struct Shared<T>(UnsafeCell<T>);
@@ -127,6 +131,7 @@ static SLOT: Shared<Slot> = Shared(UnsafeCell::new(Slot {
     change: None,
     group: None,
     pin: None,
+    desktop: None,
     icons: false,
     list: 0,
     answer: None,
@@ -160,6 +165,8 @@ pub enum Done {
     Moved(AppId, Kind, bool),
     /// What the user has chosen about this program and the dock could not be saved.
     NotPinned(AppId),
+    /// Put the shortcut of this program on the desktop.
+    OnDesktop(AppId),
 }
 
 pub struct Worker {
@@ -181,6 +188,8 @@ pub struct Worker {
     moves: [Option<(AppId, Kind)>; MOVES],
     /// These are to be in the dock, or not any more, the oldest first.
     pins: [Option<(AppId, bool)>; MOVES],
+    /// The shortcut of this one is to come on the desktop.
+    desktop: Option<AppId>,
     /// What the user has chosen, the oldest first.
     choices: [Option<Choice>; CHOICES],
     /// The one that the worker has.
@@ -225,6 +234,7 @@ impl Worker {
             opener: None,
             moves: [None; MOVES],
             pins: [None; MOVES],
+            desktop: None,
             choices: [None; CHOICES],
             doing: None,
             known: [None; KNOWN],
@@ -264,6 +274,13 @@ impl Worker {
         *place = Some((id, on));
         self.go_on()?;
         Ok(true)
+    }
+
+    /// Write down that this program gets its shortcut on the desktop, so that it does not come back when the user has deleted it.
+    /// Then [`Done::OnDesktop`] says to put it there.
+    pub fn put_on_desktop(&mut self, id: AppId) -> Result<(), Error> {
+        self.desktop = Some(id);
+        self.go_on()
     }
 
     /// What the user has chosen about the dock that a list which comes now does not say yet.
@@ -433,7 +450,8 @@ impl Worker {
             || self.remove.is_some()
             || self.opener.is_some()
             || self.moves[0].is_some()
-            || self.pins[0].is_some();
+            || self.pins[0].is_some()
+            || self.desktop.is_some();
         let has_work = is_asked || self.look || self.icons;
         if !has_work {
             return Ok(());
@@ -446,7 +464,7 @@ impl Worker {
         slot.choice = self.doing;
         slot.change = change;
         (slot.start, slot.remove, slot.opener) = (None, None, None);
-        (slot.group, slot.pin) = (None, None);
+        (slot.group, slot.pin, slot.desktop) = (None, None, None);
         if slot.choice.is_none() && slot.change.is_none() {
             slot.start = self.next.take();
             if slot.start.is_none() {
@@ -460,6 +478,9 @@ impl Worker {
                     if slot.group.is_none() {
                         slot.pin = self.pins[0].take();
                         self.pins.rotate_left(1);
+                        if slot.pin.is_none() {
+                            slot.desktop = self.desktop.take();
+                        }
                     }
                 }
             }
@@ -514,6 +535,12 @@ impl Worker {
                     true => Done::Forgotten,
                     false => Done::NotPinned(id),
                 }
+            }
+            Answer::OnDesktop(_, false) => Done::Forgotten,
+            Answer::OnDesktop(id, true) => {
+                // There can be one more.
+                self.look = true;
+                Done::OnDesktop(id)
             }
             Answer::Told(change, is_done) => {
                 self.own.told(change);
@@ -587,7 +614,11 @@ extern "C" fn worker_main(arg: u64) -> ! {
                 let is_done = pin(Endpoint(apps), id.as_str(), on);
                 Answer::Pinned(id, is_done)
             });
-            if let Some(answer) = moved.or(pinned) {
+            let on_desktop = slot.desktop.take().map(|id| {
+                let is_done = put_on_desktop(Endpoint(apps), id.as_str());
+                Answer::OnDesktop(id, is_done)
+            });
+            if let Some(answer) = moved.or(pinned).or(on_desktop) {
                 slot.answer = Some(answer);
                 fence(Ordering::Release);
                 if Notification(completion).signal(INSTALLED_READY).is_err() {
@@ -679,6 +710,7 @@ fn make_list(apps: Endpoint, list: &mut List) {
             break;
         }
         list.set_kind(list.len() - 1, app.kind);
+        list.set_for_desktop(list.len() - 1, app.desktop);
         at = app.next;
     }
     list.sort();
@@ -712,6 +744,14 @@ fn pin(apps: Endpoint, id: &str, on: bool) -> bool {
     let mut buf = [0; MAX_ENCODED];
     let sent = ask(apps, Request::Pin { id, on }, [None; 2], &mut buf);
     sent.is_ok_and(|(len, _)| decode_pin(&buf[..len]) == Ok(true))
+}
+
+/// Whether it was written down.
+#[inline(never)]
+fn put_on_desktop(apps: Endpoint, id: &str) -> bool {
+    let mut buf = [0; MAX_ENCODED];
+    let sent = ask(apps, Request::OnDesktop { id }, [None; 2], &mut buf);
+    sent.is_ok_and(|(len, _)| decode_on_desktop(&buf[..len]) == Ok(true))
 }
 
 /// The group of the menu that the user has chosen for an app. `kind`: from now on this one.

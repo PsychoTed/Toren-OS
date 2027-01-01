@@ -50,8 +50,9 @@ filesystems=home;
 """
 
 
-def make_disk(folder, entry=None):
-    """A disk with the app on it, as the library leaves it, and with this desktop file."""
+def make_disk(folder, entry=None, add=None):
+    """A disk with the app on it, as the library leaves it, and with this desktop file. `add` gets the folder of the installed
+    apps and that of the user, to put more there."""
     apps, empty, pool = folder / "apps", folder / "empty", folder / "pool.raw"
     app = apps / "linux" / APP / "1"
     (app / "files/bin").mkdir(parents=True)
@@ -66,6 +67,11 @@ def make_disk(folder, entry=None):
         subprocess.run(["rustc", "--edition=2024", "-O", "--target", "x86_64-unknown-linux-musl", "-C", "strip=symbols",
                         "-o", app / "files/bin" / program, ROOT / f"linux/tests/programs/{program}.rs"], check=True)
     own = {"TFS_LINUX_APPS": apps, "TFS_LINUX_FOLDER": empty, "TFS_LINUX_POOL": pool, "TFS_LINUX_BLOCKS": "32768"}
+    if add:
+        user = folder / "user"
+        user.mkdir()
+        add(apps, user)
+        own["TFS_LINUX_USER"] = user
     subprocess.run(["cargo", "test", "--locked", "--quiet", "--release", "--manifest-path", ROOT / "user/Cargo.toml",
                     "-p", "tfs-server", "write_linux_test_pool", "--", "--ignored"],
                    env=os.environ | {name: str(value) for name, value in own.items()}, check=True,

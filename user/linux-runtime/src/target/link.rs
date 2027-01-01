@@ -19,8 +19,8 @@ use libtoren::{
 };
 use toren_linux::shared::{Channel, FileAccess, Member, add_entries, enter, is_of_group};
 use toren_linux::{
-    About, Carried, Children, Entry, Errand, ErrandId, Files, HostError, Info, Kind, Known, Letter,
-    Lock, LockOwner, Metadata, Namespaces, News, Node, OpenFile, OpenState, Opened, Pipe,
+    About, Carried, Children, End, Entry, Errand, ErrandId, Files, HostError, Info, Kind, Known,
+    Letter, Lock, LockOwner, Metadata, Namespaces, News, Node, OpenFile, OpenState, Opened, Pipe,
     Processes, Session, Spot, Status, Target, Walk, walk_one,
 };
 
@@ -650,6 +650,23 @@ impl Files for Shared {
         Ok(n)
     }
 
+    fn take_position(
+        &mut self,
+        open: OpenFile,
+        file: Node,
+        len: u64,
+        how: End,
+    ) -> Result<Option<(u64, u64)>, HostError> {
+        if is_of_group(file) || how == End::Write {
+            return self.member.take_position(open, file, len, how);
+        }
+        if self.member.own_position(open).is_some() {
+            return Ok(None);
+        }
+        let size = self.metadata(file)?.size;
+        Ok(self.member.take(open, len, size))
+    }
+
     delegate! { disk:
         fn root() -> Node;
         fn sync() -> Result<(), HostError>;
@@ -676,6 +693,7 @@ impl Files for Shared {
         fn open_state(open: OpenFile) -> OpenState;
         fn open_flags(open: OpenFile) -> u32;
         fn set_open_state(open: OpenFile, state: OpenState);
+        fn give_back_position(open: OpenFile, from: u64, to: u64);
         fn hold_open(open: OpenFile);
         fn release_open(open: OpenFile);
         fn lock(file: Node, lock: Lock) -> Result<bool, HostError>;

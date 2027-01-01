@@ -60,6 +60,7 @@ python3 apps/crash-notice.py build/toren-x86_64.iso      # F12 crashes a test bu
 python3 apps/app-rights.py build/toren-x86_64.iso        # an installed app loses the internet and the user's files while it runs, from its page and from the list
 python3 apps/desktop-icons.py build/toren-x86_64.iso     # the icons on the desktop and their menus, with the pointer alone
 python3 apps/menu-groups.py build/toren-x86_64.iso       # it stands among Toren's own programs in the Apps menu, and the user can move each of them
+python3 apps/windows-shortcuts.py build/toren-x86_64.iso # what Windows installers put on the desktop comes there, once
 python3 apps/toren_qemu.py build/toren-x86_64.iso calculator   # any app: smoke test
 python3 tools/check-apps.py                         # manifests and workspace agree
 python3 tools/check-menu-growth.py                  # compositor tests with extra apps

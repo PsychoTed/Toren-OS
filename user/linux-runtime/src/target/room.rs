@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Memory that a process has together with the service for the programs, for requests and answers that do not fit in a message
-//! (ADR-0083). The service makes it, for that process alone, and both copy everything out before they look at it.
+//! (ADR-0084). The service makes it, for that process alone, and both copy everything out before they look at it.
 
 use super::PAGE;
 use alloc::vec::Vec;

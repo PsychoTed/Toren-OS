@@ -368,6 +368,7 @@ fn touches(call: &Call<'_>) -> Option<Touched> {
         | Call::ReadNext { .. }
         | Call::WriteNext { .. }
         | Call::MoveOn { .. }
+        | Call::MoveBack { .. }
         | Call::Append { .. }
         | Call::Sync
         | Call::CreateMemory { .. }
@@ -1181,6 +1182,14 @@ impl<F: HasOpenFiles, M: Memory> Group<F, M> {
                 state.position = at.saturating_add(len).min(size).max(at);
                 files.set_open_state(open, state);
                 at.put(out);
+            }
+            Call::MoveBack { open, from, to } => {
+                own.has(Hold::Open(open))?;
+                let mut state = files.open_state(open);
+                if state.position == from {
+                    state.position = to;
+                    files.set_open_state(open, state);
+                }
             }
             Call::ReadNext { open, file, len } => {
                 own.has(Hold::Open(open))?;
