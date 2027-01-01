@@ -112,7 +112,7 @@ class Toren:
             time.sleep(0.2)
         print(f"ok: {what}", flush=True)
         if name != "screen":
-            self.frame(name)
+            (self.folder / f"{name}.ppm").write_bytes((self.folder / "screen.ppm").read_bytes())
 
 
 def said(text, times=1):
