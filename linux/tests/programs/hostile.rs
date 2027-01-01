@@ -76,17 +76,27 @@ impl Kernel {
     fn find() -> Kernel {
         let (_, somewhere) = runtime();
         let mut image = somewhere;
-        while load(image) != Some(0x0001_0102_464c_457f) {
+        // The library has other ELF files among its data, and one of them can begin at a page too. Its own holds `somewhere`, which begins a page.
+        let (start, size) = loop {
+            if load(image) == Some(0x0001_0102_464c_457f) {
+                let word = |at: usize| load(image + at).unwrap() as usize;
+                let count = word(56) & 0xffff;
+                let segments = (0..count)
+                    .map(|i| word(32) + i * 56)
+                    .filter(|at| word(*at) & 0xffff_ffff == 1);
+                let range = |at: usize| (image + word(at + 16), word(at + 40));
+                let holds = |at: usize| {
+                    let (start, size) = range(at);
+                    (start - start % 4096..start + size).contains(&somewhere)
+                };
+                if segments.clone().any(holds) {
+                    // The segment with code.
+                    let code = segments.clone().find(|at| word(*at) == 1 | 5 << 32);
+                    break code.map(range).expect("the runtime's code");
+                }
+            }
             image -= 4096;
-        }
-        let word = |at: usize| load(image + at).unwrap() as usize;
-        let count = word(56) & 0xffff;
-        // The segment with code.
-        let (start, size) = (0..count)
-            .map(|i| word(32) + i * 56)
-            .find(|at| word(*at) == 1 | 5 << 32)
-            .map(|at| (image + word(at + 16), word(at + 40)))
-            .expect("the runtime's code");
+        };
         // SAFETY: mapped, and nobody changes it.
         let code = unsafe { std::slice::from_raw_parts(start as *const u8, size) };
         let bytes = |text: &str| -> Vec<Option<u8>> {
