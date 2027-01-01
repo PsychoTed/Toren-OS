@@ -345,6 +345,19 @@ Each step is flushed and read back:
 The disk starts the version it had, whenever the power goes. The new one is started by choosing it in the menu. If it hangs or shows nothing,
 turn the computer off and on.
 
+### The boot loader in the first partition
+
+Each slot has a Limine of its own, which every update replaces. The one in the first partition shows the first menu, and there is only one of it. A
+running Toren never writes it. Since 2027-01-01 `update` from a stick does, when the stick has another one, as its last step (`user/installer/src/loader.rs`).
+It is named before the code. The stick has just started this computer with the same program, so it is known to work there.
+
+The disk starts at every moment: the new file goes into free clusters, then its chain into both allocation tables, and then one sector of the folder is changed to
+name the new one. Only after that are the old clusters given back. What a power cut can leave is clusters that nobody uses. If something fails before that sector, the old program
+is still there, and the update itself is done. Host tests cut it at every write. `install-plain` replaces a changed one in QEMU and then starts both versions
+from the disk. Not tried on real hardware.
+
+A stick that is not signed for Secure Boot would also put its unsigned boot loader on a disk that has a signed one. It can only have been started with Secure Boot off.
+
 ### On a disk from before the slots
 
 **What the conversion does to the disk.** The old EFI system partition of 256 MiB is divided into the selector and the two slots. The

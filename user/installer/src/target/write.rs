@@ -4,7 +4,9 @@
 
 use super::*;
 use crate::boot_slots::{Menu, Slot};
+use crate::loader;
 use crate::slot::{IO, SPARE, fits, write_block, write_first, write_image, write_system};
+use alloc::vec::Vec;
 
 /// Where the system's image is: above the apps (`apps.rs`).
 const AT: u64 = 0x48_0000_0000;
@@ -146,6 +148,53 @@ pub fn write_selector(
 /// Make the disk startable.
 pub fn finish_selector(block: Handle, images: &Images) -> Result<(), &'static str> {
     write_first(&mut open(block, PART_ESP)?, &images.selector)
+}
+
+impl loader::Blocks for BlockClient {
+    fn blocks(&self) -> u64 {
+        self.block_count()
+    }
+
+    fn read(&mut self, number: u64, data: &mut [u8; BLOCK]) -> Result<(), &'static str> {
+        BlockDevice::read(self, number, data).map_err(|_| IO)
+    }
+
+    fn write(&mut self, number: u64, data: &[u8; BLOCK]) -> Result<(), &'static str> {
+        write_block(self, number, data)
+    }
+}
+
+/// The selector's image, to read its boot loader.
+struct Packed<'a>(&'a Image<'a>);
+
+impl loader::Blocks for Packed<'_> {
+    fn blocks(&self) -> u64 {
+        self.0.blocks
+    }
+
+    fn read(&mut self, number: u64, data: &mut [u8; BLOCK]) -> Result<(), &'static str> {
+        match self.0.block(number) {
+            Some(block) => data.copy_from_slice(block),
+            None => data.fill(0),
+        }
+        Ok(())
+    }
+
+    fn write(&mut self, _: u64, _: &[u8; BLOCK]) -> Result<(), &'static str> {
+        Err(IO)
+    }
+}
+
+/// The boot loader for the disk's first partition, if it has another one.
+pub fn newer_loader(block: Handle, images: &Images) -> Result<Option<Vec<u8>>, &'static str> {
+    let new = loader::read(&mut Packed(&images.selector))?;
+    let old = loader::read(&mut open(block, PART_ESP)?)?;
+    Ok((new != old).then_some(new))
+}
+
+/// Put it there. The disk can start at every moment.
+pub fn write_loader(block: Handle, new: &[u8]) -> Result<(), &'static str> {
+    loader::replace(&mut open(block, PART_ESP)?, new)
 }
 
 /// Replace the selector's menu, `at` bytes from its start: one 512-byte sector changes.
