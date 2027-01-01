@@ -20,7 +20,6 @@ the USB disk also when a disk inside has the same system and files, with the sam
 With `--stick` it is "Set up Toren OS on this stick (text)": the same, but Toren is installed on the stick that has the
 ISO, and it is another USB disk that may not change.
 """
-import mmap
 import re
 import shutil
 import socket
@@ -221,16 +220,28 @@ def menu(iso, out):
 
 def text_first(disk):
     """`disk`, an installed one or a system for it, starts "Toren OS (text)" by itself from now on, and not the desktop."""
-    with open(disk, "r+b") as file, mmap.mmap(file.fileno(), 0) as data:
-        start = data.find(b"# Limine configuration\n")
-        if start < 0:
-            raise SystemExit(f"FAIL {disk}: no boot menu")
-        while start >= 0:
-            names = re.findall(rb"^/(.*)$", data[start:start + 65536], re.M)
-            new = b"default_entry: %d\n" % (names.index(b"Toren OS (text)") + 1)
-            # In the place of a comment, so that the file is as long as it was and stays where it is.
-            data[start:start + 23] = new + b"#" * (22 - len(new)) + b"\n"
-            start = data.find(b"# Limine configuration\n", start)
+    # Read and not mapped: to look at a hole through a mapping would fill it, where the disk lies in memory (/dev/shm).
+    head, window, step = b"# Limine configuration\n", 65536, 16 << 20
+    menus = 0
+    with open(disk, "r+b") as file:
+        at = 0
+        while True:
+            file.seek(at)
+            data = file.read(step + window)
+            start = data.find(head)
+            while 0 <= start < step:
+                names = re.findall(rb"^/(.*)$", data[start:start + window], re.M)
+                new = b"default_entry: %d\n" % (names.index(b"Toren OS (text)") + 1)
+                # In the place of a comment, so that the file is as long as it was and stays where it is.
+                file.seek(at + start)
+                file.write(new + b"#" * (len(head) - len(new) - 1) + b"\n")
+                menus += 1
+                start = data.find(head, start + 1)
+            if len(data) <= step:
+                break
+            at += step
+    if not menus:
+        raise SystemExit(f"FAIL {disk}: no boot menu")
 
 
 def install(pc, has_apps, size="", disk=None):

@@ -286,7 +286,7 @@ impl Canvas<'_> {
         let t = view.texts;
         let (title, width, height, keys) = match login.shown {
             Shown::Dots(_) => (t.password, 360, 40, t.to_words),
-            Shown::Words(_) => (t.words, 600, 108, t.to_password),
+            Shown::Words(_) => (t.words, 600, 108, t.to_first),
         };
         self.centred(font, s.px(222), title, TEXT);
         let (w, h) = (s.px(width), s.px(height));
@@ -430,14 +430,14 @@ mod tests {
                 }
                 let T {
                     to_words,
-                    to_password,
+                    to_first,
                     skip,
                     show_text,
                     ..
                 } = texts;
                 for text in [
                     to_words,
-                    to_password,
+                    to_first,
                     skip,
                     show_text,
                     texts.wrong,
