@@ -290,7 +290,7 @@ before this has none until its user makes one with the app Disks ("Disks in the 
 **Two images** (`make esp-image`) are what the installer writes: the selector (FAT32, 36 MiB), built into it, and the system (FAT32; the
 slot's last MiB is kept for the manifest of step 3). `tools/slot_image.py` makes the system's image 109 MiB, which both slot sizes have room for,
 as long as the system fits in that. A larger system gets one of 255 MiB, with a warning in the build, and a disk with small slots then refuses it
-before it asks for the code: nothing is written, and its version goes on working. Its way out is a new installation, which erases Toren and its files. A disk whose conversion was cut off is told to finish that first, with the earlier stick.
+before it asks for the code: nothing is written, and its version goes on working. Its way out is a new installation, which erases Toren and its files. A disk whose conversion was cut off is told to finish that first, with the earlier version on a stick.
 `make iso LARGE_SLOT=1` tries that today. Toren still never writes into a FAT:
 an image is written whole, except the selector's two files of one sector each, whose places the locator gives.
 `tools/system_size.py` stops the build when the system does not fit its image, and warns from 90 % (DOS-277).
@@ -370,8 +370,8 @@ layout of the running boot are used, and the screen says so before the code.
 
 **Tests:** `install-plain` goes on with an update into the free slot (nothing else may change but the menu), starts the version it had, then the new
 one, and waits until that has become the usual one. `install-nvme` turns the disk into one from before the slots, with a
-setting of its own, and converts it (a system for large slots must be refused before and after that, and a system with one wrong byte before, with nothing written); `install-virtio` the same after a conversion that was cut off while the table was written (there a system for large slots is refused with the advice to finish the conversion with the
-stick that it was begun with, since the files are still there). Both then
+setting of its own, and converts it (a system for large slots must be refused before and after that, and a system with one wrong byte before, with nothing written); `install-virtio` the same after a conversion that was cut off while the table was written (there a system for large slots is refused with the advice to finish the conversion from a stick
+with the earlier version, since the files are still there). Both then
 start from the disk and read the file from before, and the Toren partition and its entry must be unchanged. `install-ahci` goes on with a wrong code and
 with a TFS of an unknown version, `update-refused` has a
 disk with Windows: nothing may be written. Host tests cut the table's conversion at every write. Not tried on real hardware.

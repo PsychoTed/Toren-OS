@@ -159,8 +159,9 @@ fn old_settings(block: Handle) -> Result<Option<Settings>, &'static str> {
 }
 
 const FINISH_FIRST: &str = "the new system is too large for this disk's system partitions, and an \
-                            earlier update of this disk was cut off. Finish that one with the \
-                            stick that it was begun with: your files are still there";
+                            earlier update of this disk was cut off. Your files are still there. \
+                            To finish that update, write the earlier version of Toren to a stick \
+                            again, and start the update from it";
 
 /// How the new system gets onto the disk.
 enum Plan {

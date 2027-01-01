@@ -669,7 +669,7 @@ update_check() {
     if [[ "$name" = install-virtio ]]; then
         python3 -I tests/gpt_disk.py cut "$disk" || { echo "cut"; return; }
         # A system for large slots must not send its user to a new installation: the files are still there.
-        update_refuses update_large "Finish that one with the stick that it was begun with" cut || return
+        update_refuses update_large "write the earlier version of Toren to a stick" cut || return
     fi
     if [[ "$name" = install-nvme ]]; then
         update_refuses update_damaged "the system on the stick is damaged" before &&
