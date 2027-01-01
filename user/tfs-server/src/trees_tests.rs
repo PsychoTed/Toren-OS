@@ -6,8 +6,8 @@ use super::*;
 use crate::files::told::Counts;
 use crate::files::{Disk, Service as Channel};
 use crate::protocol::{
-    COUNTS, ERR_BUSY, ERR_DENIED, ERR_GRANTS_FULL, ERR_LOST, ERR_MALFORMED, ERR_REVOKED, GRANT,
-    KIND_FILE, MAP_IF_WRITTEN, MAP_OR_COPY, PICKED, PICKED_FILE, RIGHT_READ, RIGHT_WRITE,
+    COUNTS, ERR_BUSY, ERR_DENIED, ERR_GRANTS_FULL, ERR_LOST, ERR_MALFORMED, ERR_REVOKED, FAILURE,
+    GRANT, KIND_FILE, MAP_IF_WRITTEN, MAP_OR_COPY, PICKED, PICKED_FILE, RIGHT_READ, RIGHT_WRITE,
     SHARED_BYTES, TREE_ADD_NAME, TREE_CLOSE_DOOR, TREE_COUNTS, TREE_CREATE, TREE_CREATE_LINK,
     TREE_DOOR, TREE_DOOR_FILE, TREE_HOLD, TREE_IN_USE, TREE_LIST, TREE_LOOKUP, TREE_MAKE_ROOM,
     TREE_MAP, TREE_MODIFIED, TREE_PAGES, TREE_PERMISSIONS, TREE_PICKS, TREE_READ, TREE_READ_SHARED,
@@ -3731,6 +3731,13 @@ fn an_app_finds_what_it_read_the_last_time() {
     assert!(look(0, b"f"));
     assert_eq!(seen.kept(), 3);
     close(0);
+    assert_eq!(seen.kept(), 2);
+    // Whoever starts it makes its folder each time, and that it is there drops nothing.
+    let make = |path| {
+        let service = &mut shared.borrow_mut().0;
+        service.handle(Access::General, MKDIR, path, &mut [0; 8], 7)
+    };
+    assert_eq!(make(b"/linux/one").0, FAILURE);
     assert_eq!(seen.kept(), 2);
     assert_eq!(start(3, b"one", 1), Ok(root));
     assert!(!look(3, b"f"));
