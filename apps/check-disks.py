@@ -370,7 +370,7 @@ def trouble(iso, out, pictures):
         pc.open(APP)
         pc.home()
         pc.guard(b"at the start", count=3)
-        pc.says("virtio-blk, Partitions: 2")
+        pc.says("virtio-blk, Partitions: 3")
         text = subprocess.run(["sgdisk", "-v", disks.own], capture_output=True, text=True).stdout
         if "No problems found" not in text:
             raise SystemExit(f"FAIL {text}")
