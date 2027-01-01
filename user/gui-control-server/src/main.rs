@@ -1022,6 +1022,13 @@ mod target {
                         }
                     }
                 }
+                // An installer that is done can have put a shortcut on the desktop, which the list says.
+                if let Some(managed) = pixels.managed.as_deref_mut()
+                    && managed.started.take_installs()
+                    && let Some(installed) = installed.as_mut()
+                {
+                    installed.look()?;
+                }
                 // Something with a program in Files. Nothing is started or asked behind the secure attention view.
                 let mut started = None;
                 if let Some(wanted) = compositor.picker().take_wanted()
@@ -1822,15 +1829,7 @@ mod target {
                             && let Some(managed) = pixels.managed.as_deref()
                             && let Some(apps) = managed.menu.as_ref().map(|menu| menu.apps)
                         {
-                            let desk = (0..slots.len()).find(|&slot| {
-                                managed.layout.is_desk(slot) && slots[slot].is_some()
-                            });
-                            let made = desk.ok_or(Error::WouldBlock).and_then(|desk| {
-                                let (name, memory) = super::shortcut::make(program, apps)?;
-                                compositor
-                                    .give_shortcut(desk as u64, name.as_str(), memory)
-                                    .map_err(|_| Error::WouldBlock)
-                            });
+                            let made = put_shortcut(managed, slots, compositor, program, apps);
                             if made.is_err() {
                                 pixels.notify("shortcut-not-made", program.name(apps), true)?;
                             }
@@ -2282,6 +2281,14 @@ mod target {
                                 installed.waiting_pins(),
                                 !trusted.get(),
                             )?;
+                            // With its picture, which the shortcut keeps, and when there is a desktop to put it on.
+                            if apps.without_icon().is_none()
+                                && let Some(app) = apps.for_desktop()
+                                && let Some(managed) = pixels.managed.as_deref()
+                                && desk_slot(managed, slots).is_some()
+                            {
+                                installed.put_on_desktop(AppId::new(apps.id(app)))?;
+                            }
                             if let Some((Step::Lists, path)) = compositor.picker().opening() {
                                 let own = super::apps::opener(path);
                                 let next = match own {
@@ -2315,6 +2322,19 @@ mod target {
                                 }
                                 // The next pass goes on with it.
                                 notification.signal(INPUT_READY)?;
+                            }
+                        }
+                        Some(InstalledDone::OnDesktop(id)) => {
+                            if let Some(managed) = pixels.managed.as_deref()
+                                && let Some(apps) = managed.menu.as_ref().map(|menu| menu.apps)
+                                && let Some(app) = apps.exactly(id.as_str())
+                            {
+                                let program = Program::Installed(app);
+                                let made = put_shortcut(managed, slots, compositor, program, apps);
+                                if made.is_err() {
+                                    let name = program.name(apps);
+                                    pixels.notify("shortcut-not-made", name, !trusted.get())?;
+                                }
                             }
                         }
                         Some(InstalledDone::Forgotten) => {}
@@ -2668,6 +2688,26 @@ mod target {
     /// Whether one of Toren's own apps is to start without the internet. Without the worker nobody can say so, or change it.
     fn is_without_internet(installed: Option<&InstalledWorker>, app: u32) -> bool {
         installed.is_some_and(|installed| installed.own.is_without_internet(app as usize))
+    }
+
+    /// The window that the desktop's icons are in.
+    fn desk_slot(managed: &Managed, slots: &Connections) -> Option<usize> {
+        (0..slots.len()).find(|&slot| managed.layout.is_desk(slot) && slots[slot].is_some())
+    }
+
+    /// Have the desktop put a shortcut to this program there.
+    fn put_shortcut(
+        managed: &Managed,
+        slots: &Connections,
+        compositor: &mut Compositor<OwnedHandle>,
+        program: Program,
+        apps: &super::installed::List,
+    ) -> Result<(), Error> {
+        let desk = desk_slot(managed, slots).ok_or(Error::WouldBlock)?;
+        let (name, memory) = super::shortcut::make(program, apps)?;
+        compositor
+            .give_shortcut(desk as u64, name.as_str(), memory)
+            .map_err(|_| Error::WouldBlock)
     }
 
     /// What a click on the program in the menu does.
