@@ -279,7 +279,7 @@ it sees in the first page of the registers by writing to `0x80` of the real conf
 Both are registers of Broadcom's own, not of the PCI standard's.
 
 `pci_config_write(device, offset, value)` lets `vm-host` pass these two on, and nothing else. The kernel checks all of it itself: the card is
-one of those that `brcmfmac` drives and that there is firmware for (`is_broadcom_wifi`), it is the caller's, `0x80` gets a multiple of 4 KiB and `0x98` gets 1.
+one of those that `brcmfmac` drives and that there is firmware for (the guest's list says which, ADR-0071), it is the caller's, `0x80` gets a multiple of 4 KiB and `0x98` gets 1.
 
 **What it adds for a guest that has been taken over:** all of the card's inside, where before it saw a part. There it can reach:
 

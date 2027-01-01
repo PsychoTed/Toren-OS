@@ -149,6 +149,8 @@ pub struct Function {
     owner: u64,
     /// The last driver start result, for `hwinfo`.
     note: Option<DriverNote>,
+    /// The kind of guest that has a driver for it, says `driver-list` ([`find_guests`]).
+    guest: Option<DriverClass>,
 }
 
 impl Function {
@@ -583,6 +585,7 @@ fn scan_with<R: FnMut(u8, u8, usize) -> u32>(
                     assigned: false,
                     returning_usb_ports: false,
                     note: None,
+                    guest: None,
                     root: None,
                     owner: 0,
                 });
@@ -2080,6 +2083,8 @@ pub fn init(trace: bool) {
     if trace {
         crate::println!("PCI trace: enumeration done functions={} complete={complete}", found.len());
     }
+    #[cfg(target_arch = "x86_64")]
+    find_guests(&mut found);
     for function in &mut found {
         if trace {
             crate::println!("PCI trace: BAR probe {:04x}:{:02x}:{:02x}.{} class={:06x}",
@@ -2232,6 +2237,7 @@ pub(super) fn add_fixed(fixed: Fixed) -> Option<()> {
         assigned: false,
         returning_usb_ports: false,
         note: None,
+        guest: None,
         root: None,
         owner: 0,
     });
@@ -2321,38 +2327,61 @@ fn driver_class(function: &Function) -> Option<DriverClass> {
         Some(DriverClass::LpssI2c)
     } else {
         #[cfg(target_arch = "x86_64")]
-        if function.class >> 8 == 0x0200 || is_known_wifi(function) {
-            return Some(DriverClass::Lent);
+        match function.guest {
+            Some(DriverClass::Sound) if !can_stop_sound(function) => None,
+            Some(DriverClass::Graphics) if !is_second_graphics(function, has_picture(function)) => None,
+            guest => guest,
         }
-        #[cfg(target_arch = "x86_64")]
-        if is_built_in_sound(function) {
-            return Some(DriverClass::Sound);
-        }
-        #[cfg(target_arch = "x86_64")]
-        if is_second_graphics(function, has_picture(function)) {
-            return Some(DriverClass::Graphics);
-        }
+        #[cfg(not(target_arch = "x86_64"))]
         None
     }
 }
 
-/// A Wi-Fi card of a maker whose drivers the driver VM has (tools/driver-vm/wifi-pci.config): Intel, Realtek, MediaTek, Atheros, and
-/// some of Broadcom's. For another a guest would start in vain.
+/// The kinds of cards that a guest can have, and what `driver-list` calls their guests.
 #[cfg(target_arch = "x86_64")]
-fn is_known_wifi(function: &Function) -> bool {
-    function.class >> 8 == 0x0280 && (matches!(function.vendor, 0x8086 | 0x10ec | 0x14c3 | 0x168c) || is_broadcom_wifi(function))
+fn guest_for(class: u32) -> Option<(DriverClass, &'static str)> {
+    match class >> 8 {
+        0x0200 | 0x0280 => Some((DriverClass::Lent, "network")),
+        0x0401 | 0x0403 => Some((DriverClass::Sound, "sound")),
+        0x0300 | 0x0302 => Some((DriverClass::Graphics, "graphics")),
+        _ => None,
+    }
 }
 
-/// Broadcom's Wi-Fi cards that Linux's `brcmfmac` drives and that there is firmware for: BCM4350, 43602, 4366, 43567, 43570, 4358, 4356,
-/// 4371 and 54591.
+/// Which cards has a guest a driver for? The boot module `driver-list` says it, which is made from the tables of the guests' own Linux
+/// (tools/driver-vm/device-list.py): the kernel has no list of its own, only what it has to know to lend a card safely ([`driver_class`]).
+/// Without a list that can be read no card goes to a guest.
+#[cfg(target_arch = "x86_64")]
+fn find_guests(found: &mut [Function]) {
+    let file = |name| crate::limine::modules().iter().find(move |module| module.name == name);
+    if file("vm-host").is_none() {
+        return;
+    }
+    let list = file("driver-list")
+        .and_then(|module| core::str::from_utf8(module.bytes()).ok())
+        .filter(|list| toren_drivers::is_list(list));
+    let Some(list) = list else {
+        crate::println!("PCI: driver-list is missing or damaged, so no virtual machine gets a card");
+        return;
+    };
+    for function in found {
+        let Some((guest, name)) = guest_for(function.class) else { continue };
+        let card = read_ecam(function.config, 0x2c);
+        let device = toren_drivers::Device {
+            vendor: function.vendor,
+            product: function.product,
+            subvendor: card as u16,
+            subproduct: (card >> 16) as u16,
+            class: function.class,
+        };
+        function.guest = toren_drivers::driver(list, name, &device).map(|_| guest);
+    }
+}
+
+/// Broadcom's Wi-Fi cards that `brcmfmac` drives.
 #[cfg(target_arch = "x86_64")]
 fn is_broadcom_wifi(function: &Function) -> bool {
-    function.class >> 8 == 0x0280
-        && function.vendor == 0x14e4
-        && matches!(
-            function.product,
-            0x43a3 | 0x43ba..=0x43bc | 0xaa52 | 0x43c3..=0x43c5 | 0x43d3 | 0x43d9 | 0xaa31 | 0x43e9 | 0x43ec | 0x440d | 0x4417
-        )
+    function.class >> 8 == 0x0280 && function.vendor == 0x14e4 && function.guest == Some(DriverClass::Lent)
 }
 
 /// What the driver of such a card writes to its real configuration (ADR-0067): which 4 KiB of the card's inside the first page of its
@@ -2366,29 +2395,26 @@ fn broadcom_may_write(offset: u64, value: u32) -> bool {
     }
 }
 
-/// The HD Audio controller of the chipset. It can also say 0x0401, when it has a signal processor. Sound over HDMI is left out,
-/// because Linux needs the graphics driver for it: that is device 3 on Intel. AMD's are those whose switch for the caches
-/// Linux's driver knows ([`stop_sound`]).
+/// Can Toren stop this sound controller itself before anybody else gets its memory ([`stop_sound`])? It knows how for Intel's, except
+/// device 3, which is sound over HDMI and needs the graphics driver, and for those of AMD's whose switch for the caches Linux's driver
+/// knows. This is a limit of safety, whatever `driver-list` says.
 #[cfg(target_arch = "x86_64")]
-fn is_built_in_sound(function: &Function) -> bool {
-    matches!(function.class >> 8, 0x0403 | 0x0401)
-        && match function.vendor {
-            0x8086 => function.device != 3,
-            0x1022 => matches!(function.product, 0x780d | 0x157a | 0x1457 | 0x1487 | 0x15e3),
-            _ => false,
-        }
+fn can_stop_sound(function: &Function) -> bool {
+    match function.vendor {
+        0x8086 => function.device != 3,
+        0x1022 => matches!(function.product, 0x780d | 0x157a | 0x1457 | 0x1487 | 0x15e3),
+        _ => false,
+    }
 }
 
-/// NVIDIA's cards from Turing (GTX 16, RTX 20) to Ada (RTX 40), which run the firmware that the guest's driver needs. Those after them
-/// show their configuration in another place ([`kept_registers`]). Never the card with the firmware's picture, which Toren draws in, and
-/// none when nobody knows where that is.
+/// A graphics card that can go to a guest safely, whatever `driver-list` says. Never the card with the firmware's picture, which Toren
+/// draws in, and none when nobody knows where that is.
+///
+/// Up to Ada (RTX 40): these show their configuration at 0x88000 in their registers, which no guest may map ([`kept_registers`]). On those
+/// after them it is in another place. To let them in, find out where from their driver, and keep those pages too.
 #[cfg(target_arch = "x86_64")]
 fn is_second_graphics(function: &Function, has_picture: bool) -> bool {
-    matches!(function.class >> 8, 0x0300 | 0x0302)
-        && function.vendor == 0x10de
-        && matches!(function.product, 0x1e00..=0x2aff)
-        && !has_picture
-        && crate::display::firmware_picture().is_some()
+    function.vendor == 0x10de && function.product <= 0x2aff && !has_picture && crate::display::firmware_picture().is_some()
 }
 
 /// Registers in a BAR that no guest maps: `vm-host` answers there, as for the table of MSI-X. NVIDIA's cards show their real configuration
@@ -5819,14 +5845,12 @@ fn test_broadcom_writes() -> bool {
     #[cfg(all(feature = "hypervisor", target_arch = "x86_64"))]
     {
         let Some(real) = FUNCTIONS.lock().first().copied() else { return false };
-        let card = |vendor, product, class| is_broadcom_wifi(&Function { vendor, product, class, ..real });
-        let cards = card(0x14e4, 0x43ba, 0x028000)
-            && !card(0x14e4, 0x43ba, 0x020000)
-            && !card(0x8086, 0x43ba, 0x028000)
-            // The BCM4360 and BCM43142, which `brcmfmac` does not drive, and a wired card.
-            && !card(0x14e4, 0x43a0, 0x028000)
-            && !card(0x14e4, 0x4365, 0x028000)
-            && !card(0x14e4, 0x1682, 0x020000);
+        let card = |vendor, class, guest| is_broadcom_wifi(&Function { vendor, product: 0x43ba, class, guest, ..real });
+        let cards = card(0x14e4, 0x028000, Some(DriverClass::Lent))
+            && !card(0x14e4, 0x020000, Some(DriverClass::Lent))
+            && !card(0x8086, 0x028000, Some(DriverClass::Lent))
+            // One that no guest has a driver for.
+            && !card(0x14e4, 0x028000, None);
         let mut allowed = 0;
         for offset in 0..0x1004 {
             for value in [0, 1, 2, 0x800, 0x1801_1000, 0x1801_1004, u32::MAX] {
@@ -5850,23 +5874,29 @@ fn test_second_graphics() -> bool {
     #[cfg(all(feature = "hypervisor", target_arch = "x86_64"))]
     {
         let Some(real) = FUNCTIONS.lock().first().copied() else { return false };
-        let card = |vendor, product, class| Function { vendor, product, class, bars: [None; 6], ..real };
+        let card = |vendor, product, class| Function {
+            vendor, product, class, guest: guest_for(class).map(|(guest, _)| guest), bars: [None; 6], ..real
+        };
         let known = crate::display::firmware_picture().is_some();
-        let lent = |vendor, product, class, picture| is_second_graphics(&card(vendor, product, class), picture);
+        let lent = |vendor, product, class, picture| guest_for(class).is_some_and(|(guest, _)| guest == DriverClass::Graphics)
+            && is_second_graphics(&card(vendor, product, class), picture);
         // An RTX 2060, as a card with and without connectors.
         let cards = lent(0x10de, 0x1f11, 0x030000, false) == known
             && lent(0x10de, 0x1f11, 0x030200, false) == known
             // Toren's picture is on it.
             && !lent(0x10de, 0x1f11, 0x030000, true)
-            // Its sound, a GTX 1050, an RTX 50, and Intel's.
+            // Its sound, an RTX 50, and Intel's.
             && !lent(0x10de, 0x10f9, 0x040300, false)
-            && !lent(0x10de, 0x1c8d, 0x030000, false)
             && !lent(0x10de, 0x2c02, 0x030000, false)
             && !lent(0x8086, 0x3e9b, 0x030000, false);
         let rtx = card(0x10de, 0x1f11, 0x030000);
         let kept = kept_registers(&rtx, 0) == known.then_some(0x8_8000..0x8_c000)
             && kept_registers(&rtx, 1).is_none()
-            && kept_registers(&card(0x8086, 0x10c9, 0x020000), 0).is_none();
+            && kept_registers(&card(0x8086, 0x10c9, 0x020000), 0).is_none()
+            // No guest has a driver for it, and a sound controller that Toren cannot stop.
+            && driver_class(&Function { guest: None, ..rtx }).is_none()
+            && driver_class(&card(0x8086, 0xa171, 0x040300)).is_none() == (real.device == 3)
+            && driver_class(&card(0x1022, 0x7445, 0x040100)).is_none();
         let allowed = (0..0x1004).flat_map(|offset| [0, 1, u32::MAX].map(|value| (offset, value)))
             .filter(|&(offset, value)| graphics_may_write(offset, value));
         cards && kept && allowed.eq([(0x704, 0)])

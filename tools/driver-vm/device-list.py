@@ -4,7 +4,7 @@
 leaves in BUILD, into devices/KIND.txt. KIND is network, sound or graphics. Nobody writes these lists: a new Linux or another choice of
 drivers brings its own. devices/rules.txt has the few exceptions. With --check nothing is written, and another list is an error.
 
-A line `driver NAME`, then its devices: VENDOR:PRODUCT, perhaps /SUBVENDOR:SUBPRODUCT, perhaps @CLASS (one to three bytes). All numbers are
+`guest KIND`, a line `driver NAME`, then its devices: VENDOR:PRODUCT, perhaps /SUBVENDOR:SUBPRODUCT, perhaps @CLASS (one to three bytes). All numbers are
 hexadecimal, `*` is any, and a product can be a range. user/toren-drivers reads them."""
 
 import re
@@ -95,7 +95,7 @@ def main():
     if len(arguments) != 2 or arguments[0] not in FOLDERS:
         sys.exit(__doc__)
     kind, build = arguments[0], Path(arguments[1])
-    lines = [f"# The PCI devices of the {kind} guest. Made by tools/driver-vm/device-list.py, not by hand."]
+    lines = [f"# The PCI devices of the {kind} guest. Made by tools/driver-vm/device-list.py, not by hand.", f"guest {kind}"]
     for driver, entries in sorted(devices(kind, build).items()):
         lines += [f"driver {driver}", *sorted(entries)]
     text, path = "\n".join(lines) + "\n", HERE / f"{kind}.txt"
@@ -103,7 +103,7 @@ def main():
         path.write_text(text)
     elif not path.exists() or path.read_text() != text:
         sys.exit(f"device-list.py: devices/{kind}.txt is not what this Linux says. Run: tools/driver-vm/device-list.py {kind} {build}")
-    print(f"{path.name}: {len(lines) - 1} lines")
+    print(f"{path.name}: {len(lines) - 2} lines")
 
 
 main()

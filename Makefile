@@ -162,6 +162,7 @@ INSTALLED_SYSTEM := build/system.image
 # The kernel and the programs as they go on a disk or an ISO, without symbols, and the symbols of
 # each build (docs/TESTING.md, "Crash logs").
 PACKED := build/packed
+DRIVER_LISTS := $(patsubst %,tools/driver-vm/devices/%.txt,network sound graphics)
 # The files of a system slot, before they are an image.
 SLOT := build/slot
 SYMBOLS := build/symbols/$(or $(TOREN_COMMIT),unknown)
@@ -245,6 +246,8 @@ esp-image: kernel user driver-vm-guest x-server $(ISO_LIMINE) $(if $(SECURE_BOOT
 		$(foreach p,$(USER_PROGRAMS),user/$p/target/$(USER_TARGET)/release/$p) \
 		$(foreach p,$(USER_WORKSPACE_PROGRAMS),$(call user_program,$p)) \
 		$(foreach p,$(APP_PROGRAMS) $(APP_SERVICES),$(call app_program,$p))
+	# Which cards the guests have drivers for (ADR-0071).
+	cat $(DRIVER_LISTS) > $(PACKED)/user/driver-list
 	cp $(PACKED)/kernel $(SLOT)/boot/kernel
 	cp $(PACKED)/user/* $(SLOT)/boot/user/
 	cp $(FONT_REGULAR) $(SLOT)/boot/user/font-regular.ttf
