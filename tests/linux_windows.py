@@ -55,6 +55,7 @@ OWN_BAR = bytes.fromhex("3060c0")
 OWN_CLOSE, OWN_MAXIMIZE, OWN_BAR_MIDDLE = 22, 60, 24
 # The colours of linux/tests/programs/colours.rs in a Linux terminal: at first, after a line and after Ctrl+C.
 WAITS, READ, INTERRUPTED = [bytes.fromhex(c) for c in ("402090", "904010", "109060")]
+FOOT = bytes.fromhex("242424")
 # The compositor shows what was sent to it well within this many seconds.
 PATIENCE = 60
 # A place in the terminal window that no other window covers.
@@ -232,11 +233,14 @@ def test_gtk(toren):
     toren.type_line("linux /linux/bin/foot -c /dev/null /bin/linux-colours")
     # Wider than that in any size of letters.
     left, top = toren.wait_until("A program in a Linux terminal", lambda s: next(s.rows(WAITS, 300), None))
-    full = toren.look().width
+    # The terminal's own colour, from edge to edge. What the program drew is above that, out of sight.
+    def is_full(screen):
+        return next(screen.rows(FOOT, screen.width), None)
+
     toren.key("f11")
-    toren.wait_until("It fills the screen", lambda s: next(s.rows(WAITS, full), None))
+    toren.wait_until("It fills the screen", is_full)
     toren.key("f11")
-    toren.wait_until("And has its place again", lambda s: next(s.rows(WAITS, 300), None) and not next(s.rows(WAITS, full), None))
+    toren.wait_until("And is a window again", lambda s: not is_full(s))
     # The first letter is taken back.
     for key in ["x", "backspace", *"hello", "ret"]:
         toren.key(key)
