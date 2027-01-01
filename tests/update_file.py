@@ -64,11 +64,17 @@ class Files:
         run("mmd", "-i", small_image, "::/boot", "::/boot/limine")
         run("mcopy", "-i", small_image, "build/limine-disk.conf", "::/boot/limine/limine.conf")
         small = self.signed("small", small_image, "0.99.0")
+        # An image that needs the slot's last MiB too.
+        large_image = out / "large.img"
+        run("mformat", "-C", "-i", large_image, "-T", 256 * MIB // 512, "-h", "64", "-s", "32", "-F", "::")
+        run("mmd", "-i", large_image, "::/boot", "::/boot/limine")
+        run("mcopy", "-i", large_image, "build/limine-disk.conf", "::/boot/limine/limine.conf")
         other = self.signed("other-key", small_image, "0.99.0", key=other_key)
         self.files = {
             "whole": whole,
             "small": small,
             "other-key": other,
+            "large": self.signed("large", large_image, "0.99.0"),
             "older": self.signed("older", small_image, "0.0.1"),
             "cut": whole[: len(whole) - 3 * MIB],
         }
@@ -280,6 +286,7 @@ def main():
             pc.refuse(stick, rb"the file is not signed with a key")
         pc.refuse("older", rb"the file has an older version")
         pc.wait(rb"the lowest security version for updates is now 1", 0, 120)
+        pc.refuse("large", rb"the new system is too large for this disk's system partitions")
         pc.refuse("cut", rb"the file is damaged or cut off")
         pc.plug("small")
         pc.refuse("whole", rb"more than one file named toren\.update")

@@ -5,7 +5,7 @@
 The installer carries the whole system (user/installer), so it grows with every program. Two limits:
 
 * the kernel starts no program image above IMAGE_MAX (`MAX_IMAGE_PAGES` in kernel/src/process.rs);
-* the system image has to fit in a system slot (`make esp-image` makes it as large as the smallest).
+* the system has to fit in the image for a system slot (`tools/slot_image.py` chooses between two sizes).
 
 Above a limit the build stops here, instead of making an installer that cannot start. From 90 % it
 warns. Usage: system_size.py <system image> <sparse system image> <installer>
@@ -65,7 +65,7 @@ def main():
         "the system in its slot",
         os.path.getsize(sparse),
         os.path.getsize(image),
-        "It has to fit in a system slot: see docs/INSTALLER.md.",
+        "Above that, tools/slot_image.py makes it for large slots only, or stops: see docs/INSTALLER.md, \"Two system slots\".",
     )
 
 
