@@ -176,6 +176,15 @@ impl Socket {
         answer.map(|(length, _)| length)
     }
 
+    /// The next bytes that came, to the start of `bytes`, and how many. `buffer` has room for the answer: for programs with a
+    /// heap, as it takes fewer calls than [`Socket::ask`].
+    pub fn receive(&self, bytes: &mut [u8], buffer: &mut [u8]) -> Result<usize, u32> {
+        let most = bytes.len().min(buffer.len().saturating_sub(HEADER_SIZE)) as u32;
+        let request = (np::PROTOCOL, np::VERSION, np::RECEIVE);
+        let service = Endpoint(self.0.handle());
+        call(service, request, &most.to_le_bytes(), bytes, buffer)
+    }
+
     /// All of `data` that there is room for, with how much that was.
     pub fn send(&self, data: &[u8]) -> Result<usize, u32> {
         let mut taken = [0; 4];

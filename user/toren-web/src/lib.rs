@@ -13,6 +13,7 @@ pub use response::{Response, Server, get, get_moved};
 use alloc::boxed::Box;
 use alloc::vec;
 use alloc::vec::Vec;
+use libtoren::wire::{HEADER_SIZE, MAX_MESSAGE};
 use libtoren::{
     Deadline, Endpoint, Notification, OwnedHandle, clock_get, flags, rights, unix_time_ns,
 };
@@ -24,6 +25,10 @@ use toren_tls::{Connection, Error as Tls};
 /// How long a server may say nothing.
 const SILENCE_NS: u64 = 30 * SECOND;
 const NEWS: u64 = 1;
+/// After so many bytes it is a large file, and what comes is left to gather for a moment before it is fetched: waking up for every
+/// packet costs more than the packet (DOS-365). The network service has room for 128 KiB, and at 100 Mbit/s this is 25 KiB.
+const LARGE: usize = 256 * 1024;
+const GATHER_NS: u64 = 2_000_000;
 
 #[cfg(feature = "test-authority")]
 const TRUSTED: &[&[u8]] = &[include_bytes!(
@@ -36,7 +41,13 @@ const TRUSTED: &[&[u8]] = &[];
 pub struct Stream {
     socket: Socket,
     news: OwnedHandle,
+    /// Nobody rings it.
+    pause: OwnedHandle,
     tls: Option<Box<Connection>>,
+    /// Bytes that came since the last were sent.
+    came: usize,
+    /// The last answer had everything that there was.
+    is_empty: bool,
 }
 
 fn code(error: Tls) -> u32 {
@@ -70,11 +81,20 @@ impl Stream {
         socket.ask(np::WATCH, &NEWS.to_le_bytes(), Some(bell), &mut [])?;
         let remote = np::encode_remote(address, page.port);
         socket.ask(np::CONNECT, &remote, None, &mut [])?;
-        Ok(Self { socket, news, tls })
+        let pause = Notification::create().map_err(|_| BROKEN)?;
+        Ok(Self {
+            socket,
+            news,
+            pause,
+            tls,
+            came: 0,
+            is_empty: true,
+        })
     }
 
     /// Sends all of `data`. An encrypted connection first waits until the server has proved its name.
     pub fn send(&mut self, data: &[u8]) -> Result<(), u32> {
+        self.came = 0;
         let Some(tls) = &mut self.tls else {
             return self.send_plain(data);
         };
@@ -140,12 +160,16 @@ impl Stream {
         Ok(())
     }
 
-    fn receive_plain(&self) -> Result<Vec<u8>, u32> {
-        let mut bytes = vec![0; toren_net::PIECE];
-        let most = (bytes.len() as u32).to_le_bytes();
-        let count = wait(&self.news, || {
-            self.socket.ask(np::RECEIVE, &most, None, &mut bytes)
-        })?;
+    fn receive_plain(&mut self) -> Result<Vec<u8>, u32> {
+        if self.is_empty && self.came >= LARGE {
+            let until = clock_get().map_err(|_| BROKEN)?.saturating_add(GATHER_NS);
+            let _ = Notification(self.pause.handle()).wait(Deadline::At(until));
+        }
+        let mut buffer = vec![0; MAX_MESSAGE];
+        let mut bytes = vec![0; MAX_MESSAGE - HEADER_SIZE];
+        let count = wait(&self.news, || self.socket.receive(&mut bytes, &mut buffer))?;
+        self.is_empty = count < bytes.len();
+        self.came = self.came.saturating_add(count);
         bytes.truncate(count);
         Ok(bytes)
     }

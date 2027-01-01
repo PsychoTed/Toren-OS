@@ -5,6 +5,7 @@
 
 use crate::loopback::{ENDS, Loopback, is_loopback};
 use crate::pages::Page;
+use crate::places::free_place;
 use crate::protocol as np;
 use crate::server::{CLIENT, answer, fail, random};
 use crate::stack::{Socket, Stack};
@@ -60,7 +61,7 @@ fn bit(id: usize) -> u64 {
 impl Doors {
     pub fn new() -> Self {
         Self {
-            doors: (0..DOORS).map(|_| None).collect(),
+            doors: Vec::with_capacity(DOORS),
             here: Loopback::new(),
             input: Box::new([0; MAX_MESSAGE]),
             output: Box::new([0; MAX_MESSAGE]),
@@ -99,14 +100,13 @@ impl Doors {
     }
 
     /// The place for a new door of the program with the badge `owner`.
-    fn free(&self, owner: u64) -> Result<usize, u32> {
+    fn free(&mut self, owner: u64) -> Result<usize, u32> {
         let doors = self.doors.iter().flatten();
         let own = doors.filter(|door| door.owner == owner).count();
         if owner != 0 && own >= PROGRAM_DOORS {
             return Err(np::ERR_BUSY);
         }
-        let free = self.doors.iter().position(Option::is_none);
-        free.ok_or(np::ERR_BUSY)
+        free_place(&mut self.doors, DOORS).ok_or(np::ERR_BUSY)
     }
 
     /// Answers `SHARE`: another door to the socket `socket` of `owner`.
@@ -231,7 +231,7 @@ impl Doors {
         now: u64,
     ) -> Result<u64, Error> {
         let mut more = 0;
-        for id in (0..DOORS).filter(|id| ready & bit(*id) != 0) {
+        for id in (0..self.doors.len()).filter(|id| ready & bit(*id) != 0) {
             for turn in 0..=TURN {
                 self.ring_here(stack.as_deref_mut());
                 let watchers = self.doors.iter().flatten();
