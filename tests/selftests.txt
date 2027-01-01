@@ -65,6 +65,7 @@ memory_accounts
 memory_reserve
 memory_steps
 notify
+notify_one
 on_demand
 on_demand_smp
 page_table_isolation

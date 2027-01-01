@@ -658,10 +658,13 @@ impl Notification {
     }
 
     /// The kernel signals (a revoked memory mapping, `mm::memobj`): OR
-    /// `bits` in and wake the waiters, as `notify_signal` does.
+    /// `bits` in and wake a waiter, as `notify_signal` does.
     pub(crate) fn raise(&self, bits: u64) {
         self.word.fetch_or(bits, Ordering::AcqRel);
-        self.waiters.lock().wake_all();
+        // After the OR, under the lock a waiter registers under: a waiter that
+        // saw 0 is in the list by now, or will see the bits. One is enough, since
+        // whoever comes first takes them all. `wait` passes a wake on that it has no use for.
+        self.waiters.lock().wake_one();
     }
 
     /// Whether any of `bits` waits to be picked up.
@@ -698,17 +701,14 @@ fn notification(t: &Table, h: u32, need: u32) -> Result<TryArc<Notification>, u6
     }
 }
 
-/// OR `bits` into the notification `h` (needs `SEND`) and wake whoever waits. Without bits it only answers whether
+/// OR `bits` into the notification `h` (needs `SEND`) and wake the one that has waited the longest. Without bits it only answers whether
 /// anybody can still wait on it: `PEER_DEAD` if not.
 pub fn signal(t: &Table, h: u32, bits: u64) -> Result<(), u64> {
     let n = notification(t, h, rights::SEND)?;
     if bits == 0 {
         return if n.receivers.load(Ordering::Acquire) == 0 { Err(code::PEER_DEAD) } else { Ok(()) };
     }
-    n.word.fetch_or(bits, Ordering::AcqRel);
-    // After the OR, under the lock a waiter registers under: a waiter that
-    // saw 0 is in the list by now, or will see the bits.
-    n.waiters.lock().wake_all();
+    n.raise(bits);
     Ok(())
 }
 
@@ -717,11 +717,15 @@ pub fn signal(t: &Table, h: u32, bits: u64) -> Result<(), u64> {
 /// can signal exists.
 pub fn wait(t: &Table, h: u32, deadline: Deadline, killed: &dyn Fn() -> bool) -> Result<u64, u64> {
     let n = notification(t, h, rights::RECEIVE)?;
+    #[cfg(feature = "selftest")]
+    let mut woken = false;
     let result = loop {
         let bits = n.word.swap(0, Ordering::AcqRel);
         if bits != 0 {
             break Ok(bits);
         }
+        #[cfg(feature = "selftest")]
+        NOTHING_LEFT.fetch_add(u64::from(core::mem::replace(&mut woken, true)), Ordering::Relaxed);
         {
             let mut w = n.waiters.lock();
             if n.word.load(Ordering::Acquire) != 0 {
@@ -737,8 +741,80 @@ pub fn wait(t: &Table, h: u32, deadline: Deadline, killed: &dyn Fn() -> bool) ->
         }
         crate::sched::block(deadline.until);
     };
-    n.waiters.lock().remove_current();
+    let mut w = n.waiters.lock();
+    w.remove_current();
+    // This thread may have been woken for bits that came after the ones it leaves with, or that it
+    // never took: whoever still waits has to hear of them.
+    if n.word.load(Ordering::Acquire) != 0 {
+        w.wake_one();
+    }
     result
+}
+
+/// How often a thread was woken in `wait` and found nothing.
+#[cfg(feature = "selftest")]
+static NOTHING_LEFT: AtomicU64 = AtomicU64::new(0);
+
+/// One signal wakes one of many waiters, and none is lost when waiters give up at the same time: some wait for ever, others for
+/// so short a time that they leave while the signal is on its way to them. Each signal has to be taken before the next one comes.
+#[cfg(feature = "selftest")]
+pub fn test_notify_one() -> bool {
+    use rights::*;
+    const PATIENT: u64 = 6;
+    const HASTY: u64 = 4;
+    const SIGNALS: u64 = 400;
+    static TAKEN: AtomicU64 = AtomicU64::new(0);
+    static STOP: AtomicU64 = AtomicU64::new(0);
+    TAKEN.store(0, Ordering::SeqCst);
+    STOP.store(0, Ordering::SeqCst);
+    let threads = crate::sched::list().len();
+    let Some(t) = Table::new().ok().and_then(|t| TryArc::new(t).ok()) else { return false };
+    let Some(n) = Notification::create() else { return false };
+    let Ok(h) = t.insert_root(Object::Notification(n), SEND | RECEIVE, 0) else { return false };
+    let mut ok = true;
+    let mut add = |hasty: bool| {
+        let t = t.clone();
+        ok &= crate::sched::spawn("notify-one", move || {
+            while STOP.load(Ordering::SeqCst) == 0 {
+                let until = if hasty { Deadline::from_ns(crate::arch::monotonic_ns() + 100_000) } else { Deadline::from_ns(u64::MAX) };
+                if wait(&t, h, until, &|| false).is_ok() {
+                    TAKEN.fetch_add(1, Ordering::SeqCst);
+                }
+            }
+        })
+        .is_ok();
+    };
+    let send = |signals: u64| {
+        (0..signals).all(|_| {
+            let want = TAKEN.load(Ordering::SeqCst) + 1;
+            let until = after_ms(2000);
+            let sent = signal(&t, h, 1).is_ok();
+            while TAKEN.load(Ordering::SeqCst) < want && !until.passed() {
+                crate::sched::yield_now();
+            }
+            sent && TAKEN.load(Ordering::SeqCst) >= want
+        })
+    };
+    (0..PATIENT).for_each(|_| add(false));
+    crate::time::sleep_ms(50);
+    let before = NOTHING_LEFT.load(Ordering::Relaxed);
+    let patient = send(SIGNALS);
+    let in_vain = NOTHING_LEFT.load(Ordering::Relaxed) - before;
+    (0..HASTY).for_each(|_| add(true));
+    let hasty = send(SIGNALS);
+    STOP.store(1, Ordering::SeqCst);
+    let until = after_ms(5000);
+    while crate::sched::list().len() > threads && !until.passed() {
+        let _ = signal(&t, h, 1);
+        crate::time::sleep_ms(1);
+    }
+    let gone = crate::sched::wait_threads(threads, 1000);
+    // With all of them woken each time it was about five for each signal.
+    let good = ok && patient && hasty && gone && in_vain < SIGNALS / 4;
+    if !good {
+        crate::test::line(format_args!("notify_one patient={patient} hasty={hasty} in_vain={in_vain} gone={gone}"));
+    }
+    good
 }
 
 /// Wait for a notification and check that signals from several cores are
