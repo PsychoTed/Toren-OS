@@ -7,9 +7,9 @@
 //! they are copied: what is under a part has to be shown again when the part changes.
 
 use super::{Client, DISPLAY, Done, Host, Kind, NO_MEMORY, NO_METHOD, NO_OBJECT, Window, fault};
-use crate::surface::{Area, Buffer, Fit, Next, Place, State, Sub, Surface, both_ends};
+use crate::surface::{Area, Buffer, Fit, Next, Place, State, Sub, Surface, both_ends, pixels};
 use crate::wire::Arguments;
-use crate::{Content, Layer, Rect};
+use crate::{Content, Layer, PIXEL, Rect};
 use alloc::rc::Rc;
 use alloc::vec::Vec;
 
@@ -239,7 +239,25 @@ impl<H: Host> Client<H> {
         let (Some((view, _)), true, true) = (root.view, is_shown, root.held.is_some()) else {
             return;
         };
-        let scale = root.scale;
+        // A program that can draw for any scale can have parts that do, and others that do not: GTK's own part of
+        // Firefox's window. Then the window has the screen's pixels, and each part finds its own.
+        let scale = if self.has_fractions {
+            self.screen.scale
+        } else {
+            root.scale
+        };
+        let (own, whole) = (root.scale, view);
+        let in_window = move |n: u32| {
+            let parts = u64::from(n).saturating_mul(scale.into());
+            let parts = parts.saturating_add(u64::from(own >> 1));
+            parts.checked_div(own.into()).unwrap_or(0) as u32
+        };
+        let view = Rect {
+            x: in_window(whole.x),
+            y: in_window(whole.y),
+            width: in_window(whole.width).max(1),
+            height: in_window(whole.height).max(1),
+        };
         let mut places = Vec::new();
         self.collect(window, [0, 0], &mut places);
         self.collect_popups(window, &mut places);
@@ -267,10 +285,6 @@ impl<H: Host> Client<H> {
                     let Some((surface, (_, fit))) = surface.and_then(|s| Some((s, s.view?))) else {
                         continue;
                     };
-                    if place.surface == window {
-                        changed.extend(&surface.damage);
-                        continue;
-                    }
                     let layer = layer_of(area, &fit);
                     let parts = surface.damage.iter();
                     changed.extend(parts.filter_map(|part| layer.shown(*part, scale, everything)));
@@ -307,7 +321,7 @@ impl<H: Host> Client<H> {
                 .filter_map(|(is_window, area, buffer, pool, fit)| {
                     let [x, y, ..] = **area;
                     // Of the window itself only the part without the program's own shadows.
-                    let part = if *is_window { view } else { fit.whole() };
+                    let part = if *is_window { whole } else { fit.whole() };
                     let picture = fit.picture(buffer, &pool.memory, part)?;
                     Some(Layer { picture, x, y })
                 });
@@ -383,10 +397,7 @@ impl<H: Host> Client<H> {
         if surface.shell.is_some() {
             return Some([0, 0, view.width as i32, view.height as i32]);
         }
-        let start = |at: i32, corner: u32| {
-            let pixels = i64::from(at).saturating_mul(scale.into());
-            clamp(pixels.saturating_sub(corner.into()))
-        };
+        let start = |at: i32, corner: u32| clamp(pixels(at, scale).saturating_sub(corner.into()));
         let size = |pixels: u32| both_ends(0, pixels, fit.scale, scale).1;
         Some([
             start(place.at[0], view.x),
@@ -418,7 +429,7 @@ fn clamp(n: i64) -> i32 {
 
 /// The part of `area` that is inside.
 fn cut(area: [i32; 4], inside: Rect) -> Option<Rect> {
-    crate::surface::clip(area, 1, inside)
+    crate::surface::clip(area, PIXEL, inside)
 }
 
 /// Only to compute with.
