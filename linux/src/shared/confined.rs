@@ -208,6 +208,7 @@ fn judge(
         | Call::Open { .. }
         | Call::OpenState { .. }
         | Call::SetOpenState { .. }
+        | Call::MoveOn { .. }
         | Call::Unlock { .. }
         | Call::FindLock { .. }
         | Call::CreatePipe { .. }
