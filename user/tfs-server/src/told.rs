@@ -65,6 +65,7 @@ impl<D: BlockDevice> Service<D> {
     pub fn tell_changes(&mut self) {
         let Some(fs) = &mut self.fs else { return };
         let noted = fs.take_noted();
+        self.trees.lists.changed(&noted);
         for tree in self.trees.list.values_mut() {
             if tree.counts.is_none() {
                 continue;
@@ -84,6 +85,7 @@ impl<D: BlockDevice> Service<D> {
 
     /// Changes were dropped, or the disk was mounted again and what was noted is lost.
     pub(super) fn begin_again(&mut self) {
+        self.trees.lists.clear();
         let mut counts = self.trees.list.values().filter(|t| t.counts.is_some());
         if counts.next().is_none() {
             return;
