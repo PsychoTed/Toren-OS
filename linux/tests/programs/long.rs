@@ -42,10 +42,12 @@ fn ended_well(pid: usize) -> bool {
 fn talk(stream: &UnixStream, side: u8) {
     for size in SIZES {
         thread::scope(|s| {
-            s.spawn(|| (&*stream).write_all(&bytes(size, side)).unwrap());
+            let writer = s.spawn(|| (&*stream).write_all(&bytes(size, side)).unwrap());
             let mut got = vec![0; size];
             (&*stream).read_exact(&mut got).unwrap();
             assert!(got == bytes(size, side ^ 1), "{size}");
+            // Until it is really gone, which the scope does not wait for: what it holds of the C library stays held in a copy.
+            writer.join().unwrap();
         });
     }
 }
