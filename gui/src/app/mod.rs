@@ -521,7 +521,7 @@ pub trait App {
         None
     }
 
-    /// What the user has copied or cut here, which the system tells the app's other windows: a path as in [`toren_gui_proto::clip`], and
+    /// What the user has copied or cut here, which the system tells the app's other windows: a path as in `toren_gui_proto::clip`, and
     /// whether it was cut. Only an app with the home may say any.
     fn clip(&self) -> Option<(String, bool)> {
         None
