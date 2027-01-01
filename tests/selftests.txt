@@ -118,6 +118,7 @@ user_preempt
 user_protect
 user_protection
 user_relro
+user_replace
 user_smp
 user_tls
 user_upcall

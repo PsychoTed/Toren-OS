@@ -302,6 +302,63 @@ fn protect_probe(last: &[u8]) -> ! {
     fail(104, b"the page could be used")
 }
 
+/// Reads the page after each time that `replace_probe` has put a new one there, and sometimes lets other programs run in between, so that
+/// its CPU leaves this one and comes back. What it reads has to be of the new page.
+extern "C" fn replace_thread(page: *const u64) -> ! {
+    for round in 1..=REPLACE_ROUNDS {
+        // Sometimes the CPU stays with this program all the time, and sometimes it does not.
+        let mut looks = 0;
+        while ROUND.load(Ordering::Acquire) < round {
+            looks += 1;
+            if round % 4 == 0 || looks % 5_000 == 0 {
+                syscall(SYS_YIELD, 0, 0, 0);
+            }
+            core::hint::spin_loop();
+        }
+        // SAFETY: the page is mapped, and the first thread waits for `DONE` before it takes it away.
+        if unsafe { page.read_volatile() } != SECRET.load(Ordering::Relaxed) ^ round {
+            fail(171, b"a CPU still had a page that was given back");
+        }
+        DONE.fetch_add(1, Ordering::Release);
+    }
+    syscall(SYS_THREAD_EXIT, 0, 0, 0);
+    fail(172, b"thread_exit returned")
+}
+
+const REPLACE_ROUNDS: u64 = 500;
+const REPLACE_THREADS: u64 = 3;
+/// What this copy of the program writes, which no other one does.
+static SECRET: AtomicU64 = AtomicU64::new(0);
+
+/// Give a page back and take a new one at the same address, many times, while other threads read there. The kernel's self-test has two
+/// of these programs run at once, so that one often gets the page that the other gave back.
+fn replace_probe() -> ! {
+    const PAGE: u64 = 4096;
+    let mut secret = [0u8; 8];
+    if syscall(SYS_RANDOM_FILL, secret.as_mut_ptr() as u64, 8, 0).0 != 0 || syscall(SYS_MEM_MAP, SHARED, (REPLACE_THREADS + 1) * PAGE, MAP_WRITE).0 != 0 {
+        fail(173, b"start");
+    }
+    SECRET.store(u64::from_le_bytes(secret), Ordering::Relaxed);
+    for thread in 1..=REPLACE_THREADS {
+        // Its stack is a page of its own.
+        if syscall(SYS_THREAD_CREATE, replace_entry as *const () as u64, SHARED + (thread + 1) * PAGE, SHARED).0 != 0 {
+            fail(174, b"thread");
+        }
+    }
+    for round in 1..=REPLACE_ROUNDS {
+        if syscall(SYS_MEM_UNMAP, SHARED, PAGE, 0) != (0, 1) || syscall(SYS_MEM_MAP, SHARED, PAGE, MAP_WRITE) != (0, 1) {
+            fail(175, b"a new page");
+        }
+        // SAFETY: mapped just now, and the others read it when they see the round.
+        unsafe { (SHARED as *mut u64).write_volatile(SECRET.load(Ordering::Relaxed) ^ round) };
+        ROUND.store(round, Ordering::Release);
+        while DONE.load(Ordering::Acquire) < round * REPLACE_THREADS {
+            syscall(SYS_YIELD, 0, 0, 0);
+        }
+    }
+    exit(0)
+}
+
 const DEMAND_ROUNDS: u64 = 20;
 const DEMAND_PAGES: u64 = 1000;
 
@@ -504,6 +561,7 @@ fn demand_probe(last: &[u8]) -> ! {
 unsafe extern "C" {
     fn thread_entry();
     fn demand_entry();
+    fn replace_entry();
     fn change_entry();
 }
 
@@ -514,6 +572,10 @@ core::arch::global_asm!(".hidden thread_entry", ".global thread_entry", "thread_
 core::arch::global_asm!(".hidden thread_entry", ".global thread_entry", "thread_entry:", "call {}", "ud2", sym other_thread);
 #[cfg(target_arch = "aarch64")]
 core::arch::global_asm!(".hidden demand_entry", ".global demand_entry", "demand_entry:", "bl {}", "udf #0", sym demand_thread);
+#[cfg(target_arch = "aarch64")]
+core::arch::global_asm!(".hidden replace_entry", ".global replace_entry", "replace_entry:", "bl {}", "udf #0", sym replace_thread);
+#[cfg(target_arch = "x86_64")]
+core::arch::global_asm!(".hidden replace_entry", ".global replace_entry", "replace_entry:", "call {}", "ud2", sym replace_thread);
 #[cfg(target_arch = "aarch64")]
 core::arch::global_asm!(".hidden change_entry", ".global change_entry", "change_entry:", "bl {}", "udf #0", sym change_thread);
 #[cfg(target_arch = "x86_64")]
@@ -899,6 +961,9 @@ extern "C" fn start(startup: *const u8) -> ! {
     }
     if let Some(last) = args.strip_prefix(b"demand ") {
         demand_probe(last);
+    }
+    if args == b"replace" {
+        replace_probe();
     }
     if let Some(last) = args.strip_prefix(b"protect ") {
         protect_probe(last);
