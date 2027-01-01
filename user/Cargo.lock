@@ -2874,6 +2874,7 @@ dependencies = [
  "sha2 0.11.3",
  "tfs",
  "toren-net",
+ "toren-settings",
  "toren-update",
  "toren-web",
  "zeroize",

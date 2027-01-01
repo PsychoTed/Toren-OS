@@ -106,7 +106,7 @@ def notice(client, path):
     the version 0.99.0 the update."""
     if path.startswith(b"/moved/"):
         client.write(b"HTTP/1.1 302 Found\r\nTransfer-Encoding: chunked\r\n"
-                     b"Location: https://10.0.2.100/files/" + path.removeprefix(b"/moved/") + b"\r\n\r\n0\r\n\r\n")
+                     b"Location: https://" + os.environ.get("TOREN_TEST_SERVER", "10.0.2.100").encode() + b"/files/" + path.removeprefix(b"/moved/") + b"\r\n\r\n0\r\n\r\n")
     else:
         name = {b"/files/latest/toren-x86_64.notice": "TOREN_TEST_NOTICE",
                 b"/files/v0.99.0/toren-x86_64.update": "TOREN_TEST_UPDATE"}[path]

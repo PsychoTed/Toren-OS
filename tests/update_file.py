@@ -32,6 +32,8 @@ SIGNATURES = {"slh-dsa-wrong": 600, "ml-dsa-wrong": 512 + 29_792 + 100}
 ESP, TFS, SLOT_A, SLOT_B = 1, 2, 3, 4
 WRITING = rb"updater: writing the new version"
 START = time.monotonic()
+# Nothing but the server of the test.
+NET = ",restrict=on,guestfwd=tcp:10.0.2.100:443-cmd:python3 -I tests/http_answer.py p256"
 TRIES = rb"the start menu offers the new version for a try"
 
 
@@ -119,7 +121,7 @@ class Files:
 class Machine:
     """One boot of the disk."""
 
-    def __init__(self, out, name, qemu, disk, files):
+    def __init__(self, out, name, qemu, disk, files, prompt=rb"toren:/>", net=NET):
         self.log, monitor = out / f"{name}.log", out / f"{name}.mon"
         say(f"boot: {name}")
         # OVMF keeps its boot order in this file; without it the disk is always found.
@@ -130,13 +132,16 @@ class Machine:
             "-device", "qemu-xhci,id=xhci,p2=8,p3=8", "-device", "usb-kbd,bus=xhci.0,port=1",
             "-drive", f"if=none,id=disk,format=raw,file={disk}", "-device", "pcie-root-port,id=disk-port",
             "-device", "virtio-blk-pci,bus=disk-port,drive=disk,disable-legacy=on,disable-modern=off",
-            "-netdev", "user,id=net0,restrict=on,guestfwd=tcp:10.0.2.100:443-cmd:python3 -I tests/http_answer.py p256",
+            "-netdev", f"user,id=net0{net}",
             "-device", "usb-net,netdev=net0,bus=xhci.0,port=2",
         ])
         try:
-            self.wait(rb"toren:/>", 0, 150)
-            self.files_on_disk(first=name == "refused")
-            self.keyboard(0)
+            if files:
+                self.wait(prompt, 0, 150)
+                self.files_on_disk(first=name == "refused")
+                self.keyboard(0)
+            else:
+                self.wait(prompt, 0, 150)
             self.monitor = socket.socket(socket.AF_UNIX)
             self.monitor.settimeout(3)
             self.monitor.connect(str(monitor))

@@ -167,12 +167,12 @@ updates close the way through the network and through a forged file. The way thr
 
 ### 8. The network: a second key that can only say "this is the latest"
 
-*Decided (John, 2026-12-27):* the files lie on GitHub Releases. The check is off until the user turns it on, and sends no identity. John's offline
+*Decided (John, 2026-12-27):* the files lie on GitHub Releases. The check sends no identity. John's offline
 key signs every update, as in section 5. A second, weaker key on GitHub signs only a dated "this is the latest". John's key comes first,
 since nothing can be installed without it. *Built so far (2026-12-31):* the notice and its rules (`user/toren-update/src/notice.rs`), making and
 checking one with `tools/sign-update`, the workflow that signs every day (`.github/workflows/notice.yml`), which waits for the key, and the shell
-commands `update check` and `update get` (`update-check`), which ask only when they are typed. *Not yet:* a notice key, the switch, the daily check, and
-remembering the newest notice.
+commands `update check` and `update get` (`update-check`), which ask only when they are typed. Since 2027-01-02 also the daily check and what it
+remembers. *Not yet:* a notice key, the line in the desktop, the switch in Settings, and the box in the installer.
 
 **Why a second key.** The signature on an update says that it is genuine, not that it is the newest. Somebody who controls what Toren gets can go on
 serving last year's version, whose holes are known. Only a statement that is renewed all the time shows that, and
@@ -201,28 +201,37 @@ be read as an update, even if the keys were mixed up.
 The program that fetches has the network and room for the file, but not the slot. `updater` has the slot, but not the network.
 Both keep the rights they have today, and an app gets neither.
 
-**How old the notice may be.** *Decided (John, 2026-12-30): 7 days,* with one signed every day; Toren checks by itself, and the warning must not become an
-annoyance. When it is older, Toren says that it cannot know whether there is a newer version, when it last could, and
-that somebody may be hiding one. The rules:
+**What the user hears.** *Decided (John, 2027-01-01), in the place of a warning after 7 days:* nothing, unless there is an update. Toren checks by
+itself, once a day, and says so only when it has not been able to for **30 days**. The rules (`user/toren-update/src/watch.rs`):
 
-- The warning comes when the newest right notice is more than 7 days old and Toren has tried to get a newer one. A computer that was off for a month
-  checks first. That Toren gets no answer while it is online counts in the same way as an old notice, since blocking is easier than replaying. Offline it waits, and says nothing.
+- The 30 days count from when the newest right notice was signed, or from when the check was turned on. That Toren gets no answer while it is online counts
+  in the same way as an old notice, since blocking is easier than replaying. A computer that was off for a month checks first.
 - A long time without a new *release* never warns. The daily notice then says that the version the user has is still the latest.
-- The warning is one quiet line where updates are shown, never a dialog, and it does not come back when it has been read. It goes away by itself with
-  the next right notice.
-- Seven days, because a scheduled run on GitHub can be late or left out \[9], so one or two missed days must not alarm anybody. A warning that is often
-  false is soon ignored. For comparison, Sigstore's daily one is valid for about a week \[10], and PyPI's plan says one day \[11].
+- It is one quiet line, never a dialog. It goes away by itself with the next right notice.
 - Toren remembers the time of the newest notice on the encrypted disk, and accepts no older one. A clock that is behind that time is
   wrong. A notice from more than one day ahead is refused, or a thief could sign one for the year 2099 that shuts out the real ones.
 - An old notice never stops an update file that the user already has. It only changes what Toren says.
+- `update check` in the shell still says it after 7 days: there somebody has asked. A scheduled run on GitHub can be late or left out \[9], so one
+  or two missed days say nothing. For comparison, Sigstore's daily one is valid for about a week \[10], and PyPI's plan says one day \[11].
+
+**What that costs.** Somebody who can take the notices away hides a new version for 30 days before the user hears of it, and not for 7. A warning that
+people learn to ignore is worth less than a late one. A release that closes a serious hole is also announced in other places than Toren (below).
+
+**Whether to check.** *Decided (John, 2027-01-01), in the place of "off until the user turns it on":* the installer asks, with a box that is ticked already, and
+the same switch is in Settings. Without an answer, as on a disk from before the question, it is off (`updates.check`).
+
+**How it runs** (*built 2027-01-02*). `update-check` lives as long as the desktop (`kernel/src/update_watch.rs`), with four capabilities: an endpoint where the desktop asks
+what there is to say, the internet as an app has it, the settings to read, and a sender to the file service that keeps 16 bytes for it beside the disk's keys and
+gives it no file. The first check is one to five minutes after the start, the next 18 to 30 hours later. After a failure it tries again in ten minutes, and then
+twice as long each time, up to six hours. A Toren without a notice key ends the program at once.
 
 **If the notice key is stolen,** or somebody takes over the GitHub account. To use the key the thief must also be able to answer in GitHub's place.
 
 | Can | Cannot |
 |---|---|
-| Hide a new version without the 7-day warning, for as long as they keep signing | Install or change anything, or make Toren announce a version that the main key has not signed |
+| Hide a new version without the 30-day warning, for as long as they keep signing | Install or change anything, or make Toren announce a version that the main key has not signed |
 | Offer a genuine version between the running one and the latest | Offer one older than the running one: `updater` refuses it |
-| Take the notices or files away, which gives the warning after 7 days | See who asks, unless they also run the servers |
+| Take the notices or files away, which gives the warning after 30 days | See who asks, unless they also run the servers |
 
 It ends with a new notice key, whose public half comes with the next release, signed by the main key. A computer from which the thief hides that release
 has to get it from a stick. So a release that closes a serious hole is also announced in other places than Toren itself.
@@ -245,7 +254,7 @@ file in a browser. The switch in Settings says so.
 **Not solved:**
 
 - The time servers' answers are not signed (ADR-0056). Somebody who controls the network can hold the clock back, but not to before the newest notice that
-  Toren has seen, and TLS still keeps them from giving false answers. They can hide a new version for longer than 7 days that way. NTS would close it.
+  Toren has seen, and TLS still keeps them from giving false answers. They can hide a new version for longer than 30 days that way. NTS would close it.
 - Somebody with John's GitHub account can also change the source code. The main key helps only if what John signs is built from a commit that he
   trusts, on his own computer and not on GitHub.
 - On a disk with Secure Boot (BOOT.md) the update must also hold a Limine signed for it. How the release has both kinds has to be settled when this is built.

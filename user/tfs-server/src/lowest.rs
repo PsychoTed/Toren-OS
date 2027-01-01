@@ -5,11 +5,13 @@
 //! hole that a later one closed. `updater` asks for the number, and nobody can change it but this server, when the
 //! kernel says that the running version works.
 //!
-//! The file is beside a key, because no version of this server lets anybody reach that directory.
+//! Here are also the notes of the program that looks for updates: a few bytes that it alone reads and writes.
+//!
+//! Both files are beside a key, because no version of this server lets anybody reach that directory.
 
 use super::{Code, Service, split};
-use crate::access::{KEYS_ROOT, LOWEST_SECURITY};
-use crate::protocol::{ERR_INTERNAL, ERR_NOT_FOUND, ERR_NOT_KEPT, STATE_RAM};
+use crate::access::{KEYS_ROOT, LOWEST_SECURITY, UPDATE_NOTES};
+use crate::protocol::{ERR_INTERNAL, ERR_NOT_FOUND, ERR_NOT_KEPT, STATE_RAM, UPDATE_NOTES_LEN};
 use tfs::dev::BlockDevice;
 
 impl<D: BlockDevice> Service<D> {
@@ -31,7 +33,7 @@ impl<D: BlockDevice> Service<D> {
         let kept = match self.lowest() {
             Err(ERR_NOT_KEPT) => return,
             Ok(kept) if kept >= number => return,
-            Ok(_) => self.write_lowest(number),
+            Ok(_) => self.write_beside_keys(LOWEST_SECURITY, &number.to_le_bytes()),
             Err(code) => Err(code),
         };
         match kept {
@@ -44,7 +46,24 @@ impl<D: BlockDevice> Service<D> {
         }
     }
 
-    fn write_lowest(&mut self, number: u32) -> Result<(), Code> {
+    /// `UPDATE_NOTES` without a payload. Zeros: none yet, or not of this length.
+    pub(super) fn update_notes(&mut self) -> Result<[u8; UPDATE_NOTES_LEN], Code> {
+        if self.state() == STATE_RAM {
+            return Err(ERR_NOT_KEPT);
+        }
+        let file = self.whole(UPDATE_NOTES)?.unwrap_or_default();
+        Ok(file[..].try_into().unwrap_or_default())
+    }
+
+    /// `UPDATE_NOTES` with one. Nothing is written when it is what is there.
+    pub(super) fn keep_update_notes(&mut self, notes: &[u8; UPDATE_NOTES_LEN]) -> Result<(), Code> {
+        if self.update_notes()? == *notes {
+            return Ok(());
+        }
+        self.write_beside_keys(UPDATE_NOTES, notes)
+    }
+
+    fn write_beside_keys(&mut self, file: &[u8], bytes: &[u8]) -> Result<(), Code> {
         let (above, _) = split(KEYS_ROOT)?;
         for path in [above, KEYS_ROOT] {
             if self.look(path) == Err(ERR_NOT_FOUND) {
@@ -53,8 +72,7 @@ impl<D: BlockDevice> Service<D> {
                 })?;
             }
         }
-        self.write(LOWEST_SECURITY, 0, &number.to_le_bytes())
-            .map(drop)
+        self.write(file, 0, bytes).map(drop)
     }
 }
 
@@ -90,12 +108,45 @@ mod tests {
             assert_eq!(ask(&mut s, Access::Updates), Ok(lowest));
         }
         use Access::*;
-        for access in [General, Settings, Powerbox, Secrets, Apps, Packages] {
+        for access in [General, Settings, Powerbox, Secrets, Apps, Packages, Notes] {
             assert!(ask(&mut s, access).is_err());
         }
         // Damaged is not the same as none, and a lower number does not replace it.
         s.write(LOWEST_SECURITY, 4, b"more").unwrap();
         s.system_works(3);
         assert_eq!(ask(&mut s, Access::Updates), Err(ERR_INTERNAL));
+    }
+
+    #[test]
+    fn the_notes_are_kept_for_their_program_alone() {
+        let mut s = Service::new(1024, [7; 32], 1).unwrap();
+        let ask = |s: &mut Service, access, notes: &[u8]| {
+            let mut out = [0; 32];
+            let (op, len) = s.handle(access, protocol::UPDATE_NOTES, notes, &mut out, 1);
+            match op {
+                protocol::UPDATE_NOTES => Ok(out[..len].to_vec()),
+                _ => Err(u32::from_le_bytes(*out.first_chunk().unwrap())),
+            }
+        };
+        assert_eq!(ask(&mut s, Access::Notes, b""), Err(ERR_NOT_KEPT));
+        assert_eq!(ask(&mut s, Access::Notes, &[5; 16]), Err(ERR_NOT_KEPT));
+        s.set_on_disk();
+        assert_eq!(ask(&mut s, Access::Notes, b"").unwrap(), [0; 16]);
+        for notes in [[5; 16], [6; 16], [6; 16]] {
+            assert_eq!(ask(&mut s, Access::Notes, &notes).unwrap(), []);
+            assert_eq!(ask(&mut s, Access::Notes, b"").unwrap(), notes);
+        }
+        assert!(ask(&mut s, Access::Notes, &[5; 17]).is_err());
+        use Access::*;
+        for access in [
+            General, Settings, Powerbox, Secrets, Apps, Packages, Updates,
+        ] {
+            assert!(ask(&mut s, access, b"").is_err());
+            assert!(ask(&mut s, access, &[9; 16]).is_err());
+        }
+        // Damaged: as if there were none, since the next check makes new ones.
+        s.write(UPDATE_NOTES, 16, b"more").unwrap();
+        assert_eq!(ask(&mut s, Access::Notes, b"").unwrap(), [0; 16]);
+        assert_eq!(ask(&mut s, Access::Notes, &[7; 16]).unwrap(), []);
     }
 }

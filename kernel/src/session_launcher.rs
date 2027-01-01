@@ -10,7 +10,7 @@ use crate::ipc::{self, Deadline, Pending, Received};
 use crate::process::{Process, SpawnError};
 use crate::programs::session_worker::Worker;
 use crate::programs::spawn::ChildRecordRef;
-use crate::programs::{app_library, installed_apps, log_worker, theme_import};
+use crate::programs::{app_library, installed_apps, log_worker, theme_import, update_watch};
 use crate::mm::tryarc::TryArc;
 use crate::sync::Mutex;
 use crate::sysinfo::SystemInfoCap;
@@ -198,12 +198,13 @@ pub(super) fn start(module: &'static Module) -> Result<Arc<Process>, StartError>
         loop {
             // It fetches what was chosen when Toren was installed, whether or not anybody opens its window.
             let mut library = app_library::start();
+            let updates = update_watch::start();
             serve(&table, receiver, &mut admission, importer.as_ref(), &mut library, windows.as_ref(), &|| {
                 current.status().is_some()
             });
             current.wait_for_exit();
             // Its workers end with it; a new desktop gets new ones.
-            drop((importer.take(), installed.take(), library.take()));
+            drop((importer.take(), installed.take(), library.take(), updates));
             let reservation = display::take_restart_at(current.id);
             drop(current);
             let Some((claim, exited_at)) = reservation else {

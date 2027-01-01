@@ -4,7 +4,10 @@
 //! With the argument `get` it has a third, `file`: memory for the update file, which it downloads. It checks only that the file
 //! begins with the head that the notice names. `updater` checks it all, in a copy that this program cannot reach.
 //!
-//! It writes a line only for a newer version, with its name. The exit code is from `../../update-exit.rs`, or why the
+//! The kernel starts it too, for as long as the desktop runs, with the argument `watch`: then it asks once a day by itself
+//! (`watch.rs`).
+//!
+//! Started by the shell it writes a line only for a newer version, with its name. The exit code is from `../../update-exit.rs`, or why the
 //! network failed (as for `fetch`).
 #![cfg_attr(target_os = "none", no_std)]
 #![cfg_attr(target_os = "none", no_main)]
@@ -33,6 +36,14 @@ mod heap;
 mod this;
 
 #[cfg(target_os = "none")]
+mod watch;
+
+#[cfg(target_os = "none")]
+#[path = "../../tfs-protocol.rs"]
+#[allow(dead_code)] // shared with the file service
+mod protocol;
+
+#[cfg(target_os = "none")]
 mod target {
     use crate::{built, exit, this};
     use alloc::format;
@@ -43,7 +54,7 @@ mod target {
     use libtoren::{Endpoint, Handle, debug_write, unix_time_ns};
     use toren_net::web::Page;
     use toren_net::{BROKEN, SECOND, why};
-    use toren_update::notice::{self, News, NoticeKey};
+    use toren_update::notice::{self, News, Notice, NoticeKey};
     use toren_update::{ARCH, HEAD, Manifest};
 
     libtoren::entry!(run);
@@ -53,6 +64,13 @@ mod target {
         "https://10.0.2.100/moved/"
     } else {
         "https://github.com/PsychoTed/Toren-OS/releases/download/"
+    };
+
+    /// The same for the service beside the desktop. An app's way to the internet, which it has, does not reach the home network.
+    pub const FILES_ONLINE: &str = if cfg!(feature = "test-key") {
+        "https://192.0.2.7/moved/"
+    } else {
+        FILES
     };
 
     /// The worker thread's stack: checking signatures needs more than the 16 KiB of the first one.
@@ -68,6 +86,13 @@ mod target {
     static FILE: AtomicU32 = AtomicU32::new(0);
 
     fn run(start: Startup<'_>) -> u32 {
+        if let Some(requests) = start.capability("updates") {
+            if built::NOTICE_KEYS.is_empty() {
+                // Nobody could say which version is the latest.
+                return 0;
+            }
+            crate::watch::begin(&start, requests);
+        }
         let Some(net) = start.capability("net") else {
             return BROKEN;
         };
@@ -102,23 +127,29 @@ mod target {
 
     extern "C" fn worker_main(_: u64) -> ! {
         let net = Handle::from_raw(NET.load(Ordering::Acquire));
-        let result = net.map_err(|_| BROKEN).and_then(|net| check(Endpoint(net)));
+        let result = net.map_err(|_| BROKEN).and_then(|net| {
+            let net = Endpoint(net);
+            crate::watch::run(net).map_or_else(|| check(net), Ok)
+        });
         libtoren::exit(result.unwrap_or_else(|code| code))
     }
 
     /// GitHub keeps the files of its releases in another place, and sends everybody on there.
     fn is_github(page: &Page<'_>) -> bool {
         let known = page.host == "github.com" || page.host.ends_with(".githubusercontent.com");
-        known || (cfg!(feature = "test-key") && page.host == "10.0.2.100")
+        known || (cfg!(feature = "test-key") && matches!(page.host, "10.0.2.100" | "192.0.2.7"))
     }
 
-    fn check(net: Endpoint) -> Result<u32, u32> {
+    /// What the server has: the notice with what it says, and the head of the update file that it names. `newest`: no
+    /// notice that was signed before then is believed. `None`: none that may be believed came.
+    pub fn ask(
+        net: Endpoint,
+        files: &str,
+        newest: u64,
+    ) -> Result<Option<(Notice, News, Vec<u8>)>, u32> {
         let keys = built::NOTICE_KEYS.iter();
         let keys: Vec<_> = keys.filter_map(|file| NoticeKey::parse(file)).collect();
-        if keys.is_empty() {
-            return Ok(exit::NO_KEY);
-        }
-        let address = format!("{FILES}latest/toren-{ARCH}.notice");
+        let address = format!("{files}latest/toren-{ARCH}.notice");
         let mut answer = Vec::new();
         let mut keep = |piece: &[u8]| -> Result<(), Never> {
             answer.extend_from_slice(piece);
@@ -127,18 +158,26 @@ mod target {
         let Ok(()) =
             toren_web::get_moved(net, &address, is_github, notice::FILE as u64, &mut keep)?;
         let now = unix_time_ns().map_err(|_| why::TIME)? / SECOND;
-        // Not kept between two checks yet: which notice was the newest so far (ADR-0058, section 8).
-        let newest = 0;
         let running = this::running();
         let read = notice::read(&answer, &keys, &this::keys(), &running, newest, now);
-        Ok(match read {
-            Err(_) => exit::UNUSABLE,
-            Ok((_, News::None)) => exit::LATEST,
-            Ok((_, News::Stale)) => exit::STALE,
-            Ok((_, News::Newer(new))) => {
+        Ok(read
+            .ok()
+            .map(|(notice, news)| (notice, news, answer.split_off(HEAD))))
+    }
+
+    /// `update check` and `update get`.
+    fn check(net: Endpoint) -> Result<u32, u32> {
+        if built::NOTICE_KEYS.is_empty() {
+            return Ok(exit::NO_KEY);
+        }
+        Ok(match ask(net, FILES, 0)? {
+            None => exit::UNUSABLE,
+            Some((_, News::None, _)) => exit::LATEST,
+            Some((_, News::Stale, _)) => exit::STALE,
+            Some((_, News::Newer(new), head)) => {
                 let size = (HEAD as u64).saturating_add(new.image_bytes);
                 match memory(&FILE, FILE_VA) {
-                    Some(room) => get(net, &new, size, &answer[HEAD..], room)?,
+                    Some(room) => get(net, &new, size, &head, room)?,
                     None => {
                         let _ = debug_write(&format!("{}\n", new.system));
                         let page = memory(&SIZE, SIZE_VA).ok_or(BROKEN)?;

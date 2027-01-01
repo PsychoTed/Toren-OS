@@ -9,7 +9,7 @@ use crate::protocol::{
     ERR_IS_A_DIRECTORY, ERR_IS_A_LINK, ERR_MALFORMED, ERR_NO_SPACE, ERR_NOT_A_DIRECTORY,
     ERR_NOT_EMPTY, ERR_NOT_FOUND, ERR_NOT_KEPT, FAILURE, KIND_DIR, KIND_FILE, KIND_LINK, LIST,
     LOWEST_SECURITY, MAPPED_BYTES, MKDIR, POOL_STATE, READ, REMOVE, RENAME, STATE_OPEN,
-    STATE_OPEN_ENCRYPTED, STATE_RAM, SYSTEM_OWN, SYSTEM_RAN, WRITE,
+    STATE_OPEN_ENCRYPTED, STATE_RAM, SYSTEM_OWN, SYSTEM_RAN, UPDATE_NOTES, UPDATE_NOTES_LEN, WRITE,
 };
 use alloc::boxed::Box;
 use alloc::vec;
@@ -665,6 +665,24 @@ impl<D: BlockDevice> Service<D> {
                     (op, answer.len())
                 }
                 (result, _) => failure(out, result.err().unwrap_or(ERR_INTERNAL)),
+            };
+        }
+        if op == UPDATE_NOTES && access == Access::Notes {
+            if payload.is_empty() {
+                return match (self.update_notes(), out.first_chunk_mut()) {
+                    (Ok(notes), Some(answer)) => {
+                        *answer = notes;
+                        (op, answer.len())
+                    }
+                    (result, _) => failure(out, result.err().unwrap_or(ERR_INTERNAL)),
+                };
+            }
+            let kept = <&[u8; UPDATE_NOTES_LEN]>::try_from(payload)
+                .map_err(|_| ERR_MALFORMED)
+                .and_then(|notes| self.keep_update_notes(notes));
+            return match kept {
+                Ok(()) => (op, 0),
+                Err(code) => failure(out, code),
             };
         }
         if op == SYSTEM_OWN {
