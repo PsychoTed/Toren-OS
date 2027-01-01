@@ -274,6 +274,13 @@ fn the_apps_are_told_apart_by_whether_the_publisher_is_confirmed_and_none_is_hid
     ];
     assert_eq!(test.rows("Apps"), rows);
     test.click("Installed (0)");
+    // Not before the service has looked.
+    assert!(!test.shows("No apps are installed yet."));
+    test.time += Duration::from_secs(3);
+    test.goes_on(Now {
+        installed: 1,
+        ..ready()
+    });
     assert!(test.shows("No apps are installed yet."));
     assert_eq!(test.orders(), [""; 0]);
 }
@@ -688,6 +695,74 @@ fn with_a_real_list() {
         // The widest line of any page fits.
         test.press(ESCAPE);
     }
+}
+
+/// What was chosen when Toren was installed is among what is installed before it is here, with or without a list of apps.
+#[test]
+fn what_comes_by_itself_is_shown_with_why_it_did_not_come_yet() {
+    const OFFLINE: u32 = exit::SERVER | 2;
+    let firefox = toren_gui_proto::installed::FIREFOX;
+    let proton = toren_gui_proto::installed::PROTON;
+    let text = |why| {
+        format!(
+            "app org.winehq.Wine\nversion 1\napp {firefox}\nwaits {why}\napp {proton}\nwaits {why}\n"
+        )
+    };
+    let mut test = Test::new("en", "", Some(ready()));
+    let mut installed = 0;
+    let mut goes_on = |test: &mut Test, text: String, work, id: &str| {
+        installed += 1;
+        test.world.0.borrow_mut().installed = text;
+        // It asks seldom while nothing is done.
+        test.time += Duration::from_secs(3);
+        test.goes_on(Now {
+            installed,
+            ..works(work, id)
+        });
+    };
+    goes_on(&mut test, text(0), Work::Nothing, "");
+    test.click("Installed (3)");
+    assert_eq!(
+        test.rows("Apps"),
+        [
+            "Proton, Waiting to be fetched",
+            "Firefox, Waiting to be fetched",
+            "Wine, Installed",
+        ]
+    );
+    goes_on(&mut test, text(OFFLINE), Work::Nothing, "");
+    let why = "This computer has no network. Connect to one and try again.";
+    assert_eq!(
+        test.rows("Apps")[0],
+        format!("Proton, {why}, Is tried again")
+    );
+    test.press(ENTER);
+    assert!(test.shows(why));
+    test.press(ESCAPE);
+    goes_on(&mut test, text(exit::UNKNOWN), Work::Nothing, "");
+    assert!(test.rows("Apps")[0].ends_with("Cannot be installed"));
+    goes_on(&mut test, text(0), Work::FetchesApp, firefox);
+    assert_eq!(
+        test.rows("Apps")[..2],
+        ["Proton, Waiting to be fetched", "Firefox, Being fetched"]
+    );
+    let here = format!("app org.winehq.Wine\nversion 1\napp {firefox}\nversion 2\n");
+    goes_on(&mut test, here, Work::Nothing, "");
+    assert_eq!(test.rows("Apps"), ["Firefox, Installed", "Wine, Installed"]);
+}
+
+/// The line at the bottom is about what the user asked for, also when the service has done something else since.
+#[test]
+fn what_the_user_stopped_is_not_taken_for_what_came_by_itself() {
+    let mut test = Test::with_list("en");
+    test.press(ENTER);
+    test.click("Install");
+    test.goes_on(Now {
+        gives_way: true,
+        ..works(Work::FetchesApp, "org.example.Mailer")
+    });
+    test.goes_on(works(Work::Nothing, "org.example.Mailer"));
+    assert_eq!(test.status(), "Abacus is not installed.");
 }
 
 /// The desktop opens Proton's page when a game needs it.

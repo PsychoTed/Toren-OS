@@ -48,6 +48,8 @@ const BEFORE: usize = 32;
 pub const WINE: &str = "org.winehq.Wine";
 /// Runs the Windows programs that draw with Direct3D (ADR-0072). It needs [`WINE`] beside it, and is not in the list either.
 pub const PROTON: &str = "com.valvesoftware.Steam.CompatibilityTool.Proton-GE";
+/// The browser that the installer offers.
+pub const FIREFOX: &str = "org.mozilla.firefox";
 /// How the id of a Windows program begins, which no app from Flathub has: those have at least two points. Then comes the
 /// name of its folder, and in the list also `/` and one of its shortcuts in the Start menu, of which it can have several.
 pub const WINDOWS: &str = "windows.";

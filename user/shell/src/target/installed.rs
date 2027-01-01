@@ -20,8 +20,8 @@ use libtoren::{
 };
 use linux_image::PAGE;
 use toren_gui_proto::installed::{
-    App, Colours, Ending, Engine, ICON_BYTES, ID, Kind, LAYOUT, Language, MAX_ENCODED, Name,
-    Outcome, PROTON, Request, Rights, WINDOWS, WINE, encode_app, encode_group, encode_icon,
+    App, Colours, Ending, Engine, FIREFOX, ICON_BYTES, ID, Kind, LAYOUT, Language, MAX_ENCODED,
+    Name, Outcome, PROTON, Request, Rights, WINDOWS, WINE, encode_app, encode_group, encode_icon,
     encode_on_desktop, encode_outcome, encode_pin, encode_pinned, encode_rights, own_id,
 };
 use toren_gui_proto::windows;
@@ -33,8 +33,6 @@ const DECODER: &str = "image-decoder";
 const ICON_FILE: u64 = 512 * 1024;
 /// The longest that the decoder may take for one.
 const ICON_TIME: u64 = 5_000_000_000;
-/// The browser that the installer offers, until it is here and says its name itself.
-const FIREFOX: &str = "org.mozilla.firefox";
 /// For an app that is no Windows program: nobody has this one.
 const NO_KEY: PickKey = [0; 16];
 /// The bit for requests, which nothing else in this process uses: there are no keys.

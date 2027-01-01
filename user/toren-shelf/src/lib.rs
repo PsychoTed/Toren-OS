@@ -35,6 +35,8 @@ pub const DOWNLOAD: &str = "download";
 pub const VERSION: &str = "version";
 pub const OUTDATED: &str = "outdated";
 pub const RUNTIME: &str = "runtime";
+/// Of one that is not installed yet, but will be by itself: why it did not come so far, as the service's state says it, or 0.
+pub const WAITS: &str = "waits";
 pub const RUNTIME_SIZE: &str = "runtime-size";
 pub const RUNTIME_DOWNLOAD: &str = "runtime-download";
 pub const ASKS: &str = "asks";
@@ -226,6 +228,11 @@ impl<'a> About<'a> {
     /// Whether there is a newer version of an installed app or of what it runs on, and how much there is to fetch.
     pub fn outdated(&self) -> Option<u64> {
         self.text(OUTDATED, "")?.parse().ok()
+    }
+
+    /// Whether it is still to be installed by itself ([`WAITS`]).
+    pub fn waits(&self) -> Option<u32> {
+        self.text(WAITS, "")?.parse().ok()
     }
 
     /// Whether it asks for it. Toren decides what it gets.

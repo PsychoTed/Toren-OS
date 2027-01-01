@@ -131,6 +131,8 @@ So one signature covers everything, and it does not matter which server or cache
 
     *Changed 2027-01-01*, after the owner's first installation with programs chosen: they were on their way, and nothing said so. The library was empty until they had come, and "Stop" gave one up for good. Now the list comes first, then the programs, Proton last. What the user
     asks for goes before them. The Apps menu has them from the start, with "(being fetched)" after the name, and the last page of the installer tells about it. Without a network it tries every 15 seconds, and only a server that does not answer makes the pause longer.
+    The library's "Installed" has them too, with why one did not come yet. If the service cannot read what was chosen, it says so there and tries again every 2
+    seconds; before, it forgot them until the next start.
 
 ### What an app may do
 
