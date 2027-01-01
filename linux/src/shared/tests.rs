@@ -2263,8 +2263,71 @@ fn watched_files() {
 
     other.release_watcher(watcher);
     other.flush();
-    assert!(!near.0.borrow_mut().has_watches());
+    assert_eq!(near.0.borrow_mut().watched(), 0);
     assert!(near.0.borrow_mut().files().opens.is_empty());
+}
+
+/// While somebody watches one folder, what is done with files that nobody watches is no question. That ends with a new
+/// watch, and when the file comes to a folder that is watched.
+#[test]
+fn files_that_nobody_watches() {
+    let near = group();
+    let asked = Rc::new(Cell::new(0));
+    let mut program = Member::new(Counts(near.clone(), asked.clone()), PID);
+    let root = program.root();
+    let [folder, watched] = [&b"folder"[..], b"watched"]
+        .map(|name| Files::create(&mut program, root, name, Kind::Folder, 0o755).unwrap());
+    let file = Files::create(&mut program, folder, b"a", Kind::File, 0o644).unwrap();
+    let open = program.open(
+        0,
+        Some(Opened {
+            node: file,
+            place: Some((folder, b"a".into())),
+            is_folder: false,
+            writable: true,
+        }),
+    );
+    let (pid, process) = program.fork(vec![], Namespaces::default(), false).unwrap();
+    let mut other = Member::new(Near(near.0.clone(), process), pid);
+    let watcher = other.create_watcher().unwrap();
+    other.watch(watcher, watched, raw::IN_ALL_EVENTS).unwrap();
+    program.set_watched();
+    let questions = |program: &mut Member<Counts>, events| {
+        asked.set(0);
+        for _ in 0..50 {
+            program.happened(FileEvent::Open { open, events });
+            program.flush_visible();
+        }
+        asked.get()
+    };
+    assert_eq!(questions(&mut program, raw::IN_ACCESS), 1);
+    assert_eq!(questions(&mut program, raw::IN_MODIFY), 0);
+    assert_eq!(other.watcher(watcher).bytes, 0);
+
+    // Of what is done with it, somebody wants to hear one thing.
+    other.watch(watcher, folder, raw::IN_MODIFY).unwrap();
+    program.set_watched();
+    assert_eq!(questions(&mut program, raw::IN_ACCESS), 1);
+    assert_eq!(other.watcher(watcher).bytes, 0);
+    assert_eq!(questions(&mut program, raw::IN_MODIFY), 50);
+    assert_eq!(other.read_events(watcher, 4096).len(), 32);
+
+    program.happened(FileEvent::Moved {
+        node: file,
+        from: (folder, b"a"),
+        to: (watched, b"b"),
+        is_folder: false,
+        replaced: None,
+    });
+    program.flush();
+    other.read_events(watcher, 4096);
+    assert_eq!(questions(&mut program, raw::IN_ACCESS), 50);
+    assert_eq!(other.read_events(watcher, 4096).len(), 32);
+
+    // And when nobody watches any more.
+    other.release_watcher(watcher);
+    other.flush();
+    assert_eq!(questions(&mut program, raw::IN_ACCESS), 1);
 }
 
 /// As on Linux, a new program has the name of the one that made it until it says something else.
