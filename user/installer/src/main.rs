@@ -35,6 +35,9 @@ fn main() {}
 mod image;
 
 #[cfg_attr(not(any(target_os = "none", toren)), allow(dead_code))] // the host runs only its tests
+mod loader;
+
+#[cfg_attr(not(any(target_os = "none", toren)), allow(dead_code))] // the host runs only its tests
 mod secrets;
 
 #[cfg_attr(not(any(target_os = "none", toren)), allow(dead_code))] // the host runs only its tests

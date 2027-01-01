@@ -355,6 +355,8 @@ const SEC_THREADS_REST: u32 = 1 << 13;
 /// The processor says which threads share a core, and lets them read each other's data.
 const SEC_THREADS_KNOWN: u32 = 1 << 14;
 const SEC_THREADS_LEAK: u32 = 1 << 15;
+/// In the second word: too few cores to give a web page one of its own.
+const SEC_FEW_CORES: u32 = 1;
 /// Programs that do not belong together are kept off the same core.
 const SEC_THREADS_APART: u32 = 1 << 16;
 /// Only programs that have locked themselves in and virtual machines are.
@@ -1478,9 +1480,11 @@ impl Shell {
         self.status_line(Msg::SecIsolation, safe, format_args!("{isolation}"));
         // A processor that leaks does so from the kernel too, unless only one thread works.
         let leak = bits & SEC_THREADS_LEAK != 0;
+        let few_cores = r.u32(4) & SEC_FEW_CORES != 0;
         let (safe, threads) = match () {
             () if bits & SEC_THREADS_REST != 0 => (true, Msg::SecThreadsRest),
             () if bits & SEC_THREADS_APART != 0 => (!leak, Msg::SecThreadsApart),
+            () if bits & SEC_THREADS_GUARD != 0 && few_cores => (false, Msg::SecThreadsGuardFew),
             () if bits & SEC_THREADS_GUARD != 0 => (!leak, Msg::SecThreadsGuard),
             () if bits & SEC_THREADS_SHARED != 0 => (false, Msg::SecThreadsShared),
             () if bits & SEC_THREADS_KNOWN == 0 => (false, Msg::SecThreadsUnknown),
@@ -1626,6 +1630,7 @@ impl Shell {
                 .field_bool("core_threads_rest", bits & SEC_THREADS_REST != 0)
                 .field_bool("core_threads_apart", bits & SEC_THREADS_APART != 0)
                 .field_bool("core_threads_guard", bits & SEC_THREADS_GUARD != 0)
+                .field_bool("core_threads_few_cores", r.u32(4) & SEC_FEW_CORES != 0)
                 .field_bool("core_threads_leak", bits & SEC_THREADS_LEAK != 0)
                 .field_bool("barrier_available", bits & SEC_HAS_BARRIER != 0)
                 .field_bool("barrier", bits & SEC_BARRIER != 0)

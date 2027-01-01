@@ -345,6 +345,23 @@ Each step is flushed and read back:
 The disk starts the version it had, whenever the power goes. The new one is started by choosing it in the menu. If it hangs or shows nothing,
 turn the computer off and on.
 
+### The boot loader in the first partition
+
+Each slot has a Limine of its own, which every update replaces. The one in the first partition shows the first menu, and there is only one of it. A
+running Toren never writes it. Since 2027-01-01 `update` from a stick does, when the stick has another one, as its last step (`user/installer/src/loader.rs`).
+It is named before the code. Most often the stick has just started this computer with the same program. That is not so for a stick that was started
+through BIOS, nor for one signed for Secure Boot, where the disk gets another program than the stick starts with.
+
+The disk starts at every moment: the new file goes into free clusters, then its chain into both allocation tables, and then one sector of the folder is changed to
+name the new one. Only after that are the old clusters given back. What a power cut can leave is clusters that nobody uses. If something fails before that sector, the old program
+is still there, and the update itself is done. If that sector itself cannot be written, `update` says that the disk may not start and that it must be run again. In a damaged file
+system, where the old program shares clusters with something else, nothing is written. The block with the boot sector never is. Host tests cut it at every write. `install-plain` replaces a changed one in QEMU and then starts both versions
+from the disk. Not tried on real hardware.
+
+Only a program of the same kind is replaced. On a disk made for Secure Boot it is Toren's own, signed (`boot/selector`), which starts a slot in another way than
+Limine. With a plain Limine in its place the version on the disk would lose its language and keyboard at the password, and not start at all with Secure Boot on. So an
+update from an unsigned stick leaves a signed one alone, and the other way round.
+
 ### On a disk from before the slots
 
 **What the conversion does to the disk.** The old EFI system partition of 256 MiB is divided into the selector and the two slots. The
