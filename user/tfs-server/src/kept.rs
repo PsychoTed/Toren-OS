@@ -8,8 +8,9 @@
 //! What programs read ([`Service::read_for`]) comes from there too, and is kept like that. Wine, for example, reads its
 //! programs and libraries instead of mapping them, once more in each process.
 //!
-//! What one tree asked for is not used for another, or a program could find out from the time it takes which files
-//! others have read.
+//! What one reader asked for is not used for another, or a program could find out from the time it takes which files
+//! others have read. A reader is an app, as whoever started it said, or else a single tree. What an app read stays when
+//! it ends: the next time it starts it gets that from memory. What any other tree read goes with the tree.
 
 use super::{Code, Service, code};
 use crate::protocol::{
@@ -42,8 +43,22 @@ type Made = Option<Box<dyn Lent>>;
 /// Makes pages that hold what it gets.
 pub type Make = fn(&[u8]) -> Made;
 
-/// A file, where in it the part starts, and tree.
-type Key = (u64, u64, usize);
+/// Who gets what was read before.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum Reader {
+    Tree(usize),
+    /// An app, by the number of its own folder.
+    App(u64),
+}
+
+impl Default for Reader {
+    fn default() -> Reader {
+        Reader::Tree(usize::MAX)
+    }
+}
+
+/// A file, where in it the part starts, and the reader.
+type Key = (u64, u64, Reader);
 
 /// When to look again whether others need the memory ([`Service::keeps_parts`]).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -106,7 +121,7 @@ impl Kept {
 
     /// The bytes `from..to` of `file` are not what they were, or the end of the file is not where it was.
     pub(super) fn changed(&mut self, file: u64, from: u64, to: u64) {
-        let of_file = (file, 0, 0)..=(file, u64::MAX, usize::MAX);
+        let of_file = (file, 0, Reader::Tree(0))..=(file, u64::MAX, Reader::App(u64::MAX));
         let old = self.parts.range(of_file).filter(|((_, start, _), part)| {
             let end = start.saturating_add(PART);
             *start < to && from < end || u64::from(part.len) < PART
@@ -126,9 +141,12 @@ impl Kept {
         self.changed(file, 0, u64::MAX);
     }
 
+    /// The tree `id` is gone. What an app read stays.
     pub(super) fn close(&mut self, id: usize) {
-        self.parts.retain(|(_, _, tree), _| *tree != id);
-        self.by_use.retain(|_, (_, _, tree)| *tree != id);
+        self.parts
+            .retain(|(_, _, reader), _| *reader != Reader::Tree(id));
+        self.by_use
+            .retain(|_, (_, _, reader)| *reader != Reader::Tree(id));
     }
 
     pub(super) fn clear(&mut self) {
@@ -185,8 +203,14 @@ impl<D: BlockDevice> Service<D> {
         if self.trees.mapped.is_written(node, start) {
             return Err(ERR_GRANTS_FULL);
         }
-        let part = self.kept_part((node, start, id), &mut make)?;
+        let reader = self.reader_of(id)?;
+        let part = self.kept_part((node, start, reader), &mut make)?;
         Ok((&*part.pages, part.len))
+    }
+
+    fn reader_of(&self, id: usize) -> Result<Reader, Code> {
+        let tree = self.trees.list.get(&id);
+        tree.map(|tree| tree.reader).ok_or(ERR_INTERNAL)
     }
 
     /// The part, which is read now if it is not there.
@@ -231,6 +255,7 @@ impl<D: BlockDevice> Service<D> {
         offset: u64,
         out: &mut [u8],
     ) -> Result<usize, Code> {
+        let reader = self.reader_of(id)?;
         let mut done = 0;
         while done < out.len() {
             let Some(at) = offset.checked_add(done as u64) else {
@@ -238,7 +263,7 @@ impl<D: BlockDevice> Service<D> {
             };
             let len = (out.len() - done).min((PART - at % PART) as usize);
             let piece = &mut out[done..done + len];
-            let n = match self.read_kept(id, file, at, piece) {
+            let n = match self.read_kept(reader, file, at, piece) {
                 Some(n) => n,
                 None => self.read_file(file, at, piece)?,
             };
@@ -251,9 +276,9 @@ impl<D: BlockDevice> Service<D> {
     }
 
     /// `out` ends in the part in which it starts. `None`: the file has to be read, which also says what is wrong with it.
-    fn read_kept(&mut self, id: usize, file: u64, at: u64, out: &mut [u8]) -> Option<usize> {
+    fn read_kept(&mut self, reader: Reader, file: u64, at: u64, out: &mut [u8]) -> Option<usize> {
         let within = at % PART;
-        let key = (file, at - within, id);
+        let key = (file, at - within, reader);
         // What programs store in memory that they share is only there.
         if self.trees.mapped.find(file, at).is_some() {
             return None;

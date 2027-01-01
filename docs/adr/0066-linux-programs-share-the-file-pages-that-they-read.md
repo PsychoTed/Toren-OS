@@ -54,7 +54,7 @@ pass them. The budget for everything else in `tfs-server` is as before.
   nothing more to lend. It is refused at once when all that is lent would not be enough (`kernel/src/mm/given_back.rs`).
 - **What it gives back** are the pages that no program has mapped. Those that are mapped stay with their programs, as their copies did before.
 - **Every program pays for the whole page** in its own limit, as after `fork`.
-- When the last program of a command lets go of the folder, all of its parts go.
+- When the last program of a command lets go of the folder, all of its parts go. Those of an app stay since 2027-01-01, see the end.
 
 ### When the file changes
 
@@ -140,3 +140,19 @@ what a hard disk does when it has to move for each of them:
 
 With the slow disk most of Wine's services gave up waiting before the change (`service "Winedevice1" failed to start` and so on). After it one did.
 **Not measured on real hardware.**
+
+## What an app read stays when it ends (2027-01-01)
+
+Firefox read about 450 MB from the disk until its window showed, and as much again at the fourth start in a row, since all parts went when it ended. On a ThinkPad (Core i5-3230M, KVM)
+its window took 10 to 12 s each time. On Linux Mint, on the same computer and not in a virtual machine, it took 1.4 s.
+
+So **what an app read stays in memory** until others need that memory, and the app gets it from there the next time it starts.
+
+- **Still only its own.** Whoever starts an app tells `tfs-server` which folder is the app's own (`TREE_FOR_APP`). No two apps share one, and what counts is its object number, which nothing else ever gets, also when
+  the app is removed and another one comes with the same name. Only the desktop's worker and the shell can say it, never the app. What one app read never makes an answer faster for another, also not in a runtime that both use, so nobody finds out what others have read.
+- **What an app can learn** is what it read itself the last time. It could have written that down.
+- **Every request is checked as before.** That a part is in memory gives nobody the right to read it. A part goes when its file changes or is removed, and all of them when the disk is locked.
+- **The limits are those above,** and a program that needs memory gets it: then the parts that nobody asked for the longest go first. So less memory looks free after an app has ended.
+- A `linux` command and the user's home as a folder are as before: what they read goes with them.
+
+**Turned down:** sharing the parts of a runtime between apps. It would save one more reading for each app, and tell each what the others use.
