@@ -419,7 +419,6 @@ impl<C: Channel> Member<C> {
         T::take(&mut self.answer.as_slice()).expect("the answer to this question")
     }
 
-    /// The position of an open file that only this process has. After reading or writing there, add to it.
     /// For a file of `size` bytes that this process reads itself, at most `len` of them, with a position that others have too.
     /// Returns where to read, and how much there is, which nobody else reads now.
     pub fn move_on(&mut self, open: OpenFile, len: usize, size: u64) -> (u64, usize) {
@@ -428,6 +427,7 @@ impl<C: Channel> Member<C> {
         (at, size.saturating_sub(at).min(len) as usize)
     }
 
+    /// The position of an open file that only this process has. After reading or writing there, add to it.
     pub fn own_position(&mut self, open: OpenFile) -> Option<&mut u64> {
         self.own
             .get_mut(&open)
