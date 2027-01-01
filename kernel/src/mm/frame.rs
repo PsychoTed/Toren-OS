@@ -1303,14 +1303,22 @@ pub unsafe fn free_from_pool(phys: u64) {
     unsafe { free_raw(phys, 0) };
 }
 
+/// Whether the tables of this processor's programs count their pages that can be stowed. Elsewhere none can (`Cold` in aarch64's paging.rs), and
+/// [`PAGEABLE`] stays 0: nobody would take away what the allocator itself counts when it copies a shared page.
+const STOWS: bool = cfg!(target_arch = "x86_64");
+
 /// So many more pages of ordinary programs can be stowed from now on.
 pub fn can_be_stowed(pages: u64) {
-    PAGEABLE.fetch_add(pages, Ordering::AcqRel);
+    if STOWS {
+        PAGEABLE.fetch_add(pages, Ordering::AcqRel);
+    }
 }
 
 /// So many fewer.
 pub fn cannot_be_stowed(pages: u64) {
-    PAGEABLE.fetch_sub(pages, Ordering::AcqRel);
+    if STOWS {
+        PAGEABLE.fetch_sub(pages, Ordering::AcqRel);
+    }
 }
 
 /// Whether so many pages of ordinary programs can be made such that they cannot be stowed.
