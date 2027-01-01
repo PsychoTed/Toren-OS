@@ -192,6 +192,13 @@ impl Told {
         Self::is_true(&self.counts, folder, kept.since).then_some(kept.value)
     }
 
+    /// Whether the list of `folder` says that nothing in it has this name.
+    pub fn is_absent(&mut self, folder: Node, name: &[u8]) -> bool {
+        // The service sorts them like this.
+        let find = |list: &[Entry]| list.binary_search_by(|entry| entry.name[..].cmp(name));
+        self.list(folder).is_some_and(|list| find(list).is_err())
+    }
+
     pub fn link(&mut self, link: Node) -> Option<&[u8]> {
         let kept = self.links.get(&link)?;
         Self::is_true(&self.counts, link, kept.since).then_some(&kept.value)
