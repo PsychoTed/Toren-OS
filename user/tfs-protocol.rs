@@ -277,7 +277,8 @@ pub const TREE_RELEASE: u32 = 55;
 pub const TREE_SYNC: u32 = 56;
 /// Empty. Reply: `u64` bytes in all, `u64` free.
 pub const TREE_SPACE: u32 = 57;
-/// As `TREE_READ`, but the bytes are in shared memory, up to [`SHARED_BYTES`]. Reply: `u32` count, and
+/// As `TREE_READ`, but the bytes are in shared memory, up to [`SHARED_BYTES`]. Reply: `u32` count, `u8` 1 if the client may
+/// use them again for as long as it may what `TREE_COUNTS` says (0: a program can change them in its memory), and
 /// a capability to map an object of [`SHARED_PAGES`] pages read-only. The bytes begin at its second
 /// page. The server uses the object again for others: the first 8 bytes are 0 if it had begun to
 /// before the client looked at them, and what the client read before that is then worth nothing.
@@ -322,8 +323,8 @@ pub const TREE_WALK: u32 = 66;
 pub const TREE_MAKE_ROOM: u32 = 67;
 /// Empty: the tree's counts (ADR-0079). Reply: empty, and a capability to map one page read-only, the same for all clients of
 /// the tree. It holds [`COUNTS`] `u64`. The first is 0 when the counts are worth nothing any more, and goes up when all answers may
-/// have changed. That at [`count_of`] a node goes up when something about the node has: its `META`, where a link leads, or which names there
-/// are in a folder. Each goes up before anybody gets an answer that shows the change. So what the server said about a node is
+/// have changed. That at [`count_of`] a node goes up when something about the node has: its `META`, where a link leads, which names there
+/// are in a folder, or what is in a file, other than by programs in their memory (`TREE_MAP`), which begins with a change too. Each goes up before anybody gets an answer that shows the change. So what the server said about a node is
 /// what it would say again, for as long as these two are as they were *before* it was asked. Only answers about nodes below
 /// [`FIRST_OFF_DISK`] can be kept so. Not through a door.
 pub const TREE_COUNTS: u32 = 68;

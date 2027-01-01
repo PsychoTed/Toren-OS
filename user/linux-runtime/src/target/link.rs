@@ -9,6 +9,7 @@ use super::host::{Direct, FileService, Folders};
 use super::room::{self, Room};
 use super::{NOT_STARTED, direct};
 use crate::files::Disk;
+use crate::files::told::Since;
 use crate::text::label;
 use alloc::boxed::Box;
 use alloc::vec::Vec;
@@ -485,6 +486,24 @@ impl Shared {
             file.shares_writes = self.disk.shares_writes(node).ok()?;
         }
         Some((file, at))
+    }
+
+    /// What [`Self::direct`] leads to, if it was read ahead. Otherwise whether to do that now.
+    pub fn read_kept(
+        &mut self,
+        node: Node,
+        at: u64,
+        buf: &mut [u8],
+    ) -> Result<usize, Option<Since>> {
+        match self.disk.read_kept(node, at, buf) {
+            Some(n) => Ok(n),
+            None => Err(self.disk.reads_on(node, at, buf.len())),
+        }
+    }
+
+    /// What was read ahead.
+    pub fn keep_part(&mut self, node: Node, at: u64, (since, value): (Since, Vec<u8>)) {
+        self.disk.keep_part(node, at, since, value);
     }
 
     /// To read `node`.

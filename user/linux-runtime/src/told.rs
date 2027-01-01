@@ -24,6 +24,15 @@ const MOST_LISTED: usize = if cfg!(test) { 32 } else { 8192 };
 /// So many questions before the counts are asked for: many programs are done sooner.
 const FEW: u8 = if cfg!(test) { 1 } else { 32 };
 
+/// So much of a file is read at once when a program reads it a little at a time. Less than this is the end of the file.
+pub const AHEAD: usize = 64 << 10;
+/// Parts of files that are kept: a program can read two at the same time.
+const PARTS: usize = 2;
+/// Files of which it is known where the program read last.
+const PLACES: usize = 8;
+/// So many times nothing is read ahead where it was of no use.
+const PAUSE: u8 = 8;
+
 struct Recent<K, V> {
     new: BTreeMap<K, V>,
     old: BTreeMap<K, V>,
@@ -58,7 +67,7 @@ impl<K: Ord, V> Recent<K, V> {
 
 /// The counts before a question.
 #[derive(Clone, Copy, PartialEq, Eq)]
-struct Since {
+pub struct Since {
     all: u64,
     node: u64,
 }
@@ -66,6 +75,23 @@ struct Since {
 struct Kept<V> {
     since: Since,
     value: V,
+}
+
+/// What is in a file from `start`: [`AHEAD`] bytes, or fewer up to its end.
+struct Part {
+    file: Node,
+    start: u64,
+    /// Whether the program has read there more than the piece that it was read for.
+    is_used: bool,
+    kept: Kept<Vec<u8>>,
+}
+
+/// Where a program read last.
+struct Read {
+    file: Node,
+    end: u64,
+    /// So many more times nothing is read ahead.
+    pause: u8,
 }
 
 /// For one tree. Nodes are the service's numbers, and those in answers the program's.
@@ -81,6 +107,10 @@ pub struct Told {
     lists: BTreeMap<Node, Kept<Vec<Entry>>>,
     /// How many entries these have.
     listed: usize,
+    /// The one that was read last is at the end.
+    parts: Vec<Part>,
+    /// The same.
+    reads: Vec<Read>,
 }
 
 fn key(folder: Node, name: &[u8]) -> Vec<u8> {
@@ -98,7 +128,70 @@ impl Told {
             links: Recent::new(),
             lists: BTreeMap::new(),
             listed: 0,
+            parts: Vec::new(),
+            reads: Vec::new(),
         }
+    }
+
+    /// Read from `at` what is known. `None`: the file has to be read.
+    pub fn read(&mut self, file: Node, at: u64, buf: &mut [u8]) -> Option<usize> {
+        let end = at.checked_add(buf.len() as u64)?;
+        let has = |part: &Part| {
+            let len = part.kept.value.len();
+            let is_last = len < AHEAD;
+            part.file == file && part.start <= at && (is_last || end <= part.start + len as u64)
+        };
+        let mut part = self.parts.remove(self.parts.iter().position(has)?);
+        if !Self::is_true(&self.counts, file, part.kept.since) {
+            if !part.is_used
+                && let Some(read) = self.reads.iter_mut().find(|read| read.file == file)
+            {
+                read.pause = PAUSE;
+            }
+            return None;
+        }
+        let from = usize::try_from(at - part.start).unwrap_or(usize::MAX);
+        let there = part.kept.value.get(from..).unwrap_or_default();
+        let n = there.len().min(buf.len());
+        buf[..n].copy_from_slice(&there[..n]);
+        part.is_used = true;
+        self.parts.push(part);
+        Some(n)
+    }
+
+    /// The program reads `len` bytes from `at`, which [`Self::read`] did not know. Whether more should be read at once: it has
+    /// read near there just before. What comes is for [`Self::keep_part`].
+    pub fn reads_on(&mut self, file: Node, at: u64, len: usize) -> Option<Since> {
+        let old = self.reads.iter().position(|read| read.file == file);
+        let old = old.map(|old| self.reads.remove(old));
+        if self.reads.len() == PLACES {
+            self.reads.remove(0);
+        }
+        let pause = old.as_ref().map_or(0, |old| old.pause);
+        self.reads.push(Read {
+            file,
+            end: at.saturating_add(len as u64),
+            pause: pause.saturating_sub(1),
+        });
+        let is_near = old.is_some_and(|old| old.end.abs_diff(at) < AHEAD as u64);
+        (is_near && pause == 0 && len < AHEAD)
+            .then(|| self.since(file))
+            .flatten()
+    }
+
+    /// `value` was read from `start`, [`AHEAD`] bytes if there are so many, after [`Self::reads_on`] had said `since`.
+    pub fn keep_part(&mut self, file: Node, start: u64, since: Since, value: Vec<u8>) {
+        self.parts
+            .retain(|part| part.file != file || part.start != start);
+        if self.parts.len() == PARTS {
+            self.parts.remove(0);
+        }
+        self.parts.push(Part {
+            file,
+            start,
+            is_used: false,
+            kept: Kept { since, value },
+        });
     }
 
     /// Before a question whose answer may be kept. Whether it is time to ask for the counts first ([`Self::count_with`]).

@@ -56,6 +56,11 @@ impl OpenFiles {
         self.get(open).held += 1;
     }
 
+    /// How often it is held.
+    pub fn held(&self, open: OpenFile) -> u32 {
+        self.opens.get(&open).map_or(0, |open| open.held)
+    }
+
     pub fn release(&mut self, open: OpenFile) {
         let own = self.get(open);
         own.held -= 1;

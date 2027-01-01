@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! How long things take, one line each (docs/COMPATIBILITY.md, "On Toren"): the shortest of several rounds, which
-//! what else the computer does changes least. With an argument it does each
+//! what else the computer does changes least. With `once` it does each
 //! of them once and prints no times, so that the output can be compared.
 
 use std::fs;
 use std::hint::black_box;
-use std::io::{Read, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::unix::net::UnixStream;
 use std::sync::mpsc;
 use std::thread;
@@ -13,12 +13,14 @@ use std::time::{Duration, Instant};
 
 unsafe extern "C" {
     fn getppid() -> i32;
+    fn fork() -> i32;
+    fn waitpid(pid: i32, status: *mut i32, options: i32) -> i32;
 }
 
 const FILE: &str = "tmp/speed";
 
 fn time(what: &str, rounds: u32, times: u32, mut f: impl FnMut()) {
-    if std::env::args().len() > 1 {
+    if std::env::args().any(|arg| arg == "once") {
         f();
         println!("{what}");
         return;
@@ -32,6 +34,17 @@ fn time(what: &str, rounds: u32, times: u32, mut f: impl FnMut()) {
     };
     let each = (0..rounds).map(round).min().unwrap_or(0);
     println!("{what:<40} {:>9}.{:03} us", each / 1000, each % 1000);
+}
+
+/// As a browser takes a film apart: it looks for each picture, and reads a little there.
+fn take_apart(file: &mut fs::File) {
+    let mut piece = [0u8; 8 << 10];
+    let last = file.metadata().unwrap().len() - piece.len() as u64;
+    for at in 0..40u64 {
+        file.seek(SeekFrom::Start(at * 12_000 % last)).unwrap();
+        file.read_exact(&mut piece).unwrap();
+        assert!(piece.iter().all(|byte| *byte == 7));
+    }
 }
 
 fn main() {
@@ -85,6 +98,24 @@ fn main() {
     time("all of the file read back", 4, 1, || {
         assert_eq!(fs::read(FILE).unwrap().len(), written);
     });
+    let mut film = fs::File::open(FILE).unwrap();
+    time("40 pieces of 8 KiB of it, each looked for", 10, 1, || {
+        take_apart(&mut film);
+    });
+    // The same by another process, which has got the open file, and after a moment is the last one to have it.
+    // SAFETY: there are no other threads now, and the child only reads the file and prints.
+    let reader = unsafe { fork() };
+    if reader == 0 {
+        time("the same with a file from another process", 10, 1, || {
+            take_apart(&mut film);
+        });
+        std::process::exit(0);
+    }
+    drop(film);
+    let mut status = 0;
+    // SAFETY: `status` is as large as the system writes.
+    assert_eq!(unsafe { waitpid(reader, &mut status, 0) }, reader);
+    assert_eq!(status, 0);
     // Each of these is a question to another program of Toren, which the caller sleeps to hear from.
     let look = || {
         black_box(fs::metadata(FILE).unwrap());
