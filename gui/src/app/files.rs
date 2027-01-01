@@ -248,8 +248,12 @@ pub trait HomeAccess: Send + Sync {
     fn writable(&self) -> bool;
     fn list(&self, folder: &[u8]) -> Result<Vec<HomeEntry>, FileError>;
     fn make_folder(&self, path: &[u8]) -> Result<(), FileError>;
-    /// An empty file. A backend without it makes none.
-    fn make_file(&self, _path: &[u8]) -> Result<(), FileError> {
+    /// See [`Home::make_file`]. A backend without it makes none.
+    fn make_file(&self, _path: &[u8], _bytes: &[u8]) -> Result<(), FileError> {
+        Err(FileError::Denied)
+    }
+    /// See [`Home::read_file`].
+    fn read_file(&self, _path: &[u8], _max: usize) -> Result<Vec<u8>, FileError> {
         Err(FileError::Denied)
     }
     fn remove(&self, path: &[u8]) -> Result<(), FileError>;
@@ -337,9 +341,14 @@ impl Home {
         self.access.make_folder(path)
     }
 
-    /// Make an empty file. Never replaces anything.
-    pub fn make_file(&self, path: &[u8]) -> Result<(), FileError> {
-        self.access.make_file(path)
+    /// A new file with these bytes. [`FileError::Exists`] if there is something with that name.
+    pub fn make_file(&self, path: &[u8], bytes: &[u8]) -> Result<(), FileError> {
+        self.access.make_file(path, bytes)
+    }
+
+    /// What a small file holds: at most `max` bytes, or [`FileError::TooLarge`].
+    pub fn read_file(&self, path: &[u8], max: usize) -> Result<Vec<u8>, FileError> {
+        self.access.read_file(path, max)
     }
 
     /// Remove a file, a link or an empty folder, for good.
@@ -457,6 +466,11 @@ pub struct WantedPick {
     /// Another window of the file manager, at the folder `name`
     /// ([`Task::ShowFolder`](super::Task::ShowFolder)); nothing else is set then.
     pub show: bool,
+    /// Start the program with the id `name` ([`Task::StartProgram`](super::Task::StartProgram)); nothing else is set then.
+    pub program: bool,
+    /// The user chooses a program for a shortcut ([`Task::ChooseProgram`](super::Task::ChooseProgram)); nothing else is set
+    /// then.
+    pub choose_program: bool,
     /// The list of what every app may do ([`Task::ShowRights`](super::Task::ShowRights)); nothing else is set then.
     pub rights: bool,
     /// Read-write instead of read only. Always set for a save.
@@ -469,6 +483,17 @@ pub struct WantedPick {
 }
 
 impl WantedPick {
+    /// The answer is only whether it was done ([`App::opened_in_app`](super::App::opened_in_app)).
+    pub fn is_order(&self) -> bool {
+        self.in_app
+            || self.start
+            || self.choose
+            || self.show
+            || self.program
+            || self.choose_program
+            || self.rights
+    }
+
     /// One that asks for nothing yet.
     pub(super) const NONE: Self = Self {
         save: false,
@@ -478,6 +503,8 @@ impl WantedPick {
         start: false,
         choose: false,
         show: false,
+        program: false,
+        choose_program: false,
         rights: false,
         write: false,
         name: String::new(),

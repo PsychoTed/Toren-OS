@@ -332,8 +332,14 @@ pub fn menus(files: &Files) -> (Vec<MenuItem<Msg>>, Vec<MenuItem<Msg>>) {
 }
 
 /// What the menu of the desktop has besides.
-pub fn desktop_item() -> MenuItem<Msg> {
-    menu_item(Text::id(ids::SHOW_IN_FILES)).on_press(Msg::ShowInFiles)
+pub fn desktop_items(files: &Files) -> [MenuItem<Msg>; 2] {
+    let shortcut = menu_item(Text::id(ids::NEW_SHORTCUT));
+    let shortcut = match files.ready() {
+        true => shortcut.on_press(Msg::NewShortcut),
+        false => shortcut,
+    };
+    let show = menu_item(Text::id(ids::SHOW_IN_FILES)).on_press(Msg::ShowInFiles);
+    [shortcut, show]
 }
 
 /// The list of a place with its menus: of the selected entry, and of the

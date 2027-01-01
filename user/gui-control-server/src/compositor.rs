@@ -15,7 +15,7 @@ use toren_gui_proto::{
     WindowState,
     control::{Request, Session},
     installed::Name,
-    pick::MAX_PICK_NAME_BYTES,
+    pick::{MAX_PICK_NAME_BYTES, valid_name},
     powerbox::Failure,
 };
 
@@ -695,6 +695,24 @@ impl<T> Compositor<T> {
         })
     }
 
+    /// A shortcut ([`toren_gui_proto::shortcut`]) for the desktop's own window to put there, with the program's name.
+    pub fn give_shortcut(&mut self, client: u64, name: &str, handle: T) -> Result<(), Failure> {
+        if !valid_name(name) {
+            return Err(Failure::Malformed);
+        }
+        let mut stored = [0; MAX_PICK_NAME_BYTES];
+        stored[..name.len()].copy_from_slice(name.as_bytes());
+        self.results.queue(PickResult {
+            client,
+            serial: self.picker.take_serial(),
+            chosen: Some((ObjectKind::Shortcut, handle)),
+            given: true,
+            ended: PickEnd::Done,
+            name: stored,
+            name_len: name.len() as u8,
+        })
+    }
+
     /// A program from a file to start, or to say that it cannot.
     pub fn take_program(&mut self) -> Option<Program<T>> {
         self.program.take()
@@ -921,6 +939,8 @@ impl<T> Compositor<T> {
                                 | PickKind::StartFile
                                 | PickKind::ShowFolder
                                 | PickKind::ShowRights
+                                | PickKind::StartProgram
+                                | PickKind::ChooseProgram
                         ) {
                             CompositorEvent::StateRequested
                         } else {
@@ -1073,7 +1093,13 @@ impl<T> Compositor<T> {
         }
         if let (Some(request), Some(app)) = (reply.pick, client.app) {
             self.picker.start(client.id, app, request);
-            if matches!(request.kind, PickKind::ShowFolder | PickKind::ShowRights) {
+            if matches!(
+                request.kind,
+                PickKind::ShowFolder
+                    | PickKind::ShowRights
+                    | PickKind::StartProgram
+                    | PickKind::ChooseProgram
+            ) {
                 // One press opens one window.
                 client.input_at = None;
             }
@@ -2432,6 +2458,26 @@ mod tests {
         let again = host.call(&mut client, show, None);
         assert_eq!(again, CompositorEvent::Rejected(Rejection::NotAllowed));
         assert!(host.compositor.picker.next_page().is_none());
+    }
+
+    #[test]
+    fn a_shortcut_comes_with_its_program_s_name_and_nothing_after_it() {
+        let mut host = Harness::new();
+        let mut client = ready(&mut host, 1);
+        let give = |host: &mut Harness, name| {
+            let handle = Buffer::Valid(7);
+            host.compositor.give_shortcut(client.id(), name, handle)
+        };
+        assert_eq!(give(&mut host, "a/b"), Err(Failure::Malformed));
+        assert_eq!(give(&mut host, "Mines"), Ok(()));
+        let id = client.id();
+        assert_eq!(host.compositor.chosen(id).unwrap().0, "Mines");
+        let event = host.call(&mut client, ClientEvent::NextEvent, None);
+        let CompositorEvent::FileChosen { serial, kind } = event else {
+            panic!("{event:?}");
+        };
+        assert!(serial != 0 && kind == ObjectKind::Shortcut);
+        assert!(!host.compositor.has_pick_result(id));
     }
 
     #[test]

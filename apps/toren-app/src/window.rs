@@ -694,7 +694,12 @@ fn run_window<A: App>(
                 // The data folder, or the file the app asked the user for.
                 CompositorEvent::FileChosen { serial, kind } => {
                     let handle = handle.ok_or(Error::InvalidArgument)?;
-                    if Some(serial) == data_serial && kind == ObjectKind::Folder {
+                    if kind == ObjectKind::Shortcut {
+                        // One that cannot be read is not made.
+                        if let Some(bytes) = crate::shortcut::read(handle) {
+                            ui.set_shortcut(name, bytes);
+                        }
+                    } else if Some(serial) == data_serial && kind == ObjectKind::Folder {
                         crate::data::arrived(Some(handle));
                     } else {
                         let file = toren_fs::FileHandle::from_received(handle);
@@ -795,7 +800,7 @@ fn run_window<A: App>(
         {
             busy = true;
             let request = picks::request(&wanted);
-            if wanted.in_app || wanted.start || wanted.choose || wanted.show || wanted.rights {
+            if wanted.is_order() {
                 ui.set_opened_in_app(match request {
                     Some((request, _)) => {
                         let texts = picks::texts(&wanted, "");

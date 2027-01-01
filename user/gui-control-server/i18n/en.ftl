@@ -51,6 +51,10 @@ menu-proton-question = Get Proton?
 menu-proton-why = It draws with Direct3D
 menu-proton-get = Get Proton
 menu-open-question = Open this type with
+menu-shortcut = Put on the desktop
+menu-shortcut-question = Shortcut to
+shortcut-no-program = The program of this shortcut is not installed
+shortcut-not-made = No shortcut to { $app } could be made
 
 # Shown when an entry's app is not installed yet.
 # Secure attention view (Ctrl+Alt+Del): the letter in brackets is the key.

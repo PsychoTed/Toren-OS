@@ -72,6 +72,8 @@ mod launcher;
 #[cfg(any(target_os = "none", test))]
 mod launch_focus;
 
+#[cfg(target_os = "none")]
+mod shortcut;
 #[cfg(any(target_os = "none", test))]
 mod start_note;
 
@@ -202,7 +204,7 @@ mod target {
     use super::launch_focus::{CommandWindows, LaunchFocus};
     use super::launch_worker::Worker;
     use super::launcher::{Menu, MenuAction};
-    use super::picker::{Page, PageApp, Step};
+    use super::picker::{Page, PageApp, Step, Wanted};
     use super::pixels::{BYTES, DAMAGE, Pixels, ROW};
     use super::placement::{
         Action, FIRST_ROOM, Frame, HEIGHT, Mark, Placement, Point, Refit, Side, TITLE, WIDTH,
@@ -1020,6 +1022,26 @@ mod target {
                         }
                     }
                 }
+                // Something with a program in Files. Nothing is started or asked behind the secure attention view.
+                let mut started = None;
+                if let Some(wanted) = compositor.picker().take_wanted()
+                    && !trusted.get()
+                {
+                    match wanted {
+                        Wanted::Start(id) => {
+                            let managed = pixels.managed.as_deref();
+                            match managed.and_then(|managed| managed.program(&id)) {
+                                Some(program) => {
+                                    started = Some(start_of(program));
+                                    // It goes the way of a click in the menu.
+                                    bits |= INPUT_READY;
+                                }
+                                None => pixels.notify("shortcut-no-program", "", true)?,
+                            }
+                        }
+                        Wanted::Choice => pixels.ask_program()?,
+                    }
+                }
                 let mut left_trusted = false;
                 if bits & INPUT_READY != 0
                     && let Some(handle) = input
@@ -1041,7 +1063,7 @@ mod target {
                         .as_ref()
                         .and_then(|m| m.menu.as_ref())
                         .map(Menu::state);
-                    let mut menu_action = None;
+                    let mut menu_action = started;
                     let mut popup_answer = None;
                     // Relative motion arrives one axis at a time. Evaluate
                     // intent once per input batch, after both axes have moved.
@@ -1658,13 +1680,7 @@ mod target {
                     {
                         match answer {
                             PopupAnswer::Start(id) => {
-                                menu_action = managed.program(&id).map(|program| match program {
-                                    Program::Own(app) => MenuAction::Launch {
-                                        index: app as u32,
-                                        place: "",
-                                    },
-                                    Program::Installed(app) => MenuAction::Installed(app, None),
-                                });
+                                menu_action = managed.program(&id).map(start_of);
                             }
                             PopupAnswer::Pin(id, on) => {
                                 let program = managed.program(&id);
@@ -1801,6 +1817,23 @@ mod target {
                             let name = super::i18n::text(super::apps::APPS[app].label);
                             let message = if on { "dock-full" } else { "dock-not-pinned" };
                             pixels.notify(message, name, true)?;
+                        }
+                        if let Some(MenuAction::Shortcut(program)) = menu_action
+                            && let Some(managed) = pixels.managed.as_deref()
+                            && let Some(apps) = managed.menu.as_ref().map(|menu| menu.apps)
+                        {
+                            let desk = (0..slots.len()).find(|&slot| {
+                                managed.layout.is_desk(slot) && slots[slot].is_some()
+                            });
+                            let made = desk.ok_or(Error::WouldBlock).and_then(|desk| {
+                                let (name, memory) = super::shortcut::make(program, apps)?;
+                                compositor
+                                    .give_shortcut(desk as u64, name.as_str(), memory)
+                                    .map_err(|_| Error::WouldBlock)
+                            });
+                            if made.is_err() {
+                                pixels.notify("shortcut-not-made", program.name(apps), true)?;
+                            }
                         }
                         if let Some(MenuAction::OpenWithOwn(app)) = menu_action {
                             let path = compositor.picker().opening().map(|(_, path)| path);
@@ -2635,6 +2668,17 @@ mod target {
     /// Whether one of Toren's own apps is to start without the internet. Without the worker nobody can say so, or change it.
     fn is_without_internet(installed: Option<&InstalledWorker>, app: u32) -> bool {
         installed.is_some_and(|installed| installed.own.is_without_internet(app as usize))
+    }
+
+    /// What a click on the program in the menu does.
+    fn start_of(program: Program) -> MenuAction {
+        match program {
+            Program::Own(app) => MenuAction::Launch {
+                index: app as u32,
+                place: "",
+            },
+            Program::Installed(app) => MenuAction::Installed(app, None),
+        }
     }
 
     /// A free slot for a new window, in tables that have room for it. There are as many as the computer has memory for
@@ -6185,6 +6229,16 @@ mod target {
             }
             self.show_question()?;
             Ok(true)
+        }
+
+        /// Have the Apps menu ask which program a new shortcut is to ([`Menu::ask_program`]).
+        fn ask_program(&mut self) -> Result<(), Error> {
+            let managed = self.managed.as_deref_mut();
+            if let Some(menu) = managed.and_then(|managed| managed.menu.as_mut()) {
+                menu.ask_program();
+                self.show_question()?;
+            }
+            Ok(())
         }
 
         /// Show a notice about an app for a while.
