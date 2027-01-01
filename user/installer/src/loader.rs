@@ -23,8 +23,20 @@ const FILE_MAX: u32 = 8 << 20;
 /// An allocation table that is larger is not in a partition that Toren made.
 const TABLE_MAX: u64 = 4 << 20;
 
+/// Firmware keeps a few folders there at most.
+const FOLDERS_MAX: usize = 1000;
+
 const DAMAGED: &str = "the start partition is damaged";
 const FULL: &str = "the start partition has no room for the new boot loader";
+
+/// Why there is no new boot loader.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Failure {
+    /// The old one is as it was.
+    Kept(&'static str),
+    /// The sector that names the file could not be written, so the disk may not start.
+    Unsure(&'static str),
+}
 
 /// The partition, or an image of one.
 pub trait Blocks {
@@ -81,6 +93,10 @@ fn u32_at(data: &[u8], at: usize) -> u32 {
     u32::from_le_bytes([data[at], data[at + 1], data[at + 2], data[at + 3]])
 }
 
+fn first_cluster(entry: &[u8; ENTRY]) -> u32 {
+    (u16_at(entry, 20) << 16 | u16_at(entry, 26)) & END
+}
+
 struct Fat {
     cluster_bytes: u64,
     /// Where each copy of the table begins.
@@ -89,7 +105,6 @@ struct Fat {
     /// One for each cluster, and the two before the first.
     table: Vec<u32>,
     root: u32,
-    info: u64,
 }
 
 impl Fat {
@@ -126,7 +141,6 @@ impl Fat {
             data,
             table: table.iter().map(|&e| u32::from_le_bytes(e)).collect(),
             root: u32_at(&boot, 44),
-            info: u64::from(u16_at(&boot, 48)) * SECTOR,
         })
     }
 
@@ -166,7 +180,7 @@ impl Fat {
                         && entry[11] & 0x08 == 0
                         && is_folder == (depth + 1 < PATH.len())
                     {
-                        let first = u16_at(entry, 20) << 16 | u16_at(entry, 26);
+                        let first = first_cluster(entry);
                         found = Some((
                             self.place(number) + (n * ENTRY) as u64,
                             first,
@@ -183,6 +197,66 @@ impl Fat {
             folder = found.1;
         }
         Err(DAMAGED)
+    }
+
+    /// Neighbouring clusters, as ranges in the partition.
+    fn ranges(&self, clusters: &[u32]) -> Vec<(u64, usize)> {
+        let length = self.cluster_bytes as usize;
+        clusters
+            .chunk_by(|a, b| a + 1 == *b)
+            .map(|run| (self.place(run[0]), run.len() * length))
+            .collect()
+    }
+
+    /// Whether the file's old clusters are its alone, and the new ones really nobody's. In a damaged file system giving the old ones
+    /// back could take them from another file.
+    fn is_alone(
+        &self,
+        disk: &mut impl Blocks,
+        own: u64,
+        old: &[u32],
+        free: &[u32],
+    ) -> Result<bool, &'static str> {
+        let mut ours = vec![false; self.table.len()];
+        for &cluster in old.iter().chain(free) {
+            ours[cluster as usize] = true;
+        }
+        let points = |&&next: &&u32| ours.get((next & END) as usize) == Some(&true);
+        // Each but the first is named by the one before it in the chain.
+        if self.table.iter().filter(points).count() != old.len() - 1 {
+            return Ok(false);
+        }
+        let mut folders = vec![self.root];
+        let mut at = 0;
+        while let Some(&folder) = folders.get(at) {
+            at += 1;
+            'folder: for number in self.chain(folder)? {
+                let mut cluster = vec![0u8; self.cluster_bytes as usize];
+                read_at(disk, self.place(number), &mut cluster)?;
+                for (n, entry) in cluster.as_chunks::<ENTRY>().0.iter().enumerate() {
+                    if entry[0] == 0 {
+                        break 'folder;
+                    }
+                    // Deleted, the folder itself and the one above it, and names.
+                    if matches!(entry[0], 0xE5 | b'.') || entry[11] & 0x08 != 0 {
+                        continue;
+                    }
+                    let first = first_cluster(entry);
+                    if ours.get(first as usize) == Some(&true)
+                        && self.place(number) + (n * ENTRY) as u64 != own
+                    {
+                        return Ok(false);
+                    }
+                    if entry[11] & 0x10 != 0 {
+                        if folders.len() >= FOLDERS_MAX {
+                            return Ok(false);
+                        }
+                        folders.push(first);
+                    }
+                }
+            }
+        }
+        Ok(true)
     }
 
     /// Set these entries in every copy of the table.
@@ -223,50 +297,82 @@ pub fn read(disk: &mut impl Blocks) -> Result<Vec<u8>, &'static str> {
     }
     let mut file = vec![0u8; size as usize];
     let chain = fat.chain(first)?;
-    if (chain.len() as u64) < u64::from(size).div_ceil(fat.cluster_bytes) {
+    if chain.len() as u64 != u64::from(size).div_ceil(fat.cluster_bytes) {
         return Err(DAMAGED);
     }
-    for (piece, cluster) in file.chunks_mut(fat.cluster_bytes as usize).zip(chain) {
-        read_at(disk, fat.place(cluster), piece)?;
+    let mut rest = &mut file[..];
+    for (at, length) in fat.ranges(&chain) {
+        let (now, later) = rest.split_at_mut(length.min(rest.len()));
+        read_at(disk, at, now)?;
+        rest = later;
     }
     Ok(file)
 }
 
+/// Whether a program has a signature for Secure Boot (a certificate table in its PE header). Nobody checks it here.
+pub fn is_signed(program: &[u8]) -> bool {
+    let number = |at: usize| {
+        let bytes = program.get(at..at.checked_add(4)?)?;
+        Some(u32_at(bytes, 0) as usize)
+    };
+    // The header's place; then its signature (4 bytes) and the file header (20). PE32+ has its table of directories 112
+    // bytes further on, and the certificates are the fifth: where, and how long.
+    let length = |header: usize| {
+        let optional = header.checked_add(24)?;
+        let is_plus = number(optional)? & 0xFFFF == 0x20B;
+        (number(header)? == 0x4550 && is_plus).then(|| number(optional + 112 + 4 * 8 + 4))?
+    };
+    number(0x3C)
+        .and_then(length)
+        .is_some_and(|length| length > 0)
+}
+
 /// Put `new` in the boot loader's place.
-pub fn replace(disk: &mut impl Blocks, new: &[u8]) -> Result<(), &'static str> {
+pub fn replace(disk: &mut impl Blocks, new: &[u8]) -> Result<(), Failure> {
+    let (mut fat, entry, old, first) = prepare(disk, new).map_err(Failure::Kept)?;
+    // One sector of the folder: from here it is the new one.
+    let at = entry % SECTOR;
+    let mut sector = [0u8; SECTOR as usize];
+    read_at(disk, entry - at, &mut sector).map_err(Failure::Kept)?;
+    let fields = &mut sector[at as usize..][..ENTRY];
+    fields[20..22].copy_from_slice(&((first >> 16) as u16).to_le_bytes());
+    fields[26..28].copy_from_slice(&(first as u16).to_le_bytes());
+    fields[28..32].copy_from_slice(&(new.len() as u32).to_le_bytes());
+    write_at(disk, entry - at, &sector).map_err(Failure::Unsure)?;
+    // The new one is in place. If this fails, some clusters stay unused.
+    let _ = fat.set(disk, old.into_iter().map(|cluster| (cluster, 0)));
+    Ok(())
+}
+
+/// Write `new` into free clusters, with their chain. Returns where the file's entry is, its old clusters and its new first one.
+fn prepare(disk: &mut impl Blocks, new: &[u8]) -> Result<(Fat, u64, Vec<u32>, u32), &'static str> {
     let mut fat = Fat::open(disk)?;
-    let (entry, first, _) = fat.find(disk)?;
+    let (entry, first, size) = fat.find(disk)?;
     let old = fat.chain(first)?;
-    let size = u32::try_from(new.len()).map_err(|_| FULL)?;
+    if size == 0 || old.len() as u64 != u64::from(size).div_ceil(fat.cluster_bytes) {
+        return Err(DAMAGED);
+    }
     let needed = new.len().div_ceil(fat.cluster_bytes as usize);
     let free: Vec<u32> = (2..fat.table.len() as u32)
         .filter(|&n| fat.table[n as usize] & END == 0)
         .take(needed)
         .collect();
-    if needed == 0 || free.len() < needed {
+    if needed == 0 || new.len() > FILE_MAX as usize || free.len() < needed {
         return Err(FULL);
     }
-    // How many are free is only advice, and is wrong from here on: "not known".
-    let mut info = [0u8; SECTOR as usize];
-    read_at(disk, fat.info, &mut info)?;
-    if fat.info != 0 && info[..4] == *b"RRaA" && info[484..488] == *b"rrAa" {
-        write_at(disk, fat.info + 488, &[0xFF; 8])?;
+    if !fat.is_alone(disk, entry, &old, &free)? {
+        return Err(DAMAGED);
     }
-    for (piece, &cluster) in new.chunks(fat.cluster_bytes as usize).zip(&free) {
-        write_at(disk, fat.place(cluster), piece)?;
+    // The firmware's number of free clusters (FSInfo) is only advice, and lies in the block of the boot sector: it stays.
+    let mut rest = new;
+    for (at, length) in fat.ranges(&free) {
+        let (now, later) = rest.split_at(length.min(rest.len()));
+        write_at(disk, at, now)?;
+        rest = later;
     }
     let next = free.iter().skip(1).copied().chain([END]);
     fat.set(disk, free.iter().copied().zip(next))?;
-    // One sector of the folder: from here it is the new one.
-    let at = entry % SECTOR;
-    let mut sector = [0u8; SECTOR as usize];
-    read_at(disk, entry - at, &mut sector)?;
-    let fields = &mut sector[at as usize..][..ENTRY];
-    fields[20..22].copy_from_slice(&((free[0] >> 16) as u16).to_le_bytes());
-    fields[26..28].copy_from_slice(&(free[0] as u16).to_le_bytes());
-    fields[28..32].copy_from_slice(&size.to_le_bytes());
-    write_at(disk, entry - at, &sector)?;
-    fat.set(disk, old.into_iter().map(|cluster| (cluster, 0)))
+    Ok((fat, entry, old, free[0]))
 }
 
 #[cfg(test)]
@@ -383,13 +489,22 @@ mod tests {
         let (old, new) = (loader(1, 30_001), loader(2, 50_500));
         let before = partition(&old);
         assert_eq!(read(&mut before.clone()).unwrap(), old);
-        let (mut writes, mut was_new) = (0, false);
+        let (mut writes, mut was_new, mut unsure, mut whole) = (0, false, 0, false);
         loop {
             let mut image = Image(before.0.clone(), writes);
-            let done = replace(&mut image, &new).is_ok();
+            let result = replace(&mut image, &new);
+            let done = result.is_ok();
             let now = file(&image, PATH);
             assert!(now == new || now == old && !was_new && !done, "{writes}");
             was_new = now == new;
+            // What it says is what is there. Only giving the old clusters back may fail without a word.
+            assert_eq!(done, was_new);
+            match result {
+                Ok(()) => whole |= image.1 == 0,
+                Err(Failure::Kept(_)) => assert!(now == old),
+                Err(Failure::Unsure(_)) => unsure += 1,
+            }
+            assert_eq!(image.0[..512], before.0[..512]);
             assert_eq!(read(&mut image).unwrap(), now);
             assert_eq!(
                 file(&image, "/EFI/BOOT/other-with-a-long-name.txt"),
@@ -397,7 +512,11 @@ mod tests {
             );
             assert_eq!(file(&image, "/after.txt"), b"after");
             if done {
-                break;
+                let (left, all) = (free(&mut image), free(&mut before.clone()));
+                // Everything was written.
+                if left + new.len().div_ceil(512) == all + old.len().div_ceil(512) {
+                    break;
+                }
             }
             // Run again, it finishes.
             image.1 = usize::MAX;
@@ -405,7 +524,9 @@ mod tests {
             assert_eq!(file(&image, PATH), new);
             writes += 1;
         }
-        assert!(writes > 15);
+        // Neighbouring clusters are written together.
+        assert!((15..40).contains(&writes), "{writes}");
+        assert!(unsure == 1 && whole);
     }
 
     #[test]
@@ -427,16 +548,64 @@ mod tests {
     fn without_room_or_sense_nothing_is_written() {
         let mut image = partition(&loader(1, 1000));
         let before = image.0.clone();
-        assert_eq!(replace(&mut image, &loader(2, 40 << 20)), Err(FULL));
-        assert_eq!(replace(&mut image, &[]), Err(FULL));
+        assert_eq!(
+            replace(&mut image, &loader(2, 40 << 20)),
+            Err(Failure::Kept(FULL))
+        );
+        assert_eq!(replace(&mut image, &[]), Err(Failure::Kept(FULL)));
         assert!(image.0 == before);
         // A chain that loops, and something else than FAT32.
         let fat = Fat::open(&mut image).unwrap();
         let (_, first, _) = fat.find(&mut image).unwrap();
         let at = fat.copies[0] as usize + first as usize * 4;
         image.0[at..at + 4].copy_from_slice(&first.to_le_bytes());
-        assert_eq!(replace(&mut image, b"new"), Err(DAMAGED));
+        assert_eq!(replace(&mut image, b"new"), Err(Failure::Kept(DAMAGED)));
         image.0[510] = 0;
         assert!(read(&mut image).is_err());
+    }
+
+    #[test]
+    fn clusters_that_another_file_has_too_are_not_given_back() {
+        let image = partition(&loader(1, 5000));
+        let fat = Fat::open(&mut image.clone()).unwrap();
+        let (entry, first, _) = fat.find(&mut image.clone()).unwrap();
+        let refused = |change: &dyn Fn(&mut Vec<u8>)| {
+            let mut image = image.clone();
+            change(&mut image.0);
+            let before = image.0.clone();
+            assert_eq!(replace(&mut image, b"new"), Err(Failure::Kept(DAMAGED)));
+            assert!(image.0 == before);
+        };
+        let table = fat.copies[0] as usize;
+        // Another chain runs into it.
+        refused(&|disk| {
+            let other = table + 4 * (fat.table.len() - 1);
+            disk[other..other + 4].copy_from_slice(&(first + 2).to_le_bytes());
+        });
+        // Another file begins in it: the first one in the root folder.
+        refused(&|disk| {
+            let root = fat.place(fat.root) as usize;
+            let name = disk[root..].windows(11).position(|w| w == b"AFTER   TXT");
+            let other = root + name.unwrap() + 26;
+            disk[other..other + 2].copy_from_slice(&((first + 1) as u16).to_le_bytes());
+        });
+        // It is longer than its size says.
+        refused(&|disk| disk[entry as usize + 28..][..4].copy_from_slice(&100u32.to_le_bytes()));
+    }
+
+    #[test]
+    fn a_signature_is_seen() {
+        let mut program = vec![0u8; 1024];
+        assert!(!is_signed(&program));
+        program[0x3C] = 0x80;
+        program[0x80..0x84].copy_from_slice(b"PE\0\0");
+        program[0x98..0x9A].copy_from_slice(&0x20Bu16.to_le_bytes());
+        assert!(!is_signed(&program));
+        program[0x98 + 148] = 8;
+        assert!(is_signed(&program));
+        assert!(!is_signed(&program[..0x98 + 148]));
+        program[0x3C..0x40].fill(0xFF);
+        assert!(!is_signed(&program));
+        assert!(!is_signed(b"MZ"));
     }
 }

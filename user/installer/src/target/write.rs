@@ -185,16 +185,20 @@ impl loader::Blocks for Packed<'_> {
     }
 }
 
-/// The boot loader for the disk's first partition, if it has another one.
+/// The boot loader for the disk's first partition, if it has another one of the same kind. Signed for Secure Boot it is Toren's own
+/// (boot/selector), which starts the slots in another way than Limine: one in the place of the other could not start the version that
+/// is on the disk.
 pub fn newer_loader(block: Handle, images: &Images) -> Result<Option<Vec<u8>>, &'static str> {
     let new = loader::read(&mut Packed(&images.selector))?;
     let old = loader::read(&mut open(block, PART_ESP)?)?;
-    Ok((new != old).then_some(new))
+    let same_kind = loader::is_signed(&new) == loader::is_signed(&old);
+    Ok((same_kind && new != old).then_some(new))
 }
 
 /// Put it there. The disk can start at every moment.
-pub fn write_loader(block: Handle, new: &[u8]) -> Result<(), &'static str> {
-    loader::replace(&mut open(block, PART_ESP)?, new)
+pub fn write_loader(block: Handle, new: &[u8]) -> Result<(), loader::Failure> {
+    let mut esp = open(block, PART_ESP).map_err(loader::Failure::Kept)?;
+    loader::replace(&mut esp, new)
 }
 
 /// Replace the selector's menu, `at` bytes from its start: one 512-byte sector changes.

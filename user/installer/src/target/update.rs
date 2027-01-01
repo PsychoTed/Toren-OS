@@ -24,6 +24,7 @@ use super::write::{self, Images};
 use super::*;
 use crate::blockproto::{UPDATE_CONVERT, UPDATE_NONE, UPDATE_SLOTS};
 use crate::boot_slots::{LOCATOR_AT, Locator, Numbers};
+use crate::loader::Failure;
 use crate::slot::TOO_LARGE;
 use alloc::vec::Vec;
 use tfs::keys::read_area;
@@ -230,7 +231,13 @@ pub fn update(block: Handle, expected: &str, typed: &str) -> u32 {
             })?;
             // A start partition that cannot be read keeps its boot loader: it may start all the same.
             let loader = match plan {
-                Plan::Slot(..) => write::newer_loader(block, &images).unwrap_or_default(),
+                Plan::Slot(..) => write::newer_loader(block, &images).unwrap_or_else(|why| {
+                    say!(
+                        "installer: WARNING {why}: the program that shows the first start menu is \
+                         left as it is\n"
+                    );
+                    None
+                }),
                 Plan::Whole { .. } => None,
             };
             Ok((found, plan, numbers, loader))
@@ -292,10 +299,18 @@ pub fn update(block: Handle, expected: &str, typed: &str) -> u32 {
     }
     if let Some(loader) = loader {
         say!("installer: replacing the program that shows the first start menu\n");
-        if let Err(why) = write::write_loader(block, &loader) {
-            say!(
+        match write::write_loader(block, &loader) {
+            Ok(()) => {}
+            Err(Failure::Kept(why)) => say!(
                 "installer: WARNING {why}. The one you had is still there, and the rest is done.\n"
-            );
+            ),
+            Err(Failure::Unsure(why)) => {
+                say!(
+                    "installer: FAIL {why}. The disk may not start. Run the update from the stick \
+                     again. Your files were not touched.\n"
+                );
+                return 1;
+            }
         }
     }
     match plan {
@@ -355,8 +370,8 @@ fn explain(disk: &Disk, found: &Found, plan: &Plan, loader: bool, expected: &str
     }
     if loader {
         say!(
-            "The program that shows the first start menu is replaced too, by the one that this stick \
-             started with.\n"
+            "The program that shows the first start menu is replaced too, by the one on \
+             this stick.\n"
         );
     }
     if found.from == From::ThisBoot {
