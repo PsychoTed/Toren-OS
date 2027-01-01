@@ -2653,6 +2653,10 @@ name = "toren-bus"
 version = "0.1.0"
 
 [[package]]
+name = "toren-drivers"
+version = "0.1.0"
+
+[[package]]
 name = "toren-flatpak"
 version = "0.1.0"
 dependencies = [

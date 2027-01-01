@@ -71,6 +71,12 @@ tools/driver-vm/try-sound.sh $W/sound/arch/x86/boot/bzImage $W/sound.gz 1024 256
 CARD=ac97 tools/driver-vm/try-sound.sh $W/sound/arch/x86/boot/bzImage $W/sound.gz 1024
 ```
 
+**The lists of devices** (`devices/`) follow from the drivers that a guest has. After a change of Linux or of a `.config` here:
+
+```sh
+tools/driver-vm/device-list.py network $W/wifi     # and: sound $W/sound, graphics $W/graphics, built with `graphics` alone
+```
+
 **The graphics guest** (ADR-0071, step 5) is begun: `graphics.config` is its Linux. Whether a card starts with that Linux and Mesa, and draws, is
 tried first without Toren, on a stick that starts Linux directly ("Graphics" in [docs/DRIVER_VM.md](../../docs/DRIVER_VM.md)). It has no driver for the
 disks inside the computer.

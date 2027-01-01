@@ -634,12 +634,20 @@ update_check() {
         # The new version goes into the free slot, on trial. Nothing else on the disk changes but
         # the menu, and the disk starts the version it had.
         python3 -I tests/gpt_disk.py keep "$disk" 1,4 || { echo "keep"; return; }
+        # Another boot loader in the first partition is replaced too. As long as the right one: how many clusters are free is
+        # not written down again, and `fsck.fat` would say so.
+        mcopy -n -i "$disk@@1M" ::/EFI/BOOT/BOOTX64.EFI "$disk.efi" &&
+            printf 'another one' | dd of="$disk.efi" bs=1 seek=4096 conv=notrunc status=none &&
+            mcopy -o -i "$disk@@1M" "$disk.efi" ::/EFI/BOOT/BOOTX64.EFI && ! new_selector "$disk" || { echo "another boot loader"; return; }
+        rm -f "$disk.efi"
         extra_boot update "$OUT/iso-cases-update.iso" &&
+            grep -aqF 'installer: replacing the program that shows the first start menu' "$log" && ! grep -aqF WARNING "$log" &&
             grep -aqF 'installer: done. The new version is on the disk.' "$log" &&
             grep -aqF 'At start: language sv, keyboard se.' "$log" || { echo "the update boot"; return; }
         python3 -I tests/gpt_disk.py kept "$disk" 1,4 ||
             { echo "the update wrote outside the start partition and the free slot"; return; }
         [[ $(menu_of "$disk") = "a trial" ]] && new_system "$disk" 4 || { echo "the new version in slot B"; return; }
+        new_selector "$disk" || { echo "the boot loader was not replaced"; return; }
         # OVMF keeps its boot order in this file, and the start from the stick took the disk out of it.
         mdel -i "$disk@@1M" ::/NvVars || { echo "NvVars"; return; }
         extra_boot usual && grep -aqE '^TEST: tfs_disk phase=read pass' "$OUT/$name-usual.log" ||
