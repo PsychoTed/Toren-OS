@@ -37,9 +37,9 @@ impl Tree {
     }
 }
 
-#[allow(dead_code)] // the installer, which shares this file, has no trees
 impl<D: BlockDevice> Service<D> {
     /// `TREE_COUNTS`.
+    #[allow(dead_code)] // the installer, which shares this file, serves nobody
     pub fn lend_counts(
         &mut self,
         id: usize,

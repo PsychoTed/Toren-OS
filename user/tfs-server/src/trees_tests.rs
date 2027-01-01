@@ -3367,6 +3367,36 @@ fn same_list(
     assert!(list.eq(there));
 }
 
+/// The installer has the service for itself and never tells it that somebody is done. A folder that it has listed and then
+/// emptied is empty.
+#[test]
+fn lists_without_the_loop() {
+    struct Own(Shared);
+    impl Channel for Own {
+        fn call(
+            &mut self,
+            op: u32,
+            message: &mut [u8; 4080],
+            len: usize,
+        ) -> Result<(u32, usize), HostError> {
+            let (service, now) = &mut *self.0.borrow_mut();
+            let request = message[..len].to_vec();
+            Ok(service.handle_tree(0, op, &request, message, *now))
+        }
+    }
+    let shared = service();
+    let root = open(&shared, 0).root();
+    let mut files = Disk::new(Own(shared), root);
+    let folder = files.create(root, b"a", Kind::Folder, 0o755).unwrap();
+    files.create(folder, b"one", Kind::File, 0o644).unwrap();
+    assert_eq!(files.list(folder).unwrap().len(), 1);
+    files.create(folder, b"two", Kind::File, 0o644).unwrap();
+    assert_eq!(files.list(folder).unwrap().len(), 2);
+    files.remove(folder, b"one").unwrap();
+    files.remove(folder, b"two").unwrap();
+    assert!(files.list(folder).unwrap().is_empty());
+}
+
 /// A list that takes many answers is made once, for all who ask for it, and a change is seen by everybody.
 #[test]
 fn long_lists() {
