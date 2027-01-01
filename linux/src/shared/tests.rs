@@ -1362,6 +1362,65 @@ fn positions() {
     assert_eq!(child.open_state(kept).position, len + 10);
 }
 
+/// The last one who has an open file keeps the position itself again, until it gives the file away.
+#[test]
+fn a_position_comes_back() {
+    let near = group();
+    let asked = Rc::new(Cell::new(0));
+    let mut parent = Member::new(Counts(near.clone(), asked.clone()), PID);
+    let open = parent.open(raw::O_RDWR, None);
+    let fork = |parent: &mut Member<Counts>| {
+        parent.hold_open(open);
+        let holds = vec![Hold::Open(open)];
+        let (pid, process) = parent.fork(holds, Namespaces::default(), false).unwrap();
+        Member::new(Near(near.0.clone(), process), pid)
+    };
+    let mut child = fork(&mut parent);
+    let at = |position| OpenState {
+        position,
+        flags: raw::O_RDWR,
+    };
+    parent.set_open_state(open, at(3));
+    parent.flush();
+    // Two hold it, one of them twice.
+    child.hold_open(open);
+    assert_eq!(child.open_state(open), at(3));
+    assert_eq!(child.own_position(open), None);
+    parent.release_open(open);
+    parent.flush();
+    assert_eq!(child.move_on(open, 4, 6), (3, 3));
+    assert_eq!(child.own_position(open), Some(&mut 6));
+    child.release_open(open);
+    child.set_open_state(open, at(1));
+    assert_eq!(child.open_state(open), at(1));
+
+    // The same, asked for otherwise, and given away once more.
+    let mut parent = Member::new(Counts(near.clone(), asked.clone()), PID);
+    let open = parent.open(raw::O_RDWR, None);
+    let fork = |parent: &mut Member<Counts>| {
+        parent.hold_open(open);
+        let holds = vec![Hold::Open(open)];
+        let (pid, process) = parent.fork(holds, Namespaces::default(), false).unwrap();
+        Member::new(Near(near.0.clone(), process), pid)
+    };
+    let mut child = fork(&mut parent);
+    child.release_open(open);
+    child.flush();
+    assert_eq!(parent.open_state(open), at(0));
+    asked.set(0);
+    for position in 0..9 {
+        parent.set_open_state(open, at(position));
+        assert_eq!(parent.open_state(open), at(position));
+        assert_eq!(parent.open_flags(open), raw::O_RDWR);
+    }
+    assert_eq!(asked.get(), 0);
+    let mut child = fork(&mut parent);
+    assert_eq!(child.open_state(open), at(8));
+    child.set_open_state(open, at(2));
+    child.flush();
+    assert_eq!(parent.open_state(open), at(2));
+}
+
 /// Abstract names of sockets belong to a namespace for the network, which copies share.
 #[test]
 fn names_in_another_network() {
