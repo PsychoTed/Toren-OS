@@ -2354,7 +2354,8 @@ fn guest_for(class: u32) -> Option<(DriverClass, &'static str)> {
 #[cfg(target_arch = "x86_64")]
 fn find_guests(found: &mut [Function]) {
     let file = |name| crate::limine::modules().iter().find(move |module| module.name == name);
-    if file("vm-host").is_none() {
+    // The installer without a window has no guest, but asks about the card that the system it writes will lend ([`exposed_card`]).
+    if file("vm-host").is_none() && (!crate::fs::install_boot() || crate::fs::update_boot()) {
         return;
     }
     let list = file("driver-list")

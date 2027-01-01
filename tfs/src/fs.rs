@@ -1353,6 +1353,12 @@ impl<D: BlockDevice> Fs<D> {
         self.aborted
     }
 
+    /// Whether there may be anything for [`discard`](Self::discard) to drop: a change that is not committed yet, or a
+    /// failure. False after a change that was refused before it began, such as a folder that is already there.
+    pub fn is_changed(&self) -> bool {
+        self.aborted || self.tree.is_changed() || self.vols.values().any(|st| st.meta_dirty)
+    }
+
     /// Runs a pool-level change (volumes, snapshots, limits) under the same rule as
     /// [`guarded`](Self::guarded).
     fn atomic<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T, FsError>) -> Result<T, FsError> {

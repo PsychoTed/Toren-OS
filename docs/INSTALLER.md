@@ -45,6 +45,12 @@ runs" below, which gives whole-disk writes only to the install boot
 ([#646](https://github.com/PsychoTed/Toren-OS/issues/646)). The first entry is the
 desktop since 2027-01-01, with a graphical unlock screen ([user/README.md](../user/README.md), "Unlocking the disk at boot").
 
+**The start menu of the stick** (John, 2027-01-01) has four lines: Toren OS (the desktop, which starts by itself after 5 seconds),
+Toren OS (text), and two folders that Enter opens. **Install or update** has every entry of this document. **More** has the
+desktop in Swedish, the start without the user's changes to the system, and the entries for a computer where something does not
+work ([BOOT.md](BOOT.md), "Diagnosing an x86 boot stall"). An installed disk has the same menu without "Install or update". Still to
+come: a third line that writes the whole start to the stick, for when something goes wrong.
+
 ## The EFI system partition
 
 (Since 2026-12-23 an installed disk also has two partitions for the system, see "Two system slots" below. What this
@@ -760,7 +766,10 @@ later without touching either.
    computer has at boot (the pool, and with it the saved layout, is still locked then).
 4. **Argon2id cost:** the kernel passes `argon2-kib` (half the free RAM, at most 1 GiB) and raises
    the installer's page limit as for `tfs-server`; the password slot uses the largest power of two
-   that fits, at most 1 GiB with 3 passes (at least 64 MiB, else the installer stops).
+   that fits, at most 1 GiB with 3 passes (at least 64 MiB, else the installer stops). On a USB disk or stick it is at most
+   256 MiB (John, 2027-01-01): such a disk is moved between computers, and one with less memory could not check the password at
+   all. Somebody who has the disk can therefore try passwords about four times faster than on a disk inside a computer with much
+   memory, so its password should be a long one, as the five suggested words are.
 5. **Console:** the shell lends its console to the installer (launcher op 8, ABI 0.31); the
    kernel puts the shell's binding back when the installer ends. The words and the password are
    wiped from the installer's memory after use; note that on a machine with a serial console

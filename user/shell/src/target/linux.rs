@@ -496,15 +496,43 @@ pub(super) fn open_tree(
     path: &str,
     to_read: bool,
 ) -> Result<(OwnedHandle, u64), Failed> {
-    let mut buf = [0; MAX_MESSAGE];
     let op = match to_read {
         true => protocol::TREE_TO_READ,
         false => protocol::TREE,
     };
-    let (reply, folder) = ask(tfs, &mut buf, op, [path.as_bytes(), &[]])?;
+    open(tfs, op, [path.as_bytes(), &[]])
+}
+
+#[inline(never)]
+fn open(tfs: Handle, op: u32, parts: [&[u8]; 2]) -> Result<(OwnedHandle, u64), Failed> {
+    let mut buf = [0; MAX_MESSAGE];
+    let (reply, folder) = ask(tfs, &mut buf, op, parts)?;
     let node = reply.first_chunk().ok_or(Error::InvalidArgument)?;
     let folder = folder.ok_or(Error::InvalidArgument)?;
     Ok((folder, u64::from_le_bytes(*node)))
+}
+
+/// As [`open_tree`], for the app that has the folder `app`: what it reads is there the next time, and no other app finds out.
+#[inline(never)]
+pub(super) fn open_for_app(
+    tfs: Handle,
+    app: &str,
+    path: &str,
+    to_read: bool,
+) -> Result<(OwnedHandle, u64), Failed> {
+    let mut head = [0; 1 + u8::MAX as usize + 1];
+    let Ok(len) = u8::try_from(app.len()) else {
+        return open_tree(tfs, path, to_read);
+    };
+    let end = 1 + app.len();
+    head[0] = len;
+    head[1..end].copy_from_slice(app.as_bytes());
+    head[end] = to_read.into();
+    open(
+        tfs,
+        protocol::TREE_FOR_APP,
+        [&head[..=end], path.as_bytes()],
+    )
 }
 
 /// Read a whole file from the file service into a new memory object. `most`: how long it may be.

@@ -208,6 +208,11 @@ pub fn password_params(budget_kib: u32) -> Option<Argon2Params> {
     })
 }
 
+/// The most a password may cost on a disk that is moved between computers (a USB disk or stick). A computer spends at
+/// most half its free memory on checking one, so this opens with about 600 MiB of free memory (DOS-333).
+#[allow(dead_code)] // the installer's
+pub const PORTABLE_KIB: u32 = 256 * 1024;
+
 /// The unlock budget for `budget_kib` of Argon2id memory: at most the default passes.
 pub fn unlock_limits(budget_kib: u32) -> UnlockLimits {
     UnlockLimits {
@@ -942,7 +947,11 @@ impl<D: BlockDevice> Service<D> {
         match result.and_then(|()| fs.commit().map(drop)) {
             Ok(()) => Ok(0),
             Err(e) => {
-                self.drop_changes();
+                // Most are refused before anything changes: whoever starts a program makes its folder each time, and
+                // it is there. What was read before is then as true as it was.
+                if fs.is_changed() {
+                    self.drop_changes();
+                }
                 Err(code(e))
             }
         }

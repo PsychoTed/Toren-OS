@@ -72,9 +72,10 @@ def first_choice(iso, entry, to):
     data = iso.read_bytes()
     start = data.index(b"# Limine configuration\n")
     head = data.index(b"\ntimeout: 5\n", start)
-    number = re.findall(rb"^/(.*)$", data[head:head + 65536], re.M).index(entry.encode()) + 1
+    if b"\n//%b\n" % entry.encode() not in data[head:head + 65536]:
+        raise SystemExit(f"FAIL {iso}: no {entry} in the menu")
     # In the place of comments, so that the file is as long as it was.
-    new = b"timeout: 0\ndefault_entry: %d\n" % number
+    new = b"timeout: 0\ndefault_entry: Install or update/%b\n" % entry.encode()
     data = bytearray(data)
     data[start:head + 12] = new + b"#" * (head + 11 - start - len(new)) + b"\n"
     to.write_bytes(data)
