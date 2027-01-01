@@ -715,7 +715,7 @@ mod target {
         Ok(())
     }
 
-    /// `TREE`, `TREE_TO_READ` and `TREE_OF_HOME` (`op`): a new endpoint for the folder, and the capability to send there.
+    /// `TREE`, `TREE_TO_READ`, `TREE_FOR_APP` and `TREE_OF_HOME` (`op`): a new endpoint for the folder, and the capability to send there.
     fn open_tree(
         op: u32,
         payload: &[u8],
@@ -753,6 +753,7 @@ mod target {
             let now = file_time_ns();
             let opened = match op {
                 protocol::TREE_OF_HOME => service.open_home_tree(id, payload, now),
+                protocol::TREE_FOR_APP => service.open_app_tree(id, payload, now),
                 _ => service.open_tree(id, payload, now, op == protocol::TREE_TO_READ),
             };
             let node = match opened {
@@ -1576,7 +1577,10 @@ mod target {
     fn opens_tree(op: u32) -> bool {
         matches!(
             op,
-            protocol::TREE | protocol::TREE_TO_READ | protocol::TREE_OF_HOME
+            protocol::TREE
+                | protocol::TREE_TO_READ
+                | protocol::TREE_FOR_APP
+                | protocol::TREE_OF_HOME
         )
     }
 
