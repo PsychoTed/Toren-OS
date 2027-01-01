@@ -9,12 +9,12 @@ use super::*;
 use crate::access::{Access, INSTALLED_ROOT};
 use crate::disk::{BROKEN, Files, Folder};
 use crate::protocol::{ERR_EXISTS, FAILURE, MKDIR, SHARED_BYTES, TREE_WRITE};
-use alloc::vec::Vec;
+use alloc::{format, string::String, vec, vec::Vec};
 use app_bundle::Bundle;
 use libtoren::unix_time_ns;
 use libtoren::wire::HEADER_SIZE;
 use toren_flatpak::Keys;
-use toren_packages::{Error, Node, Packages, Progress, Result};
+use toren_packages::{Error, Node, Packages, Progress, Result, WINE};
 
 /// The package service's.
 const KEY: &[u8] = include_bytes!("../../../packages/flathub.gpg");
@@ -77,18 +77,17 @@ fn payload(op: u32, answer: u32, payload: &[u8]) -> Result<&[u8]> {
     }
 }
 
-/// Installs them, or says why not.
-pub fn install(files: &mut Service<Pool>) {
+/// Installs them, or says why not. Returns those that are missing, for [`want`].
+pub fn install(files: &mut Service<Pool>) -> Vec<String> {
     let raw = APPS.load(core::sync::atomic::Ordering::Acquire);
     let Some(module) = Handle::from_raw(raw).ok().filter(|_| raw != 0) else {
-        return;
+        // An ISO without them.
+        return Vec::new();
     };
     let at = libtoren::window(AT);
     // SAFETY: nothing else in this program is at `AT` or above it.
     let Ok(pages) = (unsafe { libtoren::mem_map_object(module, at, false) }) else {
-        window::warn("no memory for the apps that come with Toren. The app library has them too");
-        say!("installer: WARNING no memory for the apps that come with Toren\n");
-        return;
+        return missing(vec![WINE.into()], "no memory for what is on the stick");
     };
     let len = pages * 4096;
     // SAFETY: just mapped, and nobody can write to it.
@@ -96,39 +95,51 @@ pub fn install(files: &mut Service<Pool>) {
     let result = install_all(files, bytes);
     // SAFETY: `bytes` is not used any more.
     let _ = unsafe { libtoren::mem_unmap(at, len) };
-    match result {
-        Ok(()) => {}
-        Err(Error::NoSpace(missing)) => {
-            window::warn("the disk is too small for the apps that come with Toren");
-            say!(
-                "installer: WARNING the disk is {} MB too small for the apps that come with Toren\n",
-                missing.div_ceil(MB)
-            )
-        }
-        Err(error) => {
-            window::warn(
-                "not all apps that come with Toren are installed. The app library has them too",
-            );
-            say!(
-                "installer: WARNING not all apps that come with Toren are installed ({error:?}). \
-                 The app library has them too.\n"
-            )
-        }
+    let (ids, error) = match result {
+        Ok(None) => return Vec::new(),
+        Ok(Some(failed)) => failed,
+        // Nothing was begun.
+        Err(error) => (vec![WINE.into()], error),
+    };
+    if let Error::NoSpace(missing) = error {
+        window::warn("The disk is too small for Wine, which runs Windows programs");
+        say!(
+            "installer: WARNING the disk is {} MB too small for the apps that come with Toren\n",
+            missing.div_ceil(MB)
+        );
+        return Vec::new();
     }
+    missing(ids, &format!("{error:?}"))
 }
 
-/// What the person chose, for the new system's package service to fetch.
-pub fn want(files: &mut Service<Pool>) {
-    if window::programs().next().is_none() {
+/// What comes with Toren did not get onto the disk. Without a word the person would look for it in vain.
+fn missing(ids: Vec<String>, why: &str) -> Vec<String> {
+    let names = match ids.iter().any(|id| id == WINE) {
+        true => "Wine, for Windows programs,",
+        false => &ids.join(", "),
+    };
+    window::warn(&format!(
+        "{names} could not be installed from here ({why}). The new Toren fetches it"
+    ));
+    say!(
+        "installer: WARNING not all apps that come with Toren are installed ({why}). The new Toren fetches them.\n"
+    );
+    ids
+}
+
+/// What the new system's package service is to fetch: what the person chose, and what is `missing` of what comes with Toren.
+pub fn want(files: &mut Service<Pool>, missing: &[String]) {
+    if missing.is_empty() && window::programs().next().is_none() {
         return;
     }
     let mut language = [0; 8];
     let language = window::language(&mut language);
     let result = with_packages(files, NoServer, 0, language, |packages| {
+        missing.iter().try_for_each(|id| packages.want(id))?;
         window::programs().try_for_each(|id| packages.want(id))
     });
     if let Err(error) = result {
-        window::warn("the programs that were chosen will not be fetched. The app library has them");
+        window::warn("The programs that were chosen will not be fetched. The app library has them");
         say!("installer: WARNING the programs that were chosen are not noted ({error:?})\n");
     }
 }
@@ -188,26 +199,32 @@ fn with_packages<S: toren_packages::Server>(
     result
 }
 
-fn install_all(files: &mut Service<Pool>, bytes: &[u8]) -> Result<()> {
+/// Those that were not installed, and why the first was not.
+type Failed = (Vec<String>, Error);
+
+fn install_all(files: &mut Service<Pool>, bytes: &[u8]) -> Result<Option<Failed>> {
     let bundle = Bundle::parse(bytes).ok_or(BROKEN)?;
     // What there is in the user's language comes from the app library.
+    let mut failed: Option<Failed> = None;
     with_packages(files, &bundle, bundle.made, "", |packages| {
-        let mut result = Ok(());
         // Not known before the first percent: a large app's list of files is read and checked first.
         window::phase(Phase::Apps, 255);
         // One of them can take minutes, so what counts is how much of the bundle is done.
         let mut shown = Shown::of(bytes.len() as u64);
         for id in bundle.apps() {
             say!("installer: installing {id}, which comes with Toren\n");
-            let installed = packages.install(id, &mut |progress| shown.show(progress));
-            result = result.and(installed.map(drop));
+            if let Err(error) = packages.install(id, &mut |progress| shown.show(progress)) {
+                let (ids, _) = failed.get_or_insert((Vec::new(), error));
+                ids.push(id.into());
+            }
         }
-        if result.is_err() {
+        if failed.is_some() {
             // Hundreds of megabytes, perhaps. If this fails, the app library does it.
             let _ = packages.clean();
         }
-        result
-    })
+        Ok(())
+    })?;
+    Ok(failed)
 }
 
 /// How far it is: a line for each quarter of a part, and the percent of everything in the window.

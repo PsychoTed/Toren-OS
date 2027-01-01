@@ -45,7 +45,7 @@ use alloc::vec::Vec;
 use extension::Extension;
 use language::ENDS;
 pub use language::Untranslated;
-pub use tool::PROTON;
+pub use tool::{PROTON, WINE};
 use toren_flatpak::{Checksum, Index, Keys, Manifest, PROCESSOR, Summary, is_name, path, unpack};
 
 /// What the name of the list with the verified apps begins with.

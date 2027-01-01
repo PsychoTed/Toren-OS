@@ -60,7 +60,7 @@ BUNDLE = 300 << 20
 MEMORY = "2G"
 # QEMU presses the keys of a US keyboard, and the installed Toren has the Swedish one, where "-" is on the key of "/".
 DESKTOP = "session --desktop gui-control-server".replace("-", "/")
-NO_APPS = "not all apps that come with Toren are installed"
+NO_APPS = "org.toren.NotThere could not be installed from here"
 # The free places of the table, in the order in which they are used.
 SHARED, ESP, TOREN, SLOT_A, SLOT_B, SWAP = 4, 6, 7, 8, 9, 10
 # What swapping gets of Toren's part, in MiB (ADR-0039).
