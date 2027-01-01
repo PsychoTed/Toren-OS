@@ -864,7 +864,7 @@ fn spawn_boxed(
     t.fpu = fpu;
     if let Some((p, start)) = process {
         t.group = p.id;
-        t.guarded = p.locked_in();
+        t.guarded = p.runs_foreign_code();
         t.process = Some(p);
         t.user_start = Some(start);
     }
@@ -1268,10 +1268,17 @@ fn group_of(t: &Thread) -> Group {
     if t.group == ANYONE || t.guarded || sharing() != Threads::Guard { t.group } else { COMMON }
 }
 
-/// The current process has locked itself in, with this thread as its only one.
-pub fn guard_current() {
-    with(|s, c| s.at(c[arch::cpu_index()].current).guarded = true);
-    // Its core may have others on it.
+/// The process with the group `id`, which the current thread belongs to, has a core for itself from now on.
+pub fn guard_process(id: Group) {
+    let others = with(|s, c| {
+        for t in s.slots.iter_mut().flatten().filter(|t| t.group == id) {
+            t.guarded = true;
+        }
+        let me = arch::cpu_index();
+        (0..MAX_CPUS).filter(|&i| i != me && c[i].current != NONE && s.at(c[i].current).group == id).fold(0, |mask, i| mask | 1 << i)
+    });
+    // Their cores may have others on them.
+    each(others).for_each(arch::smp::kick);
     yield_now();
 }
 

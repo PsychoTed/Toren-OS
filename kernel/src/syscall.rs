@@ -774,8 +774,11 @@ fn mem_map([addr, len, flags, source, code, rest]: [u64; 6]) -> (u64, u64) {
     }
     let Some((addr, pages)) = user_pages(addr, len) else { return (INVALID_ARGUMENT, 0) };
     let Some(p) = crate::sched::current_process() else { return (INVALID_ARGUMENT, 0) };
-    if exec && let Err(e) = may_make_code(&p, code) {
-        return (e, 0);
+    if exec {
+        if let Err(e) = may_make_code(&p, code) {
+            return (e, 0);
+        }
+        p.about_to_make_code();
     }
     let fl = if flags & MAP_WRITE != 0 { MapFlags::RW } else { MapFlags::READ };
     // Kvot, mappning och återställning under ett grepp om rymdens lås
@@ -853,8 +856,12 @@ fn mem_map_lent([addr, len, flags, object, code, first]: [u64; 6]) -> (u64, u64)
     }
     let Some((addr, pages)) = user_pages(addr, len) else { return (INVALID_ARGUMENT, 0) };
     let Some(p) = crate::sched::current_process() else { return (INVALID_ARGUMENT, 0) };
-    if exec && let Err(e) = may_make_code(&p, code) {
-        return (e, 0);
+    if exec {
+        if let Err(e) = may_make_code(&p, code) {
+            return (e, 0);
+        }
+        // It may have lent out its own pages.
+        p.about_to_make_code();
     }
     let Ok(object) = handle_arg(object) else { return (INVALID_HANDLE, 0) };
     let object = match p.caps().object(object, rights::MAP | rights::READ) {
@@ -1245,8 +1252,11 @@ fn mem_protect([addr, len, access, code, rest @ ..]: [u64; 6]) -> (u64, u64) {
     }
     let Some((addr, pages)) = user_pages(addr, len) else { return (INVALID_ARGUMENT, 0) };
     let Some(p) = crate::sched::current_process() else { return (INVALID_ARGUMENT, 0) };
-    if access == Access::ReadExecute && let Err(e) = may_make_code(&p, code) {
-        return (e, 0);
+    if access == Access::ReadExecute {
+        if let Err(e) = may_make_code(&p, code) {
+            return (e, 0);
+        }
+        p.about_to_make_code();
     }
     // Pages that it shares with others need new ones when it may write there.
     let need = crate::mm::given_back::Need::AtMost(pages);

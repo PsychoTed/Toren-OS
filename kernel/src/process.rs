@@ -232,8 +232,7 @@ pub fn give_up_syscalls(mask: u64) -> Result<(), ()> {
             slot.store(now, Ordering::Relaxed);
         }
     });
-    // It is about to run what it trusts least, such as a web page.
-    crate::sched::guard_current();
+    crate::syslog::kernel(format_args!("guard: {} {} locked in\n", p.id, p.name));
     Ok(())
 }
 
@@ -306,6 +305,8 @@ pub struct Process {
     /// N < 64, means call N returns `NOT_SUPPORTED` without doing anything. Only grows. A copy inherits it,
     /// so a confined program cannot shed the restriction by making a copy.
     given_up: AtomicU64,
+    /// It has made code after it locked itself in, or is a copy of one that had (`makes_code`).
+    makes_code: core::sync::atomic::AtomicBool,
     space: Arc<AddressSpace>,
     /// Where its first stack and startup page are (never changes).
     place: StackPlace,
@@ -398,6 +399,7 @@ impl Process {
             personality,
             redirect: Redirect::none(),
             given_up: AtomicU64::new(0),
+            makes_code: core::sync::atomic::AtomicBool::new(false),
             page_limit: AtomicU64::new(default_page_limit(space.account())),
             space,
             place,
@@ -435,7 +437,21 @@ impl Process {
         self.space.account()
     }
 
-    /// It has given up system calls for good, or is a copy of one that had. Then it gets a core for itself (`cpu::Threads::Guard`).
+    /// It has locked itself in and made code since, as what runs a web page does. Then it gets a core for itself
+    /// (`cpu::Threads::Guard`). One that only reads what others wrote, such as the decoder of a film, never does.
+    pub fn runs_foreign_code(&self) -> bool {
+        self.makes_code.load(Ordering::Acquire)
+    }
+
+    /// Called before the process gets pages of code that it wrote itself. From then on its threads share no core with others.
+    pub fn about_to_make_code(&self) {
+        if self.locked_in() && !self.makes_code.swap(true, Ordering::AcqRel) {
+            crate::syslog::kernel(format_args!("guard: {} {} makes code\n", self.id, self.name));
+            crate::sched::guard_process(self.id);
+        }
+    }
+
+    /// It has given up system calls for good, or is a copy of one that had.
     pub fn locked_in(&self) -> bool {
         self.given_up.load(Ordering::Relaxed) != 0
     }
@@ -909,6 +925,7 @@ pub fn copy(original: &Process, name: &'static str, start_at: Start, init: impl 
     let p = Process::new(name, original.personality, space, original.place, original.image.clone(), original.family.clone())?;
     // A copy of a confined process is confined the same way, before it runs its first instruction.
     p.given_up.store(original.given_up.load(Ordering::Relaxed), Ordering::Relaxed);
+    p.makes_code.store(original.makes_code.load(Ordering::Acquire), Ordering::Release);
     init(&p)?;
     crate::sched::spawn_user(p.clone(), None, name, (start_at.entry, start_at.stack, start_at.arg), start).map_err(SpawnError::Thread)?;
     Ok(p)
