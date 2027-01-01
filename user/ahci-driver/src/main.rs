@@ -461,7 +461,7 @@ mod target {
         }
 
         fn most(&self) -> u64 {
-            crate::layout::DATA_BYTES
+            crate::layout::MOST_BYTES
         }
 
         fn model(&self) -> &str {

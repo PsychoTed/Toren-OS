@@ -249,7 +249,7 @@ protocol; client side: `user/tfs-server/src/block.rs`.
   Requests carry only block numbers and window offsets, so the
   4 KiB IPC message limit does not limit transfers. The driver copies
   between the window and its DMA bounce buffer (448 KiB per device
-  request, 64 KiB for USB disks and SD cards); zero-copy (the client granting DMA-capable pages) is later
+  request, 128 KiB for AHCI, where longer ones are read slower, 64 KiB for USB disks and SD cards); zero-copy (the client granting DMA-capable pages) is later
   work and needs an ABI change. Both sides touch the window through raw
   pointers only, never Rust references.
 * **Requests** (reply op `OK` = 0, or `FAILURE` with a `u32` `ERR_*` code):

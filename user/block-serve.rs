@@ -1406,7 +1406,7 @@ fn manage_request(
             disk.lock_table();
             done
         }
-        (OPEN, 12) if u32_at(payload, 0) == Some(PART_DATA) && out.len() >= 16 => {
+        (OPEN, 12) if u32_at(payload, 0) == Some(PART_DATA) && out.len() >= 20 => {
             state.managed.open = false;
             let (first, last) = data_partition(disk, state, payload, scratch, name)?;
             let_go(disk, state, (first, last), scratch, name)?;
@@ -1426,7 +1426,8 @@ fn manage_request(
             out[..8].copy_from_slice(&blocks.to_le_bytes());
             out[8..12].copy_from_slice(&(BLOCK as u32).to_le_bytes());
             out[12..16].copy_from_slice(&flags.to_le_bytes());
-            Ok(16)
+            out[16..20].copy_from_slice(&disk.most().to_le_bytes());
+            Ok(20)
         }
         _ if !state.managed.open => Err(ERR_BUSY),
         (READ | WRITE, 16) => {
