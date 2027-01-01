@@ -56,7 +56,7 @@ Not a decided order, only what is missing for somebody who wants to use Toren ev
 1. **Trust in the disk:** the release gate of 0.6, and snapshots of the user's files. The TFS library has them, but Toren has no command or schedule for them.
 2. **Updates without a stick:** the owner's key, the first update from slot to slot on a real computer, then over the network.
 3. **A lock screen.** Today an unlocked computer is open until it is turned off.
-4. **Memory:** compressed memory and encrypted swap ([ADR-0039](adr/0039-shared-memory-model-and-swap.md)) are designed, not built.
+4. **Memory:** compressed memory and encrypted swap are built ([MEMORY.md](MEMORY.md), "Stowed pages"), and not tried on a real computer. Left of [ADR-0039](adr/0039-shared-memory-model-and-swap.md): telling the user when memory is short.
 5. **Copy and paste** between Toren's own apps and Linux programs. Today it works only between the programs of one `linux` command.
 6. **A browser that can be recommended:** see the next section.
 7. **Graphics cards**, for video, games and large screens.

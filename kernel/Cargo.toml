@@ -33,6 +33,9 @@ noto-sans-mono-bitmap = { version = "0.4", default-features = false, features = 
 # the kernel saves no SIMD state, so it must never run AVX2/SSE2/NEON code.
 blake2 = { version = "=0.11.0", default-features = false, features = ["zeroize"] }
 chacha20 = { version = "=0.10.2", default-features = false, features = ["cipher", "zeroize"] }
+# Stowed memory (src/mm/stow.rs, ADR-0039). Poly1305 is forced to its portable backend too. lz4_flex without its own unsafe code.
+chacha20poly1305 = { version = "=0.11.0", default-features = false, features = ["zeroize"] }
+lz4_flex = { version = "=1.0.1", default-features = false }
 
 [target.'cfg(target_arch = "x86_64")'.dependencies]
 x86_vcpu = { version = "=0.7.1", path = "third_party/x86_vcpu", optional = true }
@@ -56,5 +59,5 @@ opt-level = "s"
 debug = 1
 
 [lints.rust]
-# Set in .cargo/config.toml for chacha20 (software backend), checked in src/entropy.rs.
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(chacha20_backend, values("soft"))'] }
+# Set in .cargo/config.toml for chacha20 and poly1305 (software backends), checked in src/entropy.rs and src/mm/stow.rs.
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(chacha20_backend, values("soft"))', 'cfg(poly1305_backend, values("soft"))'] }

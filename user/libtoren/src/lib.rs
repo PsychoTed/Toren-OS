@@ -232,6 +232,25 @@ pub fn debug_write(text: &str) -> Result<u64, Error> {
     Ok(written)
 }
 
+/// What `make` gives. If the kernel has no memory for it just then, it is tried again for up to 10 seconds: programs can use more memory than the
+/// computer has, and then free memory can be short for a moment. For programs that others, or the disk, depend on. `make` changes nothing
+/// when it fails that way.
+pub fn when_there_is_memory<T>(mut make: impl FnMut() -> Result<T, Error>) -> Result<T, Error> {
+    const AT_MOST_NS: u64 = 10_000_000_000;
+    let mut until = None;
+    loop {
+        let made = make();
+        if !matches!(made, Err(Error::NoMemory)) {
+            return made;
+        }
+        let now = clock_get()?;
+        if now >= *until.get_or_insert(now.saturating_add(AT_MOST_NS)) {
+            return made;
+        }
+        yield_now()?;
+    }
+}
+
 /// Monotonic time in nanoseconds since boot (syscall 7): it never goes
 /// back within a boot, and `Deadline::At` takes the same clock. It has no
 /// failure today; treat an error as "no clock" (for example fall back to
@@ -307,6 +326,32 @@ pub fn protection_set(protection: Handle, choice: Protection) -> Result<(), Erro
         Protection::KernelOpen => (4, 3),
     };
     call(65, [protection.0.into(), which, value, 0, 0, 0]).map(|_| ())
+}
+
+/// What [`swap`] does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Swap {
+    /// There is a disk with room for so many pages.
+    Attach(u64),
+    /// What was written last is on the disk. Wait for the next pages to write, which are at this address then.
+    Write(u64),
+    /// The page that was to be read last is at this address. Wait for the next one.
+    Read(u64),
+    /// The disk does not work.
+    Failed,
+}
+
+/// Keeps memory that programs do not use on a disk (ABI `swap`, ADR-0039). `swap` is the capability of that name, which only
+/// `swap-service` has. The answer is the first page on the disk and how many. `PeerDead`: it is over, because the disk has failed.
+pub fn swap(swap: Handle, what: Swap) -> Result<(u64, u64), Error> {
+    let (operation, value) = match what {
+        Swap::Attach(pages) => (1, pages),
+        Swap::Write(address) => (2, address),
+        Swap::Read(address) => (3, address),
+        Swap::Failed => (4, 0),
+    };
+    let work = call(66, [swap.0.into(), operation, value, 0, 0, 0])?;
+    Ok((work & 0xffff_ffff, work >> 32))
 }
 
 /// The time to stamp on files: [`unix_time_ns`], tried a few times while the RTC is busy, or 0

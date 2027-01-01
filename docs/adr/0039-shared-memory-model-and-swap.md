@@ -1,7 +1,7 @@
 # ADR-0039: Shared memory model: a protected system reserve, apps share the rest, compressed RAM and encrypted swap
 
 - **Status:** Decided (John, 2026-12-29, approved together with others, to be reviewed one by one). Decided earlier: questions 1-5 decided by John, 2026-12-20; of the migration, zero-fill on first touch for programs that ask for it is approved, by John, 2026-12-22, see step 5, and steps 1 and 2, by John, 2026-12-23
-- **Implementation:** Partly built (2026-12-29): steps 1 and 2 of the migration, and zero-fill on first touch (step 5) for programs that ask for it. **Not built:** `mem_reserve`, pressure levels and the low-memory view, compressed RAM and disk swap.
+- **Implementation:** Partly built (2026-12-29): steps 1 and 2 of the migration, and zero-fill on first touch (step 5) for programs that ask for it. Steps 6 and 7 (compressed RAM and disk swap) were built 2027-01-01, see there. **Not built:** `mem_reserve`, pressure levels and the low-memory view.
 - **Type:** Architecture
 - **Replaces:** the interim fixed per-process limits (ABI 0.42: `MAX_PAGES_PER_PROCESS`, `default_page_limit()`, the `mem_map` and `mem_create` size caps) and the "no swap to disk at all" line in [MEMORY.md](../MEMORY.md)
 - **Date:** 2026-12-20
@@ -259,6 +259,15 @@ tests, and leaves the system working.
 6. **Compressed RAM** (aging, eviction, locked flag, compressed pool cap).
 7. **Disk swap** (`swap-service`, swap area in the installer, per-boot AEAD key, write budget, media
    rules, warnings).
+   *Steps 6 and 7 done together (ABI `swap`, [MEMORY.md](../MEMORY.md) "Stowed pages").* Different from section 6:
+   - Compressed RAM is on only with a swap partition. Under strict commit it lets no program have a page more by itself: each page that was promised has its
+     place in memory already. So step 6 alone would only have cost time.
+   - The cipher is ChaCha20-Poly1305 on all machines. The kernel uses no vector registers, so AES in software would be slower. A counter as the nonce is enough, since
+     the key lives as long as the counter.
+   - Groups of compressed pages go to the disk as whole pages of 4 KiB, so that a small page does not cost a block.
+   - No daily budget for writes. With strict commit, a page that was promised must have somewhere to go, so a budget that is used up would stop programs. `mem --json`
+     shows what has been written.
+   - Not built: the locked flag, choosing the size in the installer, and telling the disk (trim) at the start that the old content is unused.
 8. **File-backed mappings** (separate ADR).
 
 ## Alternatives considered

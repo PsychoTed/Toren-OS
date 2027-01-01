@@ -174,6 +174,8 @@ mod target {
     /// The console (0 = none) and the Argon2id budget in KiB, set like `TYPED`.
     static CONSOLE: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
     static ARGON2_KIB: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+    /// The computer's memory in MiB, for the size of the swap partition (ADR-0039). Set like `TYPED`.
+    static MEMORY_MIB: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
     /// The language and keyboard layout for `toren/boot.conf` (ADR-0028), up to 8 ASCII
     /// bytes each, set like `TYPED`; zero = the default (`en`, `us`).
     static LANG: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
@@ -281,7 +283,7 @@ mod target {
             );
             return 2;
         }
-        // `[mode=update] [disk=usb|stick] argon2-kib=<budget> lang=<code> keymap=<code> <code> <typed>`, from the
+        // `[mode=update] [disk=usb|stick] argon2-kib=<budget> memory-mib=<n> lang=<code> keymap=<code> <code> <typed>`, from the
         // kernel's `install` command; the `key=value` words come first, in any order.
         let mut args = start.args().trim();
         loop {
@@ -294,6 +296,10 @@ mod target {
                     UPDATE.store(true, core::sync::atomic::Ordering::Release)
                 }
                 "argon2-kib" => ARGON2_KIB.store(
+                    value.parse().unwrap_or(0),
+                    core::sync::atomic::Ordering::Release,
+                ),
+                "memory-mib" => MEMORY_MIB.store(
                     value.parse().unwrap_or(0),
                     core::sync::atomic::Ordering::Release,
                 ),
@@ -573,8 +579,13 @@ mod target {
                 say!(", system slot {name} ");
                 sized(slot);
             }
+            let shown = place::with_swap(&disk, layout);
             say!(", Toren TFS partition ");
-            sized(layout.toren);
+            sized(shown.toren);
+            if let Some(swap) = shown.swap {
+                say!(", swap partition (encrypted, for when the memory is full) ");
+                sized(swap);
+            }
             say!("\n");
             if !stick && place::worth_asking(&disk, layout.esp.0, layout.toren.1) {
                 say!(

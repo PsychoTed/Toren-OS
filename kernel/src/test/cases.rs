@@ -11,6 +11,10 @@ pub(super) const USB_KEYBOARD_SHELL: u8 = 238;
 const TFS: u8 = 237;
 /// The file service on a virtio-blk disk, across two boots (tests/run.sh).
 const TFS_DISK: u8 = 235;
+/// Programs that use more memory than there is, with a disk to swap to (tests/run.sh makes it).
+const SWAP: u8 = 177;
+/// The same with a disk that fails while they run.
+const SWAP_FAILS: u8 = 176;
 /// The driver VM ends without a word and is started again (tests/driver_vm_restart.py).
 #[cfg(all(feature = "hypervisor", target_arch = "x86_64"))]
 const DRIVER_VM_RESTART: u8 = 218;
@@ -60,6 +64,8 @@ pub(super) fn set(value: &str) -> u8 {
         "driver_vm_refused" | "driver_vm_refused_sound" => DRIVER_VM_REFUSED,
         "driver_vm_cards" => DRIVER_VM_CARDS,
         "tfs_disk" => TFS_DISK,
+        "swap" => SWAP,
+        "swap_fails" => SWAP_FAILS,
         "tfs_unlock" => TFS_UNLOCK,
         "tfs_unlock_recovery" => TFS_UNLOCK_RECOVERY,
         #[cfg(all(feature = "hypervisor", target_arch = "x86_64"))]
@@ -111,6 +117,9 @@ pub(super) fn run(case: u8) {
     }
     if case == TFS_DISK {
         exit(tfs_disk_case());
+    }
+    if case == SWAP || case == SWAP_FAILS {
+        exit(swap_case(case == SWAP_FAILS));
     }
     if case == USER_SHELL {
         exit(crate::user_shell::test_case());
@@ -320,6 +329,89 @@ fn tfs_case() -> bool {
     pass &= grants == Some(true);
     line(format_args!("result {}", if pass { "pass" } else { "fail" }));
     pass
+}
+
+/// `test=swap`: three programs at once use more memory than the computer has, while files are written and read on the same disk. Each
+/// finds in its memory what it wrote. With `fails` the disk stops working for the swap partition: then programs may end, but only
+/// because of that, the others find what they wrote, and the system goes on, though one of the programs sleeps and never comes back to
+/// what it has lost.
+fn swap_case(fails: bool) -> bool {
+    use crate::process::ExitStatus;
+    const EACH: u64 = 200;
+    let started = crate::fs::start().is_ok();
+    let from = crate::time::uptime_ms();
+    while crate::mm::stow::stats().disk == 0 && crate::time::uptime_ms() - from < 10_000 {
+        crate::sched::sleep_ms(20);
+    }
+    let stats = crate::mm::stats();
+    let there = crate::mm::stow::stats().disk * crate::mm::PAGE_SIZE >> 20;
+    line(format_args!("swap total={} free={} disk={there} MiB", stats.phys_total >> 20, stats.phys_free >> 20));
+    let Some(probe) = crate::programs::find_any("elftest") else { return false };
+    let args = alloc::format!("swap {EACH}");
+    let mut programs: alloc::vec::Vec<_> = (0..3).filter_map(|_| crate::programs::start_any(probe.clone(), &args).ok()).collect();
+    // It ends only if its memory is needed for what others were promised.
+    let mut sleeps = fails.then(|| crate::programs::start_any(probe.clone(), &alloc::format!("{args} stay")).ok()).flatten();
+    let mut ok = started && there > 0 && programs.len() == 3 && sleeps.is_some() == fails && 3 * EACH > stats.phys_total >> 20;
+    let mut files = 0;
+    while !programs.is_empty() && crate::time::uptime_ms() - from < 400_000 {
+        // Who holds a program that has ended holds its memory too.
+        programs.retain(|p| {
+            let Some(status) = p.status() else { return true };
+            line(format_args!("swap program {status:?}"));
+            // Never that a page is wrong.
+            ok &= status == ExitStatus::Exited(0) || fails && !matches!(status, ExitStatus::Exited(_));
+            false
+        });
+        sleeps = sleeps.filter(|p| p.status().is_none());
+        let text = alloc::format!("number {files} while the memory is full");
+        let mut back = alloc::vec::Vec::new();
+        let written = crate::fs::run(&alloc::format!("write /swap.txt {text}"));
+        let mut read = None;
+        back.extend(crate::syscall::capture_debug_write(|| {
+            read = Some(crate::fs::run("cat /swap.txt"));
+        }));
+        // The driver gives the whole disk up at the first error, and the files are on the same one.
+        if !fails && !(matches!(written, Ok(ExitStatus::Exited(0))) && alloc::string::String::from_utf8_lossy(&back).contains(&text)) {
+            line(format_args!("swap file {files} {written:?} {read:?} {:?}", alloc::string::String::from_utf8_lossy(&back)));
+            ok = false;
+        }
+        files += 1;
+        crate::sched::sleep_ms(300);
+    }
+    ok &= programs.is_empty();
+    drop(programs);
+    if fails {
+        let until = crate::time::uptime_ms() + 20_000;
+        while crate::mm::frame::owes() && crate::time::uptime_ms() < until {
+            sleeps = sleeps.filter(|p| p.status().is_none());
+            crate::sched::sleep_ms(50);
+        }
+        let left = crate::mm::frame::available(crate::mm::frame::Account::Kernel);
+        let failed = crate::mm::stow::stats().disk == 0;
+        line(format_args!("swap failed={failed} left for the kernel={left} pages, one still sleeps={}", sleeps.is_some()));
+        ok &= failed && left > 0;
+        if let Some(p) = sleeps {
+            p.kill();
+        }
+    }
+    // The system goes on, whatever became of the disk, with the memory that there is.
+    let small = crate::programs::start_any(probe, "swap 20").ok().and_then(|p| p.wait(20_000));
+    line(format_args!("swap afterwards {small:?}"));
+    ok &= small == Some(ExitStatus::Exited(0));
+    let after = crate::mm::stow::stats();
+    line(format_args!(
+        "swap files={files} written={} read={} MiB, left: stowed={} in_memory={} on_disk={} free={} MiB, {} ms",
+        after.written >> 20,
+        after.read >> 20,
+        after.stowed,
+        after.in_memory,
+        after.on_disk,
+        crate::mm::stats().phys_free >> 20,
+        crate::time::uptime_ms() - from
+    ));
+    ok &= after.written > 0 && (fails || after.read > 0) && files > 0;
+    line(format_args!("result {}", if ok { "pass" } else { "fail" }));
+    ok
 }
 
 /// `test=tfs_disk`: boot twice on the same disk image (tests/run.sh). The

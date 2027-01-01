@@ -10,6 +10,7 @@ use crate::blockproto::{
 };
 use crate::boot_slots::Numbers;
 use crate::gpt::Range;
+use core::sync::atomic::Ordering;
 
 /// After an installation beside another system, which is the one that starts until then.
 pub const NEXT_STEP: &str = "One step is left, or the computer goes on starting the other system: leave the stick in, restart \
@@ -138,14 +139,28 @@ pub fn worth_asking(disk: &Disk, first: u64, last: u64) -> bool {
     bytes(disk, (first, last)) >= SHARED_FROM
 }
 
+/// The size of the swap partition when Toren gets these sectors, in MiB. None on a USB disk, which can be pulled out, or a
+/// memory card, which is slow and wears out.
+pub fn swap_mib(disk: &Disk, area: Range) -> u32 {
+    if USB_DISK.load(Ordering::Acquire) || disk.driver == "sdhci" {
+        return 0;
+    }
+    let memory = u64::from(MEMORY_MIB.load(Ordering::Acquire)) << 20;
+    (gpt::swap_bytes(memory, bytes(disk, area)) >> 20) as u32
+}
+
+/// The layout on the whole disk with its swap partition, as `Place::take` orders it.
+pub fn with_swap(disk: &Disk, all: gpt::Layout) -> gpt::Layout {
+    let swap = swap_mib(disk, (all.esp.0, all.last()));
+    all.with_swap(disk.sector_size, u64::from(swap) << 20)
+}
+
 /// What was chosen.
 pub struct Place {
     /// Beside other partitions, in this space; `None`: a new partition table.
     pub room: Option<Room>,
     /// Toren's part.
     area: Range,
-    /// Nothing of the disk is left free after Toren (only without `room`).
-    whole: bool,
     /// There was something to choose, so the plan is shown and confirmed.
     pub asked: bool,
 }
@@ -174,21 +189,14 @@ pub fn ask(
         }
     }
     let mut area = room.map_or((all.esp.0, all.toren.1), |room| room.area);
-    let mut whole = true;
     if !stick && worth_asking(disk, area.0, area.1) {
         asked = true;
         if let Some(gib) = ask::choose_size(console, bytes(disk, area) / GIB)? {
             // At most what there is, so inside the area.
             area.1 = area.0 + gib * GIB / disk.sector_size - 1;
-            whole = false;
         }
     }
-    Ok(Place {
-        room,
-        area,
-        whole,
-        asked,
-    })
+    Ok(Place { room, area, asked })
 }
 
 impl Place {
@@ -200,7 +208,6 @@ impl Place {
         Ok(Self {
             room: Some(room),
             area,
-            whole: false,
             asked: true,
         })
     }
@@ -225,6 +232,13 @@ impl Place {
                 "not encrypted"
             }
         );
+        if let Some(swap) = self.layout(disk).and_then(|layout| layout.swap) {
+            let _ = writeln!(
+                text,
+                "  Of that, for swapping when the memory is full: {} (always encrypted)",
+                Size(bytes(disk, swap))
+            );
+        }
         let _ = match (self.room, disk.partitions) {
             (Some(_), n) => writeln!(
                 text,
@@ -247,21 +261,15 @@ impl Place {
             say!("installer: 1/5 taking the free space\n");
             payload[..8].copy_from_slice(&self.area.1.to_le_bytes());
             payload[8..12].copy_from_slice(&room.crc.to_le_bytes());
+            payload[12..16].copy_from_slice(&swap_mib(disk, self.area).to_le_bytes());
             payload[16..].copy_from_slice(&self.area.0.to_le_bytes());
             return request(block, PLACE, &payload);
         }
         say!("installer: 1/5 erasing the partition table\n");
         payload[..8].copy_from_slice(&disk.sectors.to_le_bytes());
         payload[8..16].copy_from_slice(&self.area.1.to_le_bytes());
-        request(
-            block,
-            ERASE,
-            if self.whole {
-                &payload[..8]
-            } else {
-                &payload[..16]
-            },
-        )
+        payload[16..].copy_from_slice(&u64::from(swap_mib(disk, self.area)).to_le_bytes());
+        request(block, ERASE, &payload)
     }
 
     /// The numbers that the start partition and the system slots get.
@@ -269,9 +277,18 @@ impl Place {
         self.room.map_or((1, USUAL_NUMBERS), |room| room.numbers)
     }
 
+    /// The layout in Toren's part, with its swap partition.
+    fn layout(&self, disk: &Disk) -> Option<gpt::Layout> {
+        let swap = u64::from(swap_mib(disk, self.area)) << 20;
+        Some(gpt::layout_in(disk.sector_size, self.area)?.with_swap(disk.sector_size, swap))
+    }
+
     /// How many partitions the disk has afterwards.
     pub fn partitions(&self, disk: &Disk) -> u32 {
-        4 + self.room.map_or(0, |_| disk.partitions)
+        let swap = self
+            .layout(disk)
+            .is_some_and(|layout| layout.swap.is_some());
+        4 + u32::from(swap) + self.room.map_or(0, |_| disk.partitions)
     }
 }
 

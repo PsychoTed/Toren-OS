@@ -39,9 +39,16 @@
 //! counted in the [`Account`] that asked for it. The page itself says which
 //! (its metadata byte), so it leaves the right one whoever frees it.
 
+//!
+//! **With a disk to swap to (ADR-0039, section 6)** more pages can be promised than there are: as many more as the disk has room
+//! for. Some promised pages are then stowed away (`mm::stow`), and a promise is kept by stowing another page first. For that
+//! there must always be one that can be stowed: a program's own, which nothing else uses ([`PAGEABLE`]). So all the others
+//! together may never fill the memory (`Buddy::room_for_fixed`), and nobody takes the last [`FLOOR`] free pages but for a promise.
+
 use super::{PAGE_SIZE, phys_to_virt};
 use crate::limine::{self, MEMMAP_ACPI_RECLAIMABLE, MEMMAP_BOOTLOADER_RECLAIMABLE, MEMMAP_USABLE, MemmapEntry};
 use crate::sync::Mutex;
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 pub const MAX_ORDER: usize = 10;
 /// Pages in a large one (2 MiB).
@@ -175,6 +182,35 @@ unsafe impl Send for Buddy {}
 
 static BUDDY: Mutex<Buddy> = Mutex::new(Buddy::empty());
 
+/// What the disk has room for, in pages. 0: nothing is stowed on a disk.
+static SWAP: AtomicU64 = AtomicU64::new(0);
+/// There is such a disk, or there was: more may be promised than there is.
+static OVER: AtomicBool = AtomicBool::new(false);
+/// Pages of ordinary programs, in memory, promised or stowed, that can be stowed when the program does not use them.
+static PAGEABLE: AtomicU64 = AtomicU64::new(0);
+/// Pages in memory that hold stowed ones (`mm::stow`). They are the kernel's, and can go to the disk.
+static POOL: AtomicU64 = AtomicU64::new(0);
+/// The free pages, for who looks without the lock.
+static FREE: AtomicU64 = AtomicU64::new(0);
+/// With a disk to swap to, so many free pages are for promised ones alone. A CPU takes at most 17 with a space's lock held, and
+/// looks first ([`plenty`]), so they are always there.
+const FLOOR: u64 = 1024;
+/// The most that all CPUs together can be about to take, after they have looked.
+const ABOUT_TO: u64 = 17 * crate::sync::MAX_CPUS as u64;
+/// The kernel's own allocations may take more of them, but not all. Messages to the disk are among them, so everybody else stops earlier.
+const KERNEL_FLOOR: u64 = ABOUT_TO + 16;
+/// Without more pages for the pool, pages still go to the disk as they are (`stow::put`), and then there is more.
+const POOL_FLOOR: u64 = KERNEL_FLOOR + 128;
+/// For Toren's own programs, some of which serve the disk.
+const TRUSTED_FLOOR: u64 = POOL_FLOOR + 128;
+/// For what the kernel makes for ordinary programs. Most of it is tables for memory that was promised, so it comes before what they wait for.
+const TABLES_FLOOR: u64 = TRUSTED_FLOOR + 128;
+/// Where ordinary programs begin to wait.
+const APPS_FLOOR: u64 = TABLES_FLOOR + 128;
+/// What the pages that cannot be stowed must leave.
+const MARGIN: u64 = 4 * FLOOR;
+const _: () = assert!(APPS_FLOOR <= FLOOR);
+
 fn node(pfn: u64) -> *mut Node {
     phys_to_virt(pfn * PAGE_SIZE) as *mut Node
 }
@@ -276,11 +312,45 @@ impl Buddy {
             Account::Kernel | Account::Trusted => 0,
             Account::Apps => self.reserve.kernel + self.reserve.trusted.saturating_sub(self.charged[Account::Trusted as usize]),
         };
-        (self.free - self.promised).saturating_sub(kept)
+        let (swap, pool) = (SWAP.load(Ordering::Acquire), POOL.load(Ordering::Acquire));
+        // The pool goes to the disk when its memory is needed.
+        let extra = if swap > 0 || pool > 0 { swap + pool } else { 0 };
+        (self.free + extra).saturating_sub(self.promised).saturating_sub(kept)
     }
 
-    fn promise(&mut self, pages: u64, account: Account) -> bool {
-        let ok = self.can_spare(pages, account);
+    /// How many more pages can be such that they have to stay in memory. Without a disk, as many as are free.
+    fn room_for_fixed(&self, account: Account) -> u64 {
+        let free = self.available(account);
+        if SWAP.load(Ordering::Acquire) == 0 {
+            return free;
+        }
+        let kept = if account == Account::Apps { self.reserve.kernel + self.reserve.trusted } else { 0 };
+        let moves = PAGEABLE.load(Ordering::Acquire) + POOL.load(Ordering::Acquire);
+        let fixed = self.charged.iter().sum::<u64>().saturating_sub(moves);
+        free.min(self.total.saturating_sub(fixed + kept + MARGIN))
+    }
+
+    /// Whether an allocation leaves enough free pages for the promises that are kept with a lock held.
+    fn leaves_floor(&self, pages: u64, account: Account) -> bool {
+        let floor = match account {
+            // Also after the disk has failed: what was promised is kept with a lock held as before.
+            _ if !swaps() => 0,
+            Account::Kernel => KERNEL_FLOOR,
+            Account::Trusted => TRUSTED_FLOOR,
+            Account::Apps => TABLES_FLOOR,
+        };
+        self.free >= pages + floor
+    }
+
+    /// Whether `pages` can be allocated at once, for anything. Most of it has to stay in memory, such as the tables of a program that uses a
+    /// little here and a little there, and the kernel cannot tell it from the rest.
+    fn can_allocate(&self, pages: u64, account: Account) -> bool {
+        let fits = account != Account::Apps || self.room_for_fixed(account) >= pages;
+        fits && self.can_spare(pages, account) && self.leaves_floor(pages, account)
+    }
+
+    fn promise(&mut self, pages: u64, account: Account, pageable: bool) -> bool {
+        let ok = self.can_spare(pages, account) && (pageable || self.room_for_fixed(account) >= pages);
         if ok {
             self.promised += pages;
             self.charge(account, pages);
@@ -293,16 +363,23 @@ impl Buddy {
         self.uncharge(account, pages);
     }
 
-    /// One of the pages promised to `account`. There is always one: any free block will do.
+    /// One of the pages promised to `account`. There is always one, any free block will do, but with a disk to swap to it may have to
+    /// be made free first: `None`, and nothing changed.
     fn alloc_promised(&mut self, account: Account) -> Option<u64> {
+        if self.free == 0 {
+            return None;
+        }
         self.give_back(1, account);
         // Not `alloc`: the reserve was asked when the page was promised.
         self.take(0, account)
     }
 
     /// As [`Self::alloc_promised`], 2^order pages in a row, each allocated on its own. `None`, and nothing changed, if there is
-    /// no such block.
+    /// no such block, or if it is needed for promises that are kept with a lock held.
     fn alloc_promised_row(&mut self, order: usize, account: Account) -> Option<u64> {
+        if swaps() && self.free < (1 << order) + FLOOR {
+            return None;
+        }
         self.find_general_block(order)?;
         self.give_back(1 << order, account);
         let pfn = self.take(order, account)?;
@@ -325,8 +402,12 @@ impl Buddy {
             // Not a page that programs share. The copy of the program is refused.
             _ => return Shared::NoMemory,
         };
-        if shared < READ_BY_2 && !self.promise(1, Account::Apps) {
-            return Shared::NoMemory;
+        if shared < READ_BY_2 {
+            if !self.promise(1, Account::Apps, true) {
+                return Shared::NoMemory;
+            }
+            // The copy will be.
+            can_be_stowed(1);
         }
         self.set_meta(pfn, shared);
         Shared::Yes
@@ -367,7 +448,7 @@ impl Buddy {
     }
 
     fn alloc(&mut self, order: usize, account: Account) -> Option<u64> {
-        if !self.can_spare(1 << order, account) {
+        if !self.can_allocate(1 << order, account) {
             return None;
         }
         self.take(order, account)
@@ -379,7 +460,7 @@ impl Buddy {
     }
 
     fn alloc_dma32(&mut self, order: usize, account: Account) -> Option<u64> {
-        if !self.can_spare(1 << order, account) {
+        if !self.can_allocate(1 << order, account) {
             return None;
         }
         let k = (order..=MAX_ORDER).find(|&k| self.heads[LOW][k] != NONE)?;
@@ -414,6 +495,7 @@ impl Buddy {
             self.push(k, pfn + (1 << k));
         }
         self.free -= 1 << order;
+        FREE.store(self.free, Ordering::Release);
         self.charge(account, 1 << order);
         self.mark(pfn, order, account.head(order), ALLOC_TAIL);
         pfn
@@ -440,6 +522,7 @@ impl Buddy {
     /// Lägg tillbaka ett block (kontrollerat av anroparen) och slå ihop.
     fn free(&mut self, mut pfn: u64, mut order: usize) {
         self.free += 1 << order;
+        FREE.store(self.free, Ordering::Release);
         self.mark(pfn, order, FREE_TAIL, FREE_TAIL);
         while order < MAX_ORDER {
             let buddy = pfn ^ (1 << order);
@@ -851,12 +934,22 @@ pub fn alloc_for(account: Account) -> Option<PhysicalBlock> {
 pub struct Promise {
     pages: u64,
     account: Account,
+    /// They will be pages that can be stowed.
+    pageable: bool,
+    /// So many of them are in [`PAGEABLE`] without an entry in the program's tables that counts them, since they are on their way there.
+    /// The tables for them are made meanwhile, and must not be refused because of them.
+    coming: u64,
 }
 
 impl Promise {
     /// Of no pages. Those that are added are for `account`.
     pub const fn new(account: Account) -> Self {
-        Self { pages: 0, account }
+        Self { pages: 0, account, pageable: false, coming: 0 }
+    }
+
+    /// Like `new`, for a program's own pages, which can be stowed if it is an ordinary one.
+    pub const fn of_program(account: Account) -> Self {
+        Self { pages: 0, account, pageable: matches!(account, Account::Apps), coming: 0 }
     }
 
     pub fn account(&self) -> Account {
@@ -866,9 +959,14 @@ impl Promise {
     /// Promise so many more pages. False, and nothing changed, if there are not that many.
     #[must_use]
     pub fn add(&mut self, pages: u64) -> bool {
-        let ok = BUDDY.lock().promise(pages, self.account);
+        let mut b = BUDDY.lock();
+        let ok = b.promise(pages, self.account, self.pageable);
         if ok {
             self.pages += pages;
+            if self.pageable {
+                self.coming += pages;
+                can_be_stowed(pages);
+            }
         }
         ok
     }
@@ -876,19 +974,57 @@ impl Promise {
     /// `pages` of these, on their own.
     pub fn split(&mut self, pages: u64) -> Promise {
         self.pages -= pages;
-        Promise { pages, account: self.account }
+        let mut split = self.split_taken(pages);
+        split.pages = pages;
+        split
+    }
+
+    /// The same of pages that were taken, and get their entries now: a promise of none, which only knows of them.
+    pub fn split_taken(&mut self, pages: u64) -> Promise {
+        let coming = self.coming.min(pages);
+        self.coming -= coming;
+        Promise { pages: 0, account: self.account, pageable: self.pageable, coming }
+    }
+
+    /// An entry counts one of the pages from now on. `false`: none was on its way.
+    pub fn arrived(&mut self) -> bool {
+        let one = self.coming > 0;
+        self.coming -= u64::from(one);
+        one
+    }
+
+    /// No more entries come.
+    pub fn settle(&mut self) {
+        cannot_be_stowed(core::mem::take(&mut self.coming));
     }
 
     /// Add those of `other`, which is for the same account.
     pub fn join(&mut self, mut other: Promise) {
         assert!(self.account == other.account, "frame: a promise to another account");
         self.pages += core::mem::take(&mut other.pages);
+        self.coming += core::mem::take(&mut other.coming);
     }
 
-    /// One of the pages, zeroed. `None` only if none is left of this promise.
+    /// One of the pages, zeroed. `None` if none is left of this promise, or if one has to be made free first, which only happens
+    /// when `plenty` says no.
     pub fn take(&mut self) -> Option<PhysicalBlock> {
-        self.pages = self.pages.checked_sub(1)?;
-        let pfn = BUDDY.lock().alloc_promised(self.account).expect("a promised page");
+        self.take_above(0)
+    }
+
+    /// The same for who can wait, and so leaves what others need that cannot: not when `plenty` says no.
+    pub fn take_if_plenty(&mut self) -> Option<PhysicalBlock> {
+        self.take_above(if swaps() { plenty_for(self.account) } else { 0 })
+    }
+
+    fn take_above(&mut self, floor: u64) -> Option<PhysicalBlock> {
+        let left = self.pages.checked_sub(1)?;
+        let mut b = BUDDY.lock();
+        if b.free < floor {
+            return None;
+        }
+        let pfn = b.alloc_promised(self.account)?;
+        drop(b);
+        self.pages = left;
         let phys = pfn * PAGE_SIZE;
         // SAFETY: the allocator owned the page and nobody else has it yet.
         unsafe { core::ptr::write_bytes(phys_to_virt(phys), 0, PAGE_SIZE as usize) };
@@ -906,8 +1042,35 @@ impl Promise {
         Some(phys)
     }
 
-    /// Give back so many of the pages that were not taken.
+    pub fn is_empty(&self) -> bool {
+        self.pages == 0
+    }
+
+    /// The page at `phys`, which was taken from a promise, is free again, and promised again: what it held is stowed.
+    pub fn stow(&mut self, phys: u64) {
+        let mut b = BUDDY.lock();
+        let pfn = phys / PAGE_SIZE;
+        assert!(b.meta(pfn) == self.account.head(0), "frame: a page that cannot be stowed");
+        b.free(pfn, 0);
+        b.promised += 1;
+        self.pages += 1;
+    }
+
+    /// Like `stow`, but the page itself keeps what it held, and is one of the pool's from now on.
+    pub fn keep_in_pool(&mut self, phys: u64) {
+        let mut b = BUDDY.lock();
+        let pfn = phys / PAGE_SIZE;
+        assert!(b.meta(pfn) == self.account.head(0), "frame: a page that cannot be stowed");
+        b.set_meta(pfn, Account::Kernel.head(0));
+        b.charge(Account::Kernel, 1);
+        b.promised += 1;
+        POOL.fetch_add(1, Ordering::AcqRel);
+        self.pages += 1;
+    }
+
+    /// Give back so many of the pages that were not taken. Any others have their entries.
     pub fn give_back(&mut self, pages: u64) {
+        self.settle();
         self.pages -= pages;
         BUDDY.lock().give_back(pages, self.account);
     }
@@ -969,9 +1132,10 @@ pub fn let_write(phys: u64, promise: &mut Promise) -> bool {
         return true;
     }
     let had = missing.min(promise.pages);
-    if !b.promise(missing - had, Account::Apps) {
+    if !b.promise(missing - had, Account::Apps, true) {
         return false;
     }
+    can_be_stowed(missing);
     promise.pages -= had;
     let kind = b.meta(pfn) - READ_BY_2 + COPIED_BY_2;
     b.set_meta(pfn, kind);
@@ -992,7 +1156,7 @@ pub fn is_for_apps(phys: u64) -> bool {
 }
 
 /// An owner of the page at `phys` wants to write to it. `None` if it has no other owner: write. Else
-/// a copy, which only the caller has, and `phys` has one owner less.
+/// a copy, which only the caller has and which counts as one that can be stowed, and `phys` has one owner less.
 ///
 /// The copy is made with the lock held. Without it the owner that is left could write to the page, or
 /// free it, before the copy is complete.
@@ -1033,6 +1197,7 @@ pub unsafe fn free_raw(phys: u64, order: usize) {
         // The others keep it, and need one copy less.
         if let Left::Copied = left {
             b.give_back(1, Account::Apps);
+            cannot_be_stowed(1);
         }
         return;
     }
@@ -1062,6 +1227,132 @@ pub fn stats() -> (u64, u64) {
 /// How many more pages `account` can have.
 pub fn available(account: Account) -> u64 {
     BUDDY.lock().available(account)
+}
+
+/// The free pages, a moment ago.
+pub fn free_now() -> u64 {
+    FREE.load(Ordering::Acquire)
+}
+
+/// Whether a promised page can be taken for `account` with a space's lock held, which every caller asks first. Else it lets go of the
+/// lock and waits (`stow::room`).
+pub fn plenty(account: Account) -> bool {
+    !swaps() || free_now() >= plenty_for(account)
+}
+
+fn plenty_for(account: Account) -> u64 {
+    if account == Account::Apps { APPS_FLOOR } else { TRUSTED_FLOOR }
+}
+
+/// How many pages must be free before somebody who waits for `pages` goes on. Toren's own programs wait as little as can be: some
+/// of them serve the disk.
+pub fn wanted_for(account: Account, pages: u64) -> u64 {
+    pages + if account == Account::Apps { 2 * FLOOR } else { TRUSTED_FLOOR }
+}
+
+/// Whether more may be promised than there is: there is a disk to swap to, or there was one.
+pub fn swaps() -> bool {
+    OVER.load(Ordering::Relaxed)
+}
+
+/// The disk has room for `pages` from now on.
+pub fn set_swap(pages: u64) {
+    if pages > 0 {
+        OVER.store(true, Ordering::Release);
+    }
+    SWAP.store(pages, Ordering::Release);
+}
+
+pub fn swap() -> u64 {
+    SWAP.load(Ordering::Acquire)
+}
+
+/// Pages that hold stowed ones.
+pub fn pool() -> u64 {
+    POOL.load(Ordering::Acquire)
+}
+
+/// A page for the pool, not zeroed in any useful way. It may take from what is kept for promises: it is how more becomes free.
+pub fn alloc_for_pool() -> Option<u64> {
+    let mut b = BUDDY.lock();
+    if b.free <= POOL_FLOOR {
+        return None;
+    }
+    let pfn = b.take(0, Account::Kernel)?;
+    POOL.fetch_add(1, Ordering::AcqRel);
+    Some(pfn * PAGE_SIZE)
+}
+
+/// A page for the store's records, which it keeps. What the disk has room for was counted without these (`stow::attach`), so nobody has to
+/// be asked.
+pub fn alloc_for_records() -> Option<u64> {
+    let mut b = BUDDY.lock();
+    if b.free <= ABOUT_TO {
+        return None;
+    }
+    Some(b.take(0, Account::Kernel)? * PAGE_SIZE)
+}
+
+/// Give back a page of the pool.
+///
+/// # Safety
+/// It is one, and nobody uses it after this.
+pub unsafe fn free_from_pool(phys: u64) {
+    POOL.fetch_sub(1, Ordering::AcqRel);
+    // SAFETY: as the caller says.
+    unsafe { free_raw(phys, 0) };
+}
+
+/// So many more pages of ordinary programs can be stowed from now on.
+pub fn can_be_stowed(pages: u64) {
+    PAGEABLE.fetch_add(pages, Ordering::AcqRel);
+}
+
+/// So many fewer.
+pub fn cannot_be_stowed(pages: u64) {
+    PAGEABLE.fetch_sub(pages, Ordering::AcqRel);
+}
+
+/// Whether so many pages of ordinary programs can be made such that they cannot be stowed.
+pub fn may_fix(pages: u64) -> bool {
+    !swaps() || room_for_fixed(Account::Apps) >= pages
+}
+
+/// How many more pages for `account` can be such that they have to stay in memory: as many as are `available`, without a disk to swap to.
+pub fn room_for_fixed(account: Account) -> u64 {
+    BUDDY.lock().room_for_fixed(account)
+}
+
+/// `f` with a disk that has room for `pages`, which nobody may use.
+#[cfg(feature = "selftest")]
+pub fn with_swap<T>(pages: u64, f: impl FnOnce() -> T) -> T {
+    let before = (swap(), swaps());
+    set_swap(pages);
+    let result = f();
+    set_swap(before.0);
+    OVER.store(before.1, Ordering::Release);
+    result
+}
+
+/// More has been promised than there is, and no disk to swap to: it has failed. Then even the kernel gets nothing until programs end. Half of what
+/// is kept for the kernel and Toren's own programs has to be there again.
+pub fn owes() -> bool {
+    let b = BUDDY.lock();
+    let kept = b.reserve.kernel + b.reserve.trusted.saturating_sub(b.charged[Account::Trusted as usize]);
+    swaps() && swap() == 0 && b.promised + kept / 2 > b.free + pool()
+}
+
+/// Like `available` for ordinary programs, but only what is in memory: for what is not worth stowing anything else for.
+pub fn spare() -> u64 {
+    let b = BUDDY.lock();
+    let available = b.available(Account::Apps);
+    if swaps() { available.min(b.free.saturating_sub(b.reserve.kernel)) } else { available }
+}
+
+/// The free pages that an allocation can get, of all there are.
+pub fn unpromised() -> u64 {
+    let b = BUDDY.lock();
+    b.free.min(b.available(Account::Kernel))
 }
 
 /// How many of the free pages belong to a [`Promise`].
@@ -1147,13 +1438,13 @@ pub fn test_promise() -> bool {
         }
         ok &= good;
     };
-    check("more than there is", !b.promise(PAGES + 1, Account::Apps) && b.promised == 0);
-    check("some", b.promise(PAGES - 3, Account::Apps));
-    check("more than is left", !b.promise(4, Account::Apps) && b.promised == PAGES - 3);
+    check("more than there is", !b.promise(PAGES + 1, Account::Apps, true) && b.promised == 0);
+    check("some", b.promise(PAGES - 3, Account::Apps, true));
+    check("more than is left", !b.promise(4, Account::Apps, true) && b.promised == PAGES - 3);
     check("a block that would break it", b.alloc(2, Account::Apps).is_none() && b.free == PAGES);
     let other = b.alloc(1, Account::Apps);
     check("a block that fits", other.is_some());
-    check("the rest", b.promise(1, Account::Apps));
+    check("the rest", b.promise(1, Account::Apps, true));
     check("one page more", b.alloc(0, Account::Apps).is_none());
     check("one page more for a device", b.alloc_dma32(0, Account::Trusted).is_none());
     let mut taken = [0u64; PAGES as usize - 2];
@@ -1162,7 +1453,7 @@ pub fn test_promise() -> bool {
         *slot = b.alloc_promised(Account::Apps).unwrap_or(0);
     }
     check("every promised page", taken.iter().all(|pfn| (first..first + PAGES).contains(pfn)));
-    check("nothing is left", b.free == 0 && b.promised == 0 && !b.promise(1, Account::Apps));
+    check("nothing is left", b.free == 0 && b.promised == 0 && !b.promise(1, Account::Apps, true));
     for pfn in taken {
         b.free(pfn, 0);
     }

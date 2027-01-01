@@ -726,6 +726,8 @@ pub enum UserPage {
     At(u64),
     /// Asked for writing: the physical page, which others may have too. `AddressSpace::own` first.
     Shared(u64),
+    /// Never here: there is no disk to swap to.
+    Stowed,
 }
 
 /// What `UserTables::share` did.
@@ -735,6 +737,17 @@ pub enum Share {
     Nothing,
     /// The copy has it too. With `flush`, a TLB may still have the right to write to the page.
     Done { flush: bool },
+    /// Never here.
+    Stowed,
+}
+
+/// Whether a page can be stowed (`mm::stow`). On aarch64 none is: `swap-service` is not built for it, and without a disk to swap to nothing is stowed.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[allow(dead_code)] // so that the code for both is one
+pub enum Cold {
+    Never,
+    NotNow,
+    At(u64),
 }
 
 /// A program's own copy of a page that was shared, not yet mapped (`UserTables::own`).
@@ -897,6 +910,11 @@ impl UserTables {
         self.promise.join(promise);
     }
 
+    /// All pages of `add_promise` have their entries.
+    pub fn settle(&mut self) {
+        self.promise.settle();
+    }
+
     /// Give back the promise of pages that `unmap` found untouched, or that were never mapped.
     pub fn give_back(&mut self, pages: u64) {
         self.promise.give_back(pages);
@@ -956,6 +974,31 @@ impl UserTables {
         leaf.store(e & !(UNTOUCHED | READABLE) | phys | VALID, Ordering::Release);
         publish();
         Some(phys)
+    }
+
+    pub fn stowed_number(&self, _virt: u64) -> Option<u64> {
+        None
+    }
+
+    pub fn cold(&self, _virt: u64) -> Cold {
+        Cold::Never
+    }
+
+    /// Nobody calls this or the three below it: no page is stowed or cold.
+    pub fn bring(&mut self, _virt: u64) -> Result<u64, crate::mm::stow::NotHere> {
+        unreachable!("no page is stowed")
+    }
+
+    pub fn close(&mut self, _virt: u64) -> u64 {
+        unreachable!("no page is cold")
+    }
+
+    pub fn put_back(&mut self, _virt: u64, _e: u64) {
+        unreachable!("no page is cold")
+    }
+
+    pub fn stowed(&mut self, _virt: u64, _e: u64, _number: Option<u64>, _kept: bool) {
+        unreachable!("no page is cold")
     }
 
     /// The first address from `virt` and before `end` where the program has something, if any. Looks at `STEPS`

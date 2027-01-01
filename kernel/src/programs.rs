@@ -68,10 +68,10 @@ pub enum StartError {
 /// took it (ADR-0039, section 1): the compositor, which has the lock view and the secure attention key,
 /// the input drivers with the ACPI service that finds them, and the way to the disk that Toren started
 /// from. The names of modules in the boot image: a program that another program starts is never one of them.
-const TRUSTED: [&str; 12] = [
+const TRUSTED: [&str; 13] = [
     "gui-control-server", "powerbox", "unlock",
     "xhci-driver", "i2c-hid-driver", "acpi-server",
-    "virtio-blk-driver", "ahci-driver", "nvme-driver", "sdhci-driver", "part-server", "tfs-server",
+    "virtio-blk-driver", "ahci-driver", "nvme-driver", "sdhci-driver", "part-server", "tfs-server", "swap-service",
 ];
 
 /// The startup block's magic, "TSB1" little-endian.
@@ -403,7 +403,7 @@ fn start_image(
 }
 
 /// Start `target` with `args` and no capabilities.
-#[cfg(feature = "selftest")]
+#[cfg(any(feature = "selftest", feature = "test-cases"))]
 pub fn start_any(target: Target, args: &str) -> Result<Arc<Process>, StartError> {
     let Target::Module(m) = target;
     start_module(m, args, &[])

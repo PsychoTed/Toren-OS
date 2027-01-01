@@ -51,7 +51,9 @@
 use crate::boot_slots::{
     CUT_OFF, LOCATOR_AT, Locator, Menu, Other, SECTOR, Slot, conf_get, conf_set,
 };
-use crate::disk_protocol::{SLOT_FAT, SLOT_FOREIGN, SLOT_MAIN, SLOT_MANAGE, SLOT_SYSTEM, SLOTS};
+use crate::disk_protocol::{
+    SLOT_FAT, SLOT_FOREIGN, SLOT_MAIN, SLOT_MANAGE, SLOT_SWAP, SLOT_SYSTEM, SLOTS,
+};
 use crate::gpt::{self, Kind, Layout, Table};
 use crate::protocol::{
     self, BEGIN, BLOCK, CONF_GET, CONF_SET, CREATE, DATA_BASIC, DATA_LINUX, DELETE, DISCARD, EMPTY,
@@ -64,7 +66,9 @@ use crate::protocol::{
 use crate::target::report;
 use crate::volume_label;
 use libtoren::wire::{HEADER_SIZE, MAX_MESSAGE, u32_at, u64_at};
-use libtoren::{Deadline, Endpoint, Error, Handle, Message, Notification, ReplyToken};
+use libtoren::{
+    Deadline, Endpoint, Error, Handle, Message, Notification, ReplyToken, when_there_is_memory,
+};
 
 /// What the partition server was started for (its argument).
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -180,6 +184,8 @@ struct State {
     fat: Foreign,
     /// The partition that the disk manager writes a new file system in.
     managed: Foreign,
+    /// The swap partition, after its `OPEN`: its first sector and its size in protocol blocks.
+    swap: Option<(u64, u64)>,
     /// The partition that the kernel was read from.
     started: Option<gpt::Guid>,
     /// The disk manager's change is being made: the table key is there.
@@ -235,6 +241,8 @@ pub struct Others {
     pub conf: Option<Endpoint>,
     /// `block-manage`: the disk manager's.
     pub manage: Option<Endpoint>,
+    /// `block-swap`: the swap partition.
+    pub swap: Option<Endpoint>,
 }
 
 /// Serve until the client is gone (`Ok`) or the endpoint fails. `name` prefixes console lines.
@@ -276,6 +284,7 @@ pub fn serve(
         foreign: Foreign::default(),
         fat: Foreign::default(),
         managed: Foreign::default(),
+        swap: None,
         started: boot.map(|boot| boot.partition),
         has_key: false,
     };
@@ -318,6 +327,7 @@ pub fn serve(
         (Source::Slot, others.slot),
         (Source::Conf, others.conf),
         (Source::Manage, others.manage),
+        (Source::Swap, others.swap),
     ]
     .map(|(source, endpoint)| Some((source, endpoint.filter(|_| mode == Mode::Serve)?)));
     let works = boot.map(|b| b.works);
@@ -852,7 +862,7 @@ fn serve_loop(
     state: &mut State,
     buffers: &mut [[u8; MAX_MESSAGE]; 2],
     endpoint: Endpoint,
-    others: [Option<(Source, Endpoint)>; 5],
+    others: [Option<(Source, Endpoint)>; 6],
     works: Option<Notification>,
     name: &str,
 ) -> Result<(), &'static str> {
@@ -975,6 +985,17 @@ fn serve_loop(
                 name,
             ),
             (Source::Manage, _) => Err(ERR_MALFORMED),
+            (Source::Swap, Some((op, payload, len))) if !extra => swap_request(
+                disk,
+                state,
+                op,
+                &payload[..len],
+                &mut window,
+                request,
+                out,
+                name,
+            ),
+            (Source::Swap, _) => Err(ERR_MALFORMED),
             (Source::Main, decoded) => match decoded {
                 Some((OPEN, payload, len)) if !extra => {
                     if state.blank {
@@ -1004,8 +1025,8 @@ fn serve_loop(
                     table(disk, state, &payload[..len], request, name)
                 }
                 Some((SPACE, _, 0)) if window.is_none() => space(disk, state, request, out, name),
-                Some((PLACE, payload, 16 | 24)) if window.is_none() => {
-                    place(disk, state, &payload[..16], request, name)
+                Some((PLACE, payload, len @ (16 | 24))) if window.is_none() => {
+                    place(disk, state, &payload[..len], request, name)
                 }
                 Some((op @ (FREE | CREATE | DELETE | EMPTY | MEND), payload, len))
                     if window.is_none() =>
@@ -1046,7 +1067,7 @@ fn serve_loop(
                 protocol::encode(answer.buffer_mut(), op, len).map_err(|_| "reply encoding")?;
             answer.set_len(size).map_err(|_| "reply length")?;
         }
-        match token.reply(answer) {
+        match token.reply_in_time(answer) {
             Ok(()) | Err(Error::PeerDead) => {}
             Err(_) => return Err("reply failed"),
         }
@@ -1505,9 +1526,9 @@ fn partition(
     found.ok_or(ERR_NO_VOLUME)
 }
 
-/// Where Toren runs from, on the disk that it runs from: its files, the start partition, both copies of the system, and
-/// what the kernel was read from.
-type Runs = [Option<gpt::Range>; 6];
+/// Where Toren runs from, on the disk that it runs from: its files, the start partition, both copies of the system,
+/// what the kernel was read from, and the swap partition.
+type Runs = [Option<gpt::Range>; 7];
 
 fn runs_from(
     disk: &mut impl Device,
@@ -1522,6 +1543,10 @@ fn runs_from(
     // What the file service has, though there may be no such entry any more.
     let sectors = state.blocks * state.sectors_per_block;
     runs[0] = (sectors > 0).then(|| (state.first, state.first + sectors - 1));
+    // And what the memory of programs is written to.
+    runs[6] = state
+        .swap
+        .map(|(first, blocks)| (first, first + blocks * state.sectors_per_block - 1));
     let table = state.table;
     let layout = gpt::installed_layout(&mut Raw(disk), &table, scratch);
     device(state, layout.map(|_| ()), name)?;
@@ -1660,6 +1685,82 @@ fn slot_request(
     }
 }
 
+/// The swap endpoint (`block-protocol.rs`): the disk's swap partition, and nothing else. `scratch` is the request's buffer, free by now.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn swap_request(
+    disk: &mut impl Device,
+    state: &mut State,
+    op: u32,
+    payload: &[u8],
+    window: &mut Option<Handle>,
+    scratch: &mut [u8; MAX_MESSAGE],
+    out: &mut [u8],
+    name: &str,
+) -> Result<usize, u32> {
+    if state.failed {
+        return Err(ERR_IO);
+    }
+    match (op, payload.len(), window.take()) {
+        (OPEN, 0, Some(window)) if out.len() >= OPENED => {
+            state.swap = None;
+            let (first, blocks) = match swap_partition(disk, state, scratch, name) {
+                Ok(place) => place,
+                Err(why) => {
+                    let _ = window.close();
+                    return Err(why);
+                }
+            };
+            attach(disk, state, SLOT_SWAP, window)?;
+            state.swap = Some((first, blocks));
+            let window = state.windows[SLOT_SWAP as usize];
+            Ok(opened(out, blocks, 0, disk.most(), window))
+        }
+        (READ | WRITE, 16, None) => {
+            let place = state.swap.ok_or(ERR_BUSY)?;
+            block_io(disk, state, op, payload, place, SLOT_SWAP, name)
+        }
+        (_, _, left) => {
+            *window = left;
+            Err(ERR_MALFORMED)
+        }
+    }
+}
+
+/// The first sector of the swap partition, and its size in protocol blocks: the only one of its type, in an intact table that can be
+/// written.
+fn swap_partition(
+    disk: &mut impl Device,
+    state: &mut State,
+    scratch: &mut [u8; MAX_MESSAGE],
+    name: &str,
+) -> Result<(u64, u64), u32> {
+    let table = state.table;
+    if disk.is_read_only() {
+        return Err(ERR_READ_ONLY);
+    }
+    if table.kind != Kind::Gpt || !table.writable() {
+        return Err(ERR_NO_VOLUME);
+    }
+    let (mut found, mut count) = (None, 0);
+    let listed = gpt::entries(&mut Raw(disk), &table, 0, scratch, |e| {
+        if e.kind == gpt::TOREN_SWAP {
+            found = Some((e.first, e.last));
+            count += 1;
+        }
+        true
+    });
+    device(state, listed, name)?;
+    let (first, last) = found.filter(|_| count == 1).ok_or(ERR_NO_VOLUME)?;
+    let free = table
+        .toren
+        .is_none_or(|(_, f, l)| !meet((f, l), (first, last)));
+    let blocks = (last + 1 - first) / state.sectors_per_block;
+    (free && blocks > 0)
+        .then_some((first, blocks))
+        .ok_or(ERR_DENIED)
+}
+
 /// The boot settings endpoint (`block-protocol.rs`): reads or changes one line of `toren/boot.conf`. `scratch` is the
 /// request's buffer, free by now.
 #[inline(never)]
@@ -1718,6 +1819,8 @@ enum Source {
     Conf,
     /// `block-manage`: the disk manager's changes.
     Manage,
+    /// `block-swap`: the swap partition.
+    Swap,
 }
 
 /// The endpoints the loop receives from. With only the main one it blocks in `recv` there, as
@@ -1726,7 +1829,7 @@ enum Source {
 /// when all are empty.
 struct Sources {
     /// `(source, endpoint)`; the main endpoint first. `None` once an endpoint has no sender.
-    all: [Option<(Source, Endpoint)>; 6],
+    all: [Option<(Source, Endpoint)>; 7],
     notify: Option<Notification>,
     /// Where the next round starts (fairness: no client starves another).
     next: usize,
@@ -1748,13 +1851,13 @@ enum Event {
 impl Sources {
     fn new(
         main: Endpoint,
-        others: [Option<(Source, Endpoint)>; 5],
+        others: [Option<(Source, Endpoint)>; 6],
         works: Option<Notification>,
         name: &str,
     ) -> Self {
-        let [a, b, c, d, e] = others;
+        let [a, b, c, d, e, f] = others;
         let mut sources = Sources {
-            all: [Some((Source::Main, main)), a, b, c, d, e],
+            all: [Some((Source::Main, main)), a, b, c, d, e, f],
             notify: None,
             next: 0,
             _notify: None,
@@ -1801,7 +1904,7 @@ impl Sources {
     fn next(&mut self, message: &mut Message<'_>) -> Result<Event, &'static str> {
         loop {
             let Some(notify) = self.notify else {
-                return match self.main().recv(message, Deadline::Never) {
+                return match when_there_is_memory(|| self.main().recv(message, Deadline::Never)) {
                     Ok(token) => Ok(Event::Call(Source::Main, token)),
                     Err(Error::PeerDead) => Ok(Event::Gone),
                     Err(_) => Err("receive failed"),
@@ -1814,7 +1917,7 @@ impl Sources {
                 let Some((source, endpoint)) = self.all[i] else {
                     continue;
                 };
-                match endpoint.recv(message, Deadline::Now) {
+                match when_there_is_memory(|| endpoint.recv(message, Deadline::Now)) {
                     Ok(token) => return Ok(Event::Call(source, token)),
                     Err(Error::WouldBlock | Error::TimedOut) => {}
                     Err(Error::PeerDead) if source == Source::Main => return Ok(Event::Gone),
@@ -2000,7 +2103,7 @@ fn foreign_partition(
             let toren = table
                 .toren
                 .is_some_and(|(_, f, l)| e.first <= l && f <= e.last);
-            if e.kind == gpt::TOREN_TFS || toren {
+            if e.kind == gpt::TOREN_TFS || e.kind == gpt::TOREN_SWAP || toren {
                 return Err(ERR_DENIED);
             }
             let sectors = e.last.checked_sub(e.first).and_then(|n| n.checked_add(1));
@@ -2408,6 +2511,7 @@ fn space(
             out[4..8].copy_from_slice(&state.table.crc.to_le_bytes());
             out[8..16].copy_from_slice(&room.area.0.to_le_bytes());
             out[16..24].copy_from_slice(&room.area.1.to_le_bytes());
+            // Who asks does not use the swap partition's number.
             for (to, slot) in out[24..]
                 .as_chunks_mut::<4>()
                 .0
@@ -2430,7 +2534,7 @@ fn place(
     name: &str,
 ) -> Result<usize, u32> {
     installing(disk, state)?;
-    let (Some(last), Some(crc), Some(0)) =
+    let (Some(last), Some(crc), Some(swap)) =
         (u64_at(payload, 0), u32_at(payload, 8), u32_at(payload, 12))
     else {
         return Err(ERR_MALFORMED);
@@ -2446,7 +2550,8 @@ fn place(
     };
     let layout = gpt::layout_in(disk.sector_size(), (room.area.0, last))
         .filter(|_| last <= room.area.1 && state.table.crc == crc)
-        .ok_or(ERR_RANGE)?;
+        .ok_or(ERR_RANGE)?
+        .with_swap(disk.sector_size(), u64::from(swap) << 20);
     if let Some(half) = half {
         report(format_args!(
             "{name}: install: an earlier installation was cut off; the table's second copy is made \
@@ -2483,7 +2588,7 @@ fn erase(
     scratch: &mut [u8; MAX_MESSAGE],
     name: &str,
 ) -> Result<usize, u32> {
-    let (Some(sectors), 8 | 16) = (u64_at(payload, 0), payload.len()) else {
+    let (Some(sectors), 8 | 16 | 24) = (u64_at(payload, 0), payload.len()) else {
         return Err(ERR_MALFORMED);
     };
     installing(disk, state)?;
@@ -2496,9 +2601,11 @@ fn erase(
     let size = disk.sector_size();
     let (first, end) = gpt::new_partition(size, sectors).ok_or(ERR_RANGE)?;
     let last = u64_at(payload, 8).unwrap_or(end);
+    let swap = u64_at(payload, 16).unwrap_or(0).saturating_mul(1 << 20);
     let layout = gpt::layout_in(size, (first, last))
         .filter(|_| last <= end)
-        .ok_or(ERR_RANGE)?;
+        .ok_or(ERR_RANGE)?
+        .with_swap(size, swap);
     report(format_args!(
         "{name}: install: erasing the partition table\n"
     ));
@@ -2615,7 +2722,7 @@ fn add_to_table(
     room: &gpt::Room,
     layout: &Layout,
 ) -> Result<(), &'static str> {
-    let guids = [(); 4].map(|()| random_guid());
+    let guids = [(); gpt::PARTS].map(|()| random_guid());
     gpt::add(&mut Raw(disk), table, room, layout, guids, |raw| {
         flush(raw.0)
     })
@@ -2643,8 +2750,14 @@ fn new_table(disk: &mut impl Device, layout: &Layout) -> Result<(), &'static str
         entry(gpt::TOREN_TFS, layout.toren, "Toren TFS"),
         entry(gpt::TOREN_SLOT, a, gpt::SLOT_NAMES[0]),
         entry(gpt::TOREN_SLOT, b, gpt::SLOT_NAMES[1]),
+        entry(
+            gpt::TOREN_SWAP,
+            layout.swap.unwrap_or_default(),
+            gpt::SWAP_NAME,
+        ),
     ];
-    gpt::write_table(&mut Raw(disk), random_guid(), &entries)?;
+    let count = entries.len() - usize::from(layout.swap.is_none());
+    gpt::write_table(&mut Raw(disk), random_guid(), &entries[..count])?;
     flush(disk)
 }
 

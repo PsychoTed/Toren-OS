@@ -46,6 +46,7 @@ use super::cpu;
 use super::isolation::USER_ROOT_OFFSET;
 use crate::limine;
 use crate::mm::frame::{self, Account};
+use crate::mm::stow;
 use crate::mm::{self, CacheMode, MapError, MapFlags, PAGE_SIZE, Search, align_down, align_up, phys_to_virt};
 use crate::sync::Mutex;
 use core::sync::atomic::{AtomicU64, Ordering};
@@ -82,6 +83,18 @@ const SHARED: u64 = 1 << 53;
 /// Software bit, only with `SHARED`: the program may write to the page, once it has its own copy.
 const WRITABLE: u64 = 1 << 54;
 const ADDR: u64 = 0x000f_ffff_ffff_f000;
+
+/// The address field of an untouched entry whose page is stowed (`mm::stow`), under number `n`. It is never 0, which says that the page
+/// reads as zeroes. The bits are inverted, as in Linux: a processor that is open to L1TF may look for an entry's address in its cache although the
+/// entry is not present, and there is no memory so far up.
+fn stowed_field(n: u64) -> u64 {
+    !((n + 1) << 12) & ADDR
+}
+
+/// The number in such a field.
+fn stowed_number(e: u64) -> Option<u64> {
+    (e & UNTOUCHED != 0 && e & ADDR != 0).then(|| ((!e & ADDR) >> 12) - 1)
+}
 const HUGE: u64 = 2 * 1024 * 1024;
 
 static ROOT: AtomicU64 = AtomicU64::new(0);
@@ -1028,6 +1041,8 @@ pub enum UserPage {
     At(u64),
     /// Asked for writing: the physical page, which others may have too. `AddressSpace::own` first.
     Shared(u64),
+    /// It is stowed (`mm::stow`). `UserTables::bring` first.
+    Stowed,
 }
 
 /// What `UserTables::share` did.
@@ -1037,6 +1052,19 @@ pub enum Share {
     Nothing,
     /// The copy has it too. With `flush`, a TLB may still have the right to write to the page.
     Done { flush: bool },
+    /// The page is stowed (`mm::stow`). `UserTables::bring` first.
+    Stowed,
+}
+
+/// Whether a page can be stowed (`UserTables::cold`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Cold {
+    /// Not a page of the program's own, or not there.
+    Never,
+    /// The program has used it since the last time somebody asked.
+    NotNow,
+    /// It is here.
+    At(u64),
 }
 
 /// A program's own copy of a page that was shared, not yet mapped (`UserTables::own`).
@@ -1064,7 +1092,7 @@ impl UserTables {
             copy_kernel_half(ENTRY_ROOT.load(Ordering::Relaxed), new_root + USER_ROOT_OFFSET);
         }
         TABLES.fetch_add(root_pages(), Ordering::Relaxed);
-        Ok(UserTables { root: new_root, tables: root_pages(), promise: frame::Promise::new(account) })
+        Ok(UserTables { root: new_root, tables: root_pages(), promise: frame::Promise::of_program(account) })
     }
 
     /// With isolation: a top-level entry `map` made for `virt` goes into the
@@ -1092,6 +1120,18 @@ impl UserTables {
         self.root
     }
 
+    /// Whether the page of the entry `e`, here or not, can be stowed: an ordinary program's own, which nobody else has.
+    fn can_stow(&self, e: u64) -> bool {
+        self.account() == Account::Apps && in_use(e) && e & (BORROWED | SHARED) == 0
+    }
+
+    /// The new entry for `virt` counts.
+    fn count_new(&mut self, virt: u64) {
+        if self.leaf(virt).is_some_and(|l| self.can_stow(l.load(Ordering::Acquire))) && !self.promise.arrived() {
+            frame::can_be_stowed(1);
+        }
+    }
+
     /// Mappa en sida i användarhalvan. `phys` ägs av tabellerna efteråt
     /// (lämnas tillbaka av `unmap` eller `Drop`). Vägrar W+X, adresser
     /// utanför användarhalvan och okänt cacheläge.
@@ -1099,7 +1139,9 @@ impl UserTables {
         if flags.cache != CacheMode::WriteBack {
             return Err(MapError::InvalidRange);
         }
-        self.map_cached(virt, phys, flags)
+        self.map_cached(virt, phys, flags)?;
+        self.count_new(virt);
+        Ok(())
     }
 
     /// `map` with any cache mode: only for memory objects (`map_borrowed`),
@@ -1186,6 +1228,11 @@ impl UserTables {
         self.promise.join(promise);
     }
 
+    /// All pages of `add_promise` have their entries.
+    pub fn settle(&mut self) {
+        self.promise.settle();
+    }
+
     /// Give back the promise of pages that `unmap` found untouched, or that
     /// were never mapped.
     pub fn give_back(&mut self, pages: u64) {
@@ -1199,10 +1246,12 @@ impl UserTables {
         let entry = UNTOUCHED | CHANGEABLE | READABLE | (leaf_bits(MapFlags { user: true, ..flags }, false) & !P);
         // The tables on the way are made now, so that a fault never needs one.
         let account = self.account();
-        self.add_leaf(virt, |root| map_entry(root, virt, entry, account))
+        self.add_leaf(virt, |root| map_entry(root, virt, entry, account))?;
+        self.count_new(virt);
+        Ok(())
     }
 
-    /// Whether the page at `virt` is untouched.
+    /// Whether the page at `virt` is untouched, or stowed.
     pub fn untouched(&self, virt: u64) -> bool {
         self.leaf(virt).is_some_and(|l| l.load(Ordering::Acquire) & UNTOUCHED != 0)
     }
@@ -1220,7 +1269,8 @@ impl UserTables {
         let writable = if shared { WRITABLE } else { W };
         let needed = if untouched { READABLE } else { P } | U | if write { writable } else { 0 };
         (e & needed == needed).then_some(match e & ADDR {
-            _ if untouched => UserPage::Untouched,
+            0 if untouched => UserPage::Untouched,
+            _ if untouched => UserPage::Stowed,
             phys if shared && write => UserPage::Shared(phys),
             phys => UserPage::At(phys),
         })
@@ -1237,14 +1287,81 @@ impl UserTables {
     pub fn touch(&mut self, virt: u64) -> Option<u64> {
         let leaf = self.leaf(virt)?;
         let e = leaf.load(Ordering::Acquire);
-        if e & (UNTOUCHED | READABLE) != UNTOUCHED | READABLE {
+        if e & (UNTOUCHED | READABLE) != UNTOUCHED | READABLE || e & ADDR != 0 {
             return None;
         }
-        // One promise for each untouched entry, so there is one.
+        // One promise for each untouched entry, so there is one, and the caller has asked `frame::plenty`.
         let phys = self.promise.take().expect("paging: untouched page without a promise").into_raw();
         // The page's zeroes are written before it can be seen.
-        leaf.store(e & !(UNTOUCHED | READABLE) | phys | P, Ordering::Release);
+        leaf.store(e & !(UNTOUCHED | READABLE) | phys | P | A, Ordering::Release);
         Some(phys)
+    }
+
+    /// The number of the stowed page at `virt`, if there is one.
+    pub fn stowed_number(&self, virt: u64) -> Option<u64> {
+        stowed_number(self.leaf(virt)?.load(Ordering::Acquire))
+    }
+
+    /// Put back the stowed page at `virt`. Where it is now. An error says what to wait for.
+    /// The caller has asked `frame::plenty`.
+    pub fn bring(&mut self, virt: u64) -> Result<u64, stow::NotHere> {
+        let leaf = self.leaf(virt).expect("paging: the table of a stowed page");
+        let e = leaf.load(Ordering::Acquire);
+        let number = stowed_number(e).expect("paging: a stowed page");
+        // Before a page is taken, which has to be zeroed.
+        stow::is_here(number)?;
+        // One promise for each, as in `touch`.
+        let page = self.promise.take().expect("paging: stowed page without a promise");
+        // It can leave for the disk only now and then, and was here a moment ago.
+        if let Err(not_here) = stow::take_out(number, page.phys()) {
+            self.promise.stow(page.into_raw());
+            return Err(not_here);
+        }
+        let phys = page.into_raw();
+        // Also one that the program may not use now (`Access::None`) can come back, for a copy of the program.
+        let there = if e & READABLE != 0 { P | A } else { 0 };
+        leaf.store(e & !(UNTOUCHED | READABLE | ADDR) | phys | there, Ordering::Release);
+        Ok(phys)
+    }
+
+    /// Whether the page at `virt` can be stowed now. Asking is what makes it cold: if it says `NotNow`, and the program does not
+    /// use the page until the next time, it is.
+    pub fn cold(&self, virt: u64) -> Cold {
+        let Some(leaf) = self.leaf(virt) else { return Cold::Never };
+        let mut e = leaf.load(Ordering::Acquire);
+        if holds_page(e) && self.can_stow(e & !SHARED) && e & SHARED != 0 && !frame::is_shared(e & ADDR) {
+            // The others have let go of it, so it is this program's own again, as in `own`.
+            leaf.update(Ordering::AcqRel, Ordering::Acquire, |e| e & !(SHARED | WRITABLE) | if e & WRITABLE != 0 { W } else { 0 });
+            frame::can_be_stowed(1);
+            e = leaf.load(Ordering::Acquire);
+        }
+        if !holds_page(e) || !self.can_stow(e) {
+            return Cold::Never;
+        }
+        // No TLB is told. A CPU that still has the entry does not set the bit again, and then a page that is used can be
+        // stowed: that costs time, and nothing else. Linux does the same.
+        if leaf.fetch_and(!A, Ordering::AcqRel) & A != 0 { Cold::NotNow } else { Cold::At(e & ADDR) }
+    }
+
+    /// Nobody can use the cold page at `virt` until `put_back` or `stowed`. The caller holds the space's lock meanwhile and does a
+    /// TLB shootdown first of all.
+    pub fn close(&mut self, virt: u64) -> u64 {
+        let leaf = self.leaf(virt).expect("paging: the table of a cold page");
+        leaf.fetch_and(!P, Ordering::AcqRel)
+    }
+
+    /// The closed page stays after all. `e` is what `close` said.
+    pub fn put_back(&mut self, virt: u64, e: u64) {
+        self.leaf(virt).expect("paging: the table of a cold page").store(e, Ordering::Release);
+    }
+
+    /// The closed page at `virt` is stowed under this number, or held nothing but zeroes. `kept`: the store has the page itself.
+    /// `e` is what `close` said.
+    pub fn stowed(&mut self, virt: u64, e: u64, number: Option<u64>, kept: bool) {
+        let readable = if e & P != 0 { READABLE } else { 0 };
+        let entry = e & !(P | A | D | ADDR) | UNTOUCHED | readable | number.map_or(0, stowed_field);
+        self.leaf(virt).expect("paging: the table of a cold page").store(entry, Ordering::Release);
+        if kept { self.promise.keep_in_pool(e & ADDR) } else { self.promise.stow(e & ADDR) }
     }
 
     /// The first address from `virt` and before `end` where the program has something, if any. Looks at `STEPS`
@@ -1283,12 +1400,18 @@ impl UserTables {
         let Some(leaf) = self.leaf(virt) else { return Ok(Share::Nothing) };
         let account = copy.account();
         let e = leaf.load(Ordering::Acquire);
+        if e & UNTOUCHED != 0 && e & ADDR != 0 {
+            return Ok(Share::Stowed);
+        }
         if e & UNTOUCHED != 0 {
             if !copy.promise(1) {
                 return Err(MapError::OutOfMemory);
             }
             return match copy.add_leaf(virt, |root| map_entry(root, virt, e, account)) {
-                Ok(()) => Ok(Share::Done { flush: false }),
+                Ok(()) => {
+                    copy.count_new(virt);
+                    Ok(Share::Done { flush: false })
+                }
                 Err(error) => {
                     copy.give_back(1);
                     Err(error)
@@ -1300,6 +1423,10 @@ impl UserTables {
         }
         let phys = e & ADDR;
         let writes = e & (W | WRITABLE) != 0;
+        let fixes = self.can_stow(e);
+        if fixes && !frame::may_fix(1) {
+            return Err(MapError::OutOfMemory);
+        }
         let shared = |e: u64| if e & W != 0 { e & !W | WRITABLE | SHARED } else { e | SHARED };
         let answer = frame::share(phys, writes);
         let (page, entry) = match answer {
@@ -1318,11 +1445,13 @@ impl UserTables {
             unsafe { frame::free_raw(page, 0) };
             return Err(error);
         }
+        copy.count_new(virt);
         if answer == frame::Shared::Full {
             return Ok(Share::Done { flush: false });
         }
         // The CPU may set A/D bits meanwhile (DOS-014).
         leaf.update(Ordering::AcqRel, Ordering::Acquire, shared);
+        frame::cannot_be_stowed(fixes.into());
         Ok(Share::Done { flush: e & W != 0 })
     }
 
@@ -1334,6 +1463,12 @@ impl UserTables {
         let e = leaf.load(Ordering::Acquire);
         if e & (P | U | NX) != P | U | NX || e & (W | WRITABLE | BORROWED | UNTOUCHED) != 0 || !frame::is_for_apps(e & ADDR) {
             return None;
+        }
+        if self.can_stow(e) {
+            if !frame::may_fix(1) {
+                return None;
+            }
+            frame::cannot_be_stowed(1);
         }
         // The CPU may set A/D bits meanwhile (DOS-014).
         leaf.fetch_or(SHARED, Ordering::AcqRel);
@@ -1350,6 +1485,10 @@ impl UserTables {
         let entry = e & !(SHARED | WRITABLE | A | D) | W;
         let shared = frame::is_shared(e & ADDR);
         leaf.store(if shared { 0 } else { entry }, Ordering::Release);
+        // It is the program's own from now on. If `put` has to copy it first, the copy counts already (`frame::share`).
+        if !shared && self.can_stow(entry) {
+            frame::can_be_stowed(1);
+        }
         shared.then_some(OwnPage { entry })
     }
 
@@ -1359,7 +1498,18 @@ impl UserTables {
     pub fn put(&mut self, virt: u64, page: OwnPage) -> u64 {
         let leaf = self.leaf(virt).expect("paging: the table of a shared page");
         let old = page.entry & ADDR;
-        let phys = frame::own(old).map_or(old, frame::PhysicalBlock::into_raw);
+        let stows = self.can_stow(page.entry);
+        let phys = match frame::own(old) {
+            Some(copy) => {
+                // It was counted when the page was shared, also if it is one of Toren's own programs that has it now.
+                frame::cannot_be_stowed((!stows).into());
+                copy.into_raw()
+            }
+            None => {
+                frame::can_be_stowed(stows.into());
+                old
+            }
+        };
         // The copy is written before it can be seen.
         leaf.store(page.entry & !ADDR | phys, Ordering::Release);
         phys
@@ -1473,7 +1623,13 @@ impl UserTables {
     /// caller does a shootdown before the page is used for anything else.
     pub fn unmap(&mut self, virt: u64) -> Option<Removed> {
         let old = self.leaf(virt)?.swap(0, Ordering::AcqRel);
+        if self.can_stow(old) {
+            frame::cannot_be_stowed(1);
+        }
         if old & UNTOUCHED != 0 {
+            if let Some(number) = stowed_number(old) {
+                stow::forget(number);
+            }
             return Some(Removed::Untouched);
         }
         holds_page(old).then_some(if old & BORROWED != 0 { Removed::Borrowed(old & ADDR) } else { Removed::Owned(old & ADDR) })
@@ -1492,14 +1648,22 @@ impl Drop for UserTables {
     /// Lämna tillbaka varje mappad sida, varje tabell i användarhalvan och
     /// roten. Kärnhalvans poster är lånade och rörs inte.
     fn drop(&mut self) {
-        fn free_table(t: u64, level: u32) {
+        fn free_table(t: u64, level: u32, stows: bool) {
             for e in entries(t).iter() {
                 let v = e.swap(0, Ordering::AcqRel);
                 if level > 0 {
                     if v & P != 0 {
-                        free_table(v & ADDR, level - 1);
+                        free_table(v & ADDR, level - 1, stows);
                     }
-                } else if holds_page(v) && v & BORROWED == 0 {
+                    continue;
+                }
+                if stows && in_use(v) && v & (BORROWED | SHARED) == 0 {
+                    frame::cannot_be_stowed(1);
+                }
+                if let Some(number) = stowed_number(v) {
+                    stow::forget(number);
+                }
+                if holds_page(v) && v & BORROWED == 0 {
                     // SAFETY: lövet lämnades till tabellerna med into_raw i `map`.
                     unsafe { frame::free_raw(v & ADDR, 0) };
                 }
@@ -1514,7 +1678,7 @@ impl Drop for UserTables {
         for e in u.iter().take(256) {
             let v = e.swap(0, Ordering::AcqRel);
             if v & P != 0 {
-                free_table(v & ADDR, 2);
+                free_table(v & ADDR, 2, self.account() == Account::Apps);
             }
         }
         // SAFETY: roten skapades i `new` med into_raw; kärnhalvans poster

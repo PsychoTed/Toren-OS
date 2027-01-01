@@ -503,6 +503,18 @@ impl Shell {
             self.t(Msg::MemReserve),
             mib(sum(112))
         );
+        if let Some(swap) = records.clone().find(|r| r.tag == 5) {
+            self.label(Msg::MemSwap, 26);
+            out!(
+                self,
+                "{:>7} MiB  ({} MiB {}, {} MiB {})\n",
+                mib(swap.u64(0)),
+                mib(swap.u64(24)),
+                self.t(Msg::MemSwapUsed),
+                mib(swap.u64(8)),
+                self.t(Msg::MemStowed)
+            );
+        }
         self.label(Msg::MemHeap, 26);
         out!(
             self,
@@ -614,6 +626,19 @@ impl Shell {
                 .field_u64("system_programs_peak", sum(96))
                 .field_u64("programs", sum(104))
                 .field_u64("reserve", sum(112));
+            if let Some(swap) = records.clone().find(|r| r.tag == 5) {
+                let names = [
+                    "swap",
+                    "stowed",
+                    "stowed_in_memory",
+                    "swap_used",
+                    "swap_written",
+                    "swap_read",
+                ];
+                for (i, name) in names.into_iter().enumerate() {
+                    j.field_u64(name, swap.u64(i * 8));
+                }
+            }
             j.key("slab_classes").begin_arr();
             for r in records.clone().filter(|r| r.tag == 2) {
                 j.begin_obj()

@@ -1854,6 +1854,14 @@ pub fn processes() -> Vec<alloc::sync::Arc<crate::process::Process>> {
     out
 }
 
+/// The process with the lowest id above `after` that has a live thread. Without allocating, for who makes memory free.
+pub fn next_process(after: u64) -> Option<alloc::sync::Arc<crate::process::Process>> {
+    with(|s, _| {
+        let processes = s.live().iter().flatten().filter_map(|t| t.process.as_ref());
+        processes.filter(|p| p.id > after).min_by_key(|p| p.id).cloned()
+    })
+}
+
 /// Namnet på tråden som kör på kärna `cpu` just nu.
 pub fn current_on(cpu: usize) -> Option<&'static str> {
     with(|s, c| {

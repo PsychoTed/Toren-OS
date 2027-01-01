@@ -24,7 +24,10 @@ use crate::disk_protocol::{
 };
 use crate::target::report;
 use libtoren::wire::{HEADER_SIZE, MAX_MESSAGE, u32_at, u64_at};
-use libtoren::{Deadline, Endpoint, Error, Handle, Message, mem_map_object_part, mem_unmap};
+use libtoren::{
+    Deadline, Endpoint, Error, Handle, Message, mem_map_object_part, mem_unmap,
+    when_there_is_memory,
+};
 
 /// What a driver's disk offers the disk service.
 pub trait Disk {
@@ -161,7 +164,8 @@ pub fn serve<D: Disk>(
     let [request, reply] = take_buffers().ok_or("serve buffers in use")?;
     loop {
         let mut message = Message::new(request).map_err(|_| "message buffer")?;
-        let mut token = match endpoint.recv(&mut message, Deadline::Never) {
+        let mut token = match when_there_is_memory(|| endpoint.recv(&mut message, Deadline::Never))
+        {
             Ok(token) => token,
             Err(Error::PeerDead) => return Ok(()),
             Err(_) => return Err("receive failed"),
@@ -235,7 +239,7 @@ pub fn serve<D: Disk>(
                 protocol::encode(answer.buffer_mut(), op, len).map_err(|_| "reply encoding")?;
             answer.set_len(size).map_err(|_| "reply length")?;
         }
-        match token.reply(answer) {
+        match token.reply_in_time(answer) {
             Ok(()) | Err(Error::PeerDead) => {}
             Err(_) => return Err("reply failed"),
         }

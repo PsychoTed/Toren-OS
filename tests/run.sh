@@ -216,6 +216,9 @@ tfs-disk-iommu-intel     uefi max     2 tfs_disk        cases
 tfs-disk-iommu-intel-past uefi max    2 tfs_disk        cases
 tfs-disk-iommu-amd       uefi max     2 tfs_disk        cases
 tfs-disk-iommu-intel-dma uefi max     2 tfs_disk        cases
+swap                     uefi max     2 swap            cases
+swap-nvme                uefi max     4 swap            cases
+swap-fails               uefi max     2 swap_fails      cases
 foreign-fs               bios max     2 foreign_fs      cases
 foreign-fs-mbr           bios max     2 foreign_fs_mbr  cases
 foreign-fs-mbr-nvme      bios max     2 foreign_fs_mbr  cases
@@ -974,6 +977,26 @@ run_case_once() {
             -device virtio-blk-pci,bus=virtio-port,drive=tfs-disk,disable-legacy=on,disable-modern=off)
         # SeaBIOS would boot the disk (its protective MBR has a boot signature).
         [[ "$name" = tfs-disk-gpt-backup ]] && devices+=(-boot order=d)
+    elif [[ "$name" = swap* ]]; then
+        # Toren TFS and a swap partition (ADR-0039). Three programs use 600 MiB of the 512. `swap-fails`: one place in the swap
+        # partition cannot be written.
+        local swap_disk="$OUT/$name-disk.raw" swap_drive
+        rm -f "$swap_disk"
+        python3 -I tests/gpt_disk.py swap "$swap_disk" || return 1
+        swap_drive="if=none,id=swap-disk,format=raw,file=$swap_disk"
+        if [[ "$name" = swap-fails ]]; then
+            swap_drive="if=none,id=swap-disk,format=raw,file.driver=blkdebug,file.image.driver=file,file.image.filename=$swap_disk"
+            swap_drive+=",file.inject-error.0.event=none,file.inject-error.0.iotype=write,file.inject-error.0.errno=5"
+            swap_drive+=",file.inject-error.0.sector=$(python3 -I tests/gpt_disk.py middle "$swap_disk" 2)"
+        fi
+        devices=(-device pcie-root-port,id=virtio-port -drive "$swap_drive,werror=report,rerror=report")
+        if [[ "$name" = swap-nvme ]]; then
+            devices+=(-device nvme,bus=virtio-port,drive=swap-disk,serial=swap)
+        else
+            devices+=(-device virtio-blk-pci,bus=virtio-port,drive=swap-disk,disable-legacy=on,disable-modern=off)
+        fi
+        # Alone it takes a third of this.
+        local TIMEOUT=$((3 * TIMEOUT))
     elif [[ "$name" = tfs-unlock* || "$name" = driver-vm-wifi-@(known|plain) ]]; then
         # An encrypted pool (password `test`, recovery key 0x42, made on the host by
         # tfs-server's ignored test `write_unlock_test_pool`) in the Toren partition of a GPT
@@ -1544,6 +1567,14 @@ sys.exit(0 if ok else 1)
             ! python3 -I tests/gpt_disk.py outside "$OUT/$name-disk.raw"; then
             verdict="FAIL (TFS in a GPT partition: not persisted, or bytes outside it changed; first boot code $first_boot)"
         fi
+    fi
+    if [[ "$name" = swap* && "$verdict" = OK ]]; then
+        if ! python3 -I tests/gpt_disk.py swapped "$OUT/$name-disk.raw" >> "$OUT/$name.log"; then
+            verdict="FAIL (the swap partition was not used, or is not encrypted)"
+        elif [[ "$name" = swap-fails ]] && ! grep -aqF 'swap-service: ' "$OUT/$name.log"; then
+            verdict="FAIL (nothing was said of the disk's fault)"
+        fi
+        rm -f "$OUT/$name-disk.raw"
     fi
     if [[ "$name" = tfs-disk-gpt-backup && "$verdict" = OK ]]; then
         if ! grep -aqF 'virtio-blk: GPT with 3 partition(s); serving partition 3 (Toren TFS, 7931 blocks of 4 KiB, read-only)' "$OUT/$name.log" ||
@@ -2176,7 +2207,7 @@ linux-confine=98 selftest-uefi-intel=96 linux-wine=92 selftest-uefi=86 high-memo
 hwtest-skipped-acpi=77 linux-filter=76 selftest-bios-intel=76 linux-gtk=72 selftest-bios-qemu64=72
 selftest-bios-smp1=70 selftest-bios=69 linux-libraries=67 core-threads-more=64 usb-log-save=64
 parked-bios-smp20=63 memory-full=62 hwtest-usb-log=59 linux-many-windows=59 json-bios=56 ap-alloc-fail=52
-driver-vm-usb=52
+driver-vm-usb=52 swap=150 swap-nvme=155
 "
 # The longest first, so that none of them runs alone at the end. A shard (tests/check_shards.sh) then is dealt cases so that all take
 # about as long: each goes to the one with the least so far. The cases that the resource budget is measured on (tests/measure.sh) stay
