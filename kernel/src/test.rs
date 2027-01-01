@@ -488,7 +488,7 @@ pub fn run() -> ! {
     ));
     line(format_args!("user_barrier cpu={} on={} unwanted={}", sec.has_barrier, sec.barrier, arch::smp::barrier_unwanted()));
     #[cfg(target_arch = "x86_64")]
-    line(format_args!("kernel_branches how={:?} for={:?}", arch::cpu::kernel_branches(), arch::smp::branches()));
+    line(format_args!("kernel_branches how={:?} for={:?} divider={:?}", arch::cpu::kernel_branches(), arch::smp::branches(), sec.divider));
     #[cfg(all(target_arch = "x86_64", feature = "selftest"))]
     line(format_args!("cpu_clock steady={} behind={} lfence_before_now={:?}", arch::cpu::has_invariant_tsc(), arch::cores_behind(), arch::cpu::lfence_state()));
     // Before anything else: the kernel stacks that exist after boot, on the
