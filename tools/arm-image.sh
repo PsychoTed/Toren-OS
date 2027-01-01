@@ -16,7 +16,7 @@ trap 'rm -f "$config"' EXIT
 
 {
     [ -z "${LIMINE_VERBOSE:-}" ] || printf 'verbose: yes\n'
-    printf 'timeout: 0\n\n/Toren OS\n    protocol: limine\n    path: boot():/boot/kernel\n    kaslr: yes\n'
+    printf 'timeout: 0\n\n/Toren OS\n    protocol: limine\n    path: boot():/boot/kernel\n    kaslr: yes\n    randomise_hhdm_base: no\n'
     # Limine finds no usable mode of its own on QEMU's ramfb.
     [ -z "${RESOLUTION=1024x768}" ] || printf '    resolution: %s\n' "$RESOLUTION"
     printf '    cmdline: %s\n' "$cmdline"

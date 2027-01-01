@@ -29,7 +29,7 @@ GLOBAL_OPTIONS = {"default_entry", "quiet", "timeout"}
 # The one program that Limine may start by the protocol `efi`, for which the firmware checks the signature
 # (boot/selector). It gets one here.
 START_DISK = "EFI/toren/start-disk.efi"
-ENTRY_OPTIONS = {"protocol", "path", "kaslr", "cmdline", "module_path"}
+ENTRY_OPTIONS = {"protocol", "path", "kaslr", "randomise_hhdm_base", "cmdline", "module_path"}
 
 
 def fail(text):
