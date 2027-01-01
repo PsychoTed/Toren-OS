@@ -634,6 +634,47 @@ fn talking_without_the_group() {
     );
 }
 
+/// A program sends the end that writes to a server and keeps it too, as each thread of a Windows program in Wine does.
+#[test]
+fn the_reader_kept_the_other_end() {
+    let near = group();
+    let (mut reader, mut writer, pipe) = reader_and_writer(&near);
+    Pipes::hold(&mut reader, pipe, End::Write);
+    reader.flush();
+    near.0.borrow_mut().make_busy(pipe);
+    let write = |member: &mut Member<Near>, data: &[u8]| {
+        assert_eq!(
+            member.write(pipe, data, &mut Vec::new()),
+            Ok(Some(data.len()))
+        );
+    };
+    write(&mut writer, b"a");
+    reader.state(pipe);
+    assert!(near.0.borrow().is_direct(pipe));
+    write(&mut writer, b"b");
+    assert!(near.0.borrow().is_direct(pipe));
+    // Two at once would write over each other there.
+    write(&mut reader, b"c");
+    assert!(!near.0.borrow().is_direct(pipe));
+    write(&mut writer, b"d");
+    let mut buf = [0; 9];
+    let read = reader.read(pipe, &mut buf).unwrap().unwrap();
+    assert_eq!(&buf[..read.bytes], b"abcd");
+    // The one that wrote is not the only one for the reader's own write.
+    near.0.borrow_mut().make_busy(pipe);
+    write(&mut reader, b"e");
+    assert!(near.0.borrow().direct_is_empty());
+    // Nor with a third one.
+    let holds = vec![Hold::End(pipe, End::Write)];
+    Pipes::hold(&mut reader, pipe, End::Write);
+    let (pid, process) = reader.fork(holds, Namespaces::default(), false).unwrap();
+    let mut third = Member::new(Near(near.0.clone(), process), pid);
+    near.0.borrow_mut().make_busy(pipe);
+    write(&mut writer, b"f");
+    assert!(near.0.borrow().direct_is_empty());
+    write(&mut third, b"g");
+}
+
 /// A program whose threads wake each other through a pipe. After a while the group is not asked for that, and a child that gets
 /// the ends finds all of it.
 #[test]
@@ -833,10 +874,18 @@ proptest! {
     /// One process writes and one reads, in the memory that they share, out of it, and on the way between. Nothing is lost,
     /// and nobody sleeps who could go on.
     #[test]
-    fn a_pipe_in_shared_memory(steps in proptest::collection::vec((0..14u8, 1..200usize), 0..150)) {
+    fn a_pipe_in_shared_memory(
+        steps in proptest::collection::vec((0..16u8, 1..200usize), 0..150),
+        both in any::<bool>(),
+    ) {
         let near = group();
         WOKEN.with_borrow_mut(BTreeSet::clear);
         let (mut reader, mut writer, pipe) = reader_and_writer(&near);
+        if both {
+            // It has the other end too, as Wine's programs do, and writes seldom.
+            Pipes::hold(&mut reader, pipe, End::Write);
+            reader.flush();
+        }
         let mut there: VecDeque<u8> = VecDeque::new();
         let mut next = 0u8;
         // What each of them sleeps for, if it does.
@@ -845,10 +894,12 @@ proptest! {
             let mut wrote = false;
             let len = if len > 190 { len * 97 } else { len };
             match what {
-                0..4 => {
-                    asleep[1] = None;
+                14 | 15 if !both || what == 15 && len % 4 != 0 => {}
+                0..4 | 14 | 15 => {
+                    let (who, member) = if what < 4 { (1, &mut writer) } else { (0, &mut reader) };
+                    asleep[who] = None;
                     let data: Vec<u8> = (0..len).map(|i| next.wrapping_add(i as u8)).collect();
-                    match writer.write(pipe, &data, &mut Vec::new()).unwrap() {
+                    match member.write(pipe, &data, &mut Vec::new()).unwrap() {
                         Some(n) => {
                             next = next.wrapping_add(n as u8);
                             there.extend(&data[..n]);
@@ -952,6 +1003,9 @@ proptest! {
         }
         near.0.borrow_mut().process_ended(1);
         reader.woken();
+        if both {
+            Pipes::release(&mut reader, pipe, End::Write);
+        }
         let (mut buf, mut rest) = (vec![0; 70_000], Vec::new());
         // One read gives 64 KiB at most.
         loop {
@@ -1294,6 +1348,18 @@ fn positions() {
     assert_eq!(child.move_on(kept, 9, 8), (8, 0));
     assert_eq!(parent.move_on(kept, 9, 3), (8, 0));
     assert_eq!(child.open_state(kept).position, 8);
+
+    // A call of several steps takes its part, and gives back what it did not need if nobody has gone on from there.
+    let len = super::group::MAX_PIECE as u64 + 1;
+    assert_eq!(child.take(kept, len - 1, u64::MAX), None);
+    assert_eq!(child.take(kept, len, u64::MAX), Some((8, 8 + len)));
+    assert_eq!(parent.take(kept, len, len + 20), Some((8 + len, len + 20)));
+    child.give_back_position(kept, 8 + len, 9);
+    child.flush();
+    assert_eq!(parent.open_state(kept).position, len + 20);
+    parent.give_back_position(kept, len + 20, len + 10);
+    parent.flush();
+    assert_eq!(child.open_state(kept).position, len + 10);
 }
 
 /// Abstract names of sockets belong to a namespace for the network, which copies share.
@@ -1790,6 +1856,11 @@ fn call() -> impl Strategy<Value = Call<'static>> {
             open,
             len,
             size
+        }),
+        (open.clone(), any::<[u64; 2]>()).prop_map(|(open, [from, to])| Call::MoveBack {
+            open,
+            from,
+            to
         }),
         open.prop_map(|open| Call::WriteNext {
             open,

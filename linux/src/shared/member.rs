@@ -98,8 +98,8 @@ pub struct Member<C: Channel> {
     /// Everything that waits in some of those, for the next reads.
     ahead: BTreeMap<Pipe, Vec<u8>>,
     /// Pipes in memory that this process shares with one other, or has for itself. While one of them is active, nothing else here counts for
-    /// it, and the group is not asked about it.
-    direct: BTreeMap<Pipe, C::Direct>,
+    /// it, and the group is not asked about it. With whether this is the one that writes there.
+    direct: BTreeMap<Pipe, (C::Direct, bool)>,
     /// What the group said of these last. `known` says whether they are still the same.
     counters: BTreeMap<Counter, CounterState>,
     listeners: BTreeMap<Listener, ListenerState>,
@@ -223,10 +223,10 @@ impl<C: Channel> Member<C> {
                 }
                 None => self.forget(),
             }
-            for pipe in end.direct {
+            for (pipe, writes) in end.direct {
                 self.leave(pipe);
                 if let Some(direct) = self.channel.join(pipe) {
-                    self.direct.insert(pipe, direct);
+                    self.direct.insert(pipe, (direct, writes));
                 }
             }
         }
@@ -234,9 +234,9 @@ impl<C: Channel> Member<C> {
 
     /// The memory of a pipe, if that is the pipe now.
     fn direct(&mut self, pipe: Pipe) -> Option<(&C::Direct, Filled)> {
-        match Ring(self.direct.get(&pipe)?.words()).phase() {
+        match Ring(self.direct.get(&pipe)?.0.words()).phase() {
             Phase::Early => return None,
-            Phase::Active(filled) => return Some((self.direct.get(&pipe)?, filled)),
+            Phase::Active(filled) => return Some((&self.direct.get(&pipe)?.0, filled)),
             Phase::Closed => {}
         }
         // The group has it again.
@@ -246,7 +246,7 @@ impl<C: Channel> Member<C> {
 
     /// Do without the memory of this pipe, and what was known of it before.
     fn leave(&mut self, pipe: Pipe) {
-        if let Some(direct) = self.direct.remove(&pipe) {
+        if let Some((direct, _)) = self.direct.remove(&pipe) {
             direct.leave();
         }
         let is_other = |source: &Source| source.pipe().is_none_or(|(of, _)| of != pipe);
@@ -425,6 +425,15 @@ impl<C: Channel> Member<C> {
         let len = len as u64;
         let at: u64 = self.ask(&Call::MoveOn { open, len, size });
         (at, size.saturating_sub(at).min(len) as usize)
+    }
+
+    /// As [`Files::take_position`].
+    pub fn take(&mut self, open: OpenFile, len: u64, size: u64) -> Option<(u64, u64)> {
+        if len <= MAX_PIECE as u64 || self.own_position(open).is_some() {
+            return None;
+        }
+        let at: u64 = self.ask(&Call::MoveOn { open, len, size });
+        Some((at, at.saturating_add(len).min(size).max(at)))
     }
 
     /// The position of an open file that only this process has. After reading or writing there, add to it.
@@ -939,6 +948,32 @@ impl<C: Channel> Files for Member<C> {
         Ok(n)
     }
 
+    fn take_position(
+        &mut self,
+        open: OpenFile,
+        file: Node,
+        len: u64,
+        how: End,
+    ) -> Result<Option<(u64, u64)>, HostError> {
+        if len <= MAX_PIECE as u64 || self.own_position(open).is_some() {
+            return Ok(None);
+        }
+        let size = match how {
+            End::Read => self.metadata(file)?.size,
+            End::Write => u64::MAX,
+        };
+        Ok(self.take(open, len, size))
+    }
+
+    fn give_back_position(&mut self, open: OpenFile, from: u64, to: u64) {
+        match self.own_position(open) {
+            // The others have closed it meanwhile.
+            Some(position) if *position == from => *position = to,
+            Some(_) => {}
+            None => self.tell(&Call::MoveBack { open, from, to }),
+        }
+    }
+
     fn write_next(&mut self, open: OpenFile, file: Node, data: &[u8]) -> Result<usize, HostError> {
         let Some(&mut position) = self.own_position(open) else {
             return self.pieces(data, |member, _, data| {
@@ -1276,6 +1311,8 @@ impl<C: Channel> Pipes for Member<C> {
     ) -> Result<Option<usize>, HostError> {
         if passed.is_empty()
             && !data.is_empty()
+            // If not, another process does, and only one can.
+            && self.direct.get(&pipe).is_some_and(|(_, writes)| *writes)
             && let Some((direct, _)) = self.direct(pipe)
             && let Moved::Done { bytes, wake } = Ring(direct.words()).write(data)
         {

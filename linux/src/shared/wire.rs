@@ -421,6 +421,7 @@ variants! {
         102 TakeAnswer(id: id)
         103 Answer(id: id, result: result)
         104 MoveOn(open: open, len: len, size: size)
+        105 MoveBack(open: open, from: from, to: to)
     }
 }
 
@@ -533,8 +534,9 @@ pub struct AnswerEnd {
     /// All the bytes in some of them, of which this process is the only reader. They stay there until it says how much it
     /// took ([`Call::Took`]).
     pub ahead: Vec<(Pipe, Vec<u8>)>,
-    /// Pipes that the process can have in memory that it shares with the one at the other end ([`super::ring`]).
-    pub direct: Vec<Pipe>,
+    /// Pipes that the process can have in memory that it shares with the one at the other end ([`super::ring`]), and whether
+    /// it may write there.
+    pub direct: Vec<(Pipe, bool)>,
     /// Another number when somebody can want to hear more of files than before. 0 while no program watches any.
     pub watched: u64,
     /// The `IN_*` that somebody wants to hear of these open files, which the process told something of.
@@ -702,12 +704,18 @@ pub enum Call<'a> {
         len: u64,
     }, // Result<&[u8]>
     /// The process reads `len` bytes of a file itself that has `size`, or as many as there are from the position on. It moves
-    /// there at once, so that nobody else reads the same.
+    /// there at once, so that nobody else reads the same. To write, `size` has no limit.
     MoveOn {
         open: OpenFile,
         len: u64,
         size: u64,
     }, // u64: where it was
+    /// The process came only to `to`. If the position is still at `from`, it goes back there. No answer.
+    MoveBack {
+        open: OpenFile,
+        from: u64,
+        to: u64,
+    },
     WriteNext {
         open: OpenFile,
         file: Node,

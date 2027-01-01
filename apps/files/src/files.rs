@@ -18,6 +18,7 @@ use toren_gui::app::{
     Modifiers, MsgId, Named, PickError, SystemLock, SystemSaved, Task, Text, Timer, WindowSpec,
     after, every,
 };
+use toren_gui_proto::clip::valid_path;
 use toren_gui_proto::installed::{EDGE, is_windows_program};
 use toren_gui_proto::shortcut::{self, Shortcut};
 
@@ -146,6 +147,8 @@ pub enum Msg {
     NewShortcut,
     /// It is made: the program's name, and what the file holds.
     Shortcut(String, Vec<u8>),
+    /// What is cut or copied in another window, or that there is nothing any more.
+    Clip(Option<Clip>),
     Rename,
     Type(char),
     Erase,
@@ -1331,6 +1334,7 @@ impl App for Files {
                 return self.make_shortcut(&name, &bytes);
             }
             Msg::Shortcut(..) => {}
+            Msg::Clip(clip) => self.clip = clip,
             Msg::NewFolder | Msg::NewDocument if self.ready() => {
                 self.notice = None;
                 let what = match message {
@@ -1531,6 +1535,32 @@ impl App for Files {
 
     fn home_opened(&self, result: Result<Home, PickError>) -> Option<Msg> {
         Some(Msg::Opened(result))
+    }
+
+    fn clip(&self) -> Option<(String, bool)> {
+        let clip = self.clip.as_ref()?;
+        let mut path = String::from_utf8(clip.path.clone()).ok()?;
+        match clip.kind {
+            EntryKind::File => {}
+            EntryKind::Folder => path.push('/'),
+            // Only here.
+            EntryKind::Link => return None,
+        }
+        valid_path(&path).then_some((path, clip.cut))
+    }
+
+    fn clip_changed(&self, clip: Option<(String, bool)>) -> Option<Msg> {
+        Some(Msg::Clip(clip.map(|(path, cut)| {
+            let (path, kind) = match path.strip_suffix('/') {
+                Some(folder) => (folder.into(), EntryKind::Folder),
+                None => (path, EntryKind::File),
+            };
+            Clip {
+                path: path.into_bytes(),
+                kind,
+                cut,
+            }
+        })))
     }
 
     fn shortcut(&self, name: String, bytes: Vec<u8>) -> Option<Msg> {

@@ -3,7 +3,7 @@
 use super::{
     buffers::Buffers,
     close::Close,
-    picker::{AppIdentity, Job, Picker},
+    picker::{AppIdentity, GRANT_HOME, Job, Picker},
     resize::{Geometry, Resize},
     slots::{NoRoom, Slots},
 };
@@ -13,6 +13,7 @@ use toren_gui_proto::{
     ClientMessage, CloseDecision, CompositorEvent, CompositorMessage, Damage, ObjectKind, Output,
     Page, PickEnd, PickKind, PickRequest, PointerEvent, Rejection, SizeSpec, Title, WindowAction,
     WindowState,
+    clip::Clip,
     control::{Request, Session},
     installed::Name,
     pick::{MAX_PICK_NAME_BYTES, valid_name},
@@ -34,6 +35,8 @@ pub struct Client {
     /// The launched app behind this window; none for windows the session
     /// started itself, which may not ask for files.
     app: Option<AppIdentity>,
+    /// The number of the clip that it knows ([`Picker::clip`]).
+    clip: u64,
     /// Focus and minimize (protocol 13): what the window is now, and what
     /// it was last told; `None` until it sent `SelectActivity`.
     activity: Activity,
@@ -72,6 +75,7 @@ impl Client {
             keys: Keys::new(),
             size_spec: None,
             input_at: None,
+            clip: 0,
             app: None,
             activity: Activity {
                 focused: false,
@@ -695,8 +699,34 @@ impl<T> Compositor<T> {
         })
     }
 
+    /// What the user has copied or cut in another window, if this one is of an app that may know and does not yet.
+    pub fn clip_for(&self, client: &Client) -> Option<Option<Clip<'_>>> {
+        let may_know = client.app.is_some_and(|app| app.grants & GRANT_HOME != 0);
+        let (number, path, cut) = self.picker.clip();
+        let clip = (!path.is_empty()).then_some(Clip { path, cut });
+        (may_know && client.clip != number).then_some(clip)
+    }
+
+    /// Hand it over, as [`toren_gui_proto::clip`] says.
+    pub fn give_clip(&mut self, client: &mut Client, handle: T) -> Result<(), Failure> {
+        self.give(client.id, ObjectKind::Clip, "clip", handle)?;
+        client.clip = self.picker.clip().0;
+        Ok(())
+    }
+
     /// A shortcut ([`toren_gui_proto::shortcut`]) for the desktop's own window to put there, with the program's name.
     pub fn give_shortcut(&mut self, client: u64, name: &str, handle: T) -> Result<(), Failure> {
+        self.give(client, ObjectKind::Shortcut, name, handle)
+    }
+
+    /// Something that the window did not ask for.
+    fn give(
+        &mut self,
+        client: u64,
+        kind: ObjectKind,
+        name: &str,
+        handle: T,
+    ) -> Result<(), Failure> {
         if !valid_name(name) {
             return Err(Failure::Malformed);
         }
@@ -705,7 +735,7 @@ impl<T> Compositor<T> {
         self.results.queue(PickResult {
             client,
             serial: self.picker.take_serial(),
-            chosen: Some((ObjectKind::Shortcut, handle)),
+            chosen: Some((kind, handle)),
             given: true,
             ended: PickEnd::Done,
             name: stored,
@@ -941,6 +971,7 @@ impl<T> Compositor<T> {
                                 | PickKind::ShowRights
                                 | PickKind::StartProgram
                                 | PickKind::ChooseProgram
+                                | PickKind::Clip
                         ) {
                             CompositorEvent::StateRequested
                         } else {
@@ -1093,6 +1124,9 @@ impl<T> Compositor<T> {
         }
         if let (Some(request), Some(app)) = (reply.pick, client.app) {
             self.picker.start(client.id, app, request);
+            if request.kind == PickKind::Clip {
+                client.clip = self.picker.clip().0;
+            }
             if matches!(
                 request.kind,
                 PickKind::ShowFolder
@@ -2458,6 +2492,61 @@ mod tests {
         let again = host.call(&mut client, show, None);
         assert_eq!(again, CompositorEvent::Rejected(Rejection::NotAllowed));
         assert!(host.compositor.picker.next_page().is_none());
+    }
+
+    #[test]
+    fn what_was_cut_is_for_the_other_windows_of_apps_with_the_home() {
+        let mut host = Harness::new();
+        let app = |grants| {
+            Some(AppIdentity {
+                instance: 1,
+                grants,
+                id: "files",
+                label: "menu-app-files",
+                place: "",
+            })
+        };
+        let mut files = ready(&mut host, 0);
+        let mut desktop = ready(&mut host, 1);
+        let mut other = ready(&mut host, 2);
+        (files.app, desktop.app, other.app) = (app(GRANT_HOME), app(GRANT_HOME), app(!GRANT_HOME));
+        assert_eq!(host.compositor.clip_for(&desktop), None);
+        let say = |host: &mut Harness, client: &mut Client, name| {
+            let texts = toren_gui_proto::PickTexts {
+                name,
+                ..Default::default()
+            };
+            host.compositor.picker.stage_texts(&texts);
+            let request = PickRequest::clip(!name.is_empty());
+            host.call(client, ClientEvent::Pick(request), None)
+        };
+        let refused = CompositorEvent::Rejected(Rejection::NotAllowed);
+        // Nobody has pressed anything.
+        assert_eq!(say(&mut host, &mut files, "a.txt"), refused);
+        files.input_at = Some(0);
+        other.input_at = Some(0);
+        assert_eq!(say(&mut host, &mut other, "a.txt"), refused);
+        let done = CompositorEvent::StateRequested;
+        assert_eq!(say(&mut host, &mut files, "a.txt"), done);
+        assert_eq!(host.compositor.clip_for(&files), None);
+        assert_eq!(host.compositor.clip_for(&other), None);
+        let wanted = Clip {
+            path: "a.txt",
+            cut: true,
+        };
+        assert_eq!(host.compositor.clip_for(&desktop), Some(Some(wanted)));
+        let given = host.compositor.give_clip(&mut desktop, Buffer::Valid(7));
+        assert_eq!(given, Ok(()));
+        assert_eq!(host.compositor.clip_for(&desktop), None);
+        let event = host.call(&mut desktop, ClientEvent::NextEvent, None);
+        let CompositorEvent::FileChosen { kind, .. } = event else {
+            panic!("{event:?}");
+        };
+        assert_eq!(kind, ObjectKind::Clip);
+        // It was pasted there: that is known here without a new press.
+        desktop.input_at = None;
+        assert_eq!(say(&mut host, &mut desktop, ""), done);
+        assert_eq!(host.compositor.clip_for(&files), Some(None));
     }
 
     #[test]

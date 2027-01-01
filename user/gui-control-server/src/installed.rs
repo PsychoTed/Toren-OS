@@ -17,6 +17,8 @@ struct App {
     id: u8,
     name: u8,
     opens: bool,
+    /// Its shortcut is to come on the desktop (`toren_gui_proto::installed::App::desktop`).
+    desktop: bool,
     /// What it asks for, and what it had of that when the list was made (`toren_gui_proto::installed::rights`).
     rights: [u8; 2],
     /// The group of the menu that it is in.
@@ -108,6 +110,7 @@ impl List {
             id: 0,
             name: 0,
             opens: false,
+            desktop: false,
             rights: [0; 2],
             kind: Kind::Program,
             icon: Icon::Unknown,
@@ -160,6 +163,7 @@ impl List {
             id: id.len() as u8,
             name: (end - at - id.len()) as u8,
             opens,
+            desktop: false,
             rights,
             kind: Kind::Program,
             icon: Icon::Unknown,
@@ -219,6 +223,17 @@ impl List {
     pub fn set_kind(&mut self, index: usize, kind: Kind) {
         if let Some(app) = self.apps[..self.len].get_mut(index) {
             app.kind = kind;
+        }
+    }
+
+    /// The first app whose shortcut is to come on the desktop.
+    pub fn for_desktop(&self) -> Option<usize> {
+        self.apps[..self.len].iter().position(|app| app.desktop)
+    }
+
+    pub fn set_for_desktop(&mut self, index: usize, desktop: bool) {
+        if let Some(app) = self.apps[..self.len].get_mut(index) {
+            app.desktop = desktop;
         }
     }
 
@@ -343,6 +358,8 @@ pub struct Started {
     next: usize,
     /// The ticket of each window.
     windows: Slots<u64>,
+    /// A Windows program has closed a window or ended. It may have been an installer that is done.
+    installs: bool,
 }
 
 /// A start from the menu.
@@ -363,6 +380,7 @@ impl Started {
         apps: Slots::new(),
         next: 0,
         windows: Slots::new(),
+        installs: false,
     };
     /// So many starts are known besides those of apps that have a window.
     const BESIDE: usize = 8;
@@ -422,6 +440,7 @@ impl Started {
     pub fn ended(&mut self, ticket: u64) {
         if let Some(app) = self.apps.iter_mut().find(|app| app.ticket == ticket) {
             app.ended = true;
+            self.installs |= app.id.as_str().starts_with(WINDOWS);
         }
     }
 
@@ -465,7 +484,14 @@ impl Started {
         self.windows[window] = ticket;
     }
 
+    /// Whether there may be more programs since the last time.
+    pub fn take_installs(&mut self) -> bool {
+        core::mem::take(&mut self.installs)
+    }
+
     pub fn closed(&mut self, window: usize) {
+        let is_windows = self.app(window).is_some_and(|id| id.starts_with(WINDOWS));
+        self.installs |= is_windows;
         self.windows[window] = 0;
     }
 
@@ -653,6 +679,35 @@ mod tests {
         new.add("windows.npp/b.lnk", &name("E"), false, [0; 2]);
         let found = ["windows.npp", "windows.npp/b.lnk", "windows.np"].map(|id| new.find(id));
         assert_eq!(found, [Some(3), Some(4), None]);
+    }
+
+    #[test]
+    fn a_shortcut_waits_for_the_desktop_after_the_list_is_in_order() {
+        let mut list = std::boxed::Box::new(List::EMPTY);
+        for (id, desktop) in [("windows.b/b.lnk", true), ("windows.a/a.lnk", false)] {
+            assert!(list.add(id, &name(id), true, [0; 2]));
+            list.set_for_desktop(list.len() - 1, desktop);
+        }
+        list.sort();
+        assert_eq!(list.for_desktop(), Some(1));
+        list.set_for_desktop(1, false);
+        assert_eq!(list.for_desktop(), None);
+    }
+
+    #[test]
+    fn a_windows_program_that_is_done_may_have_installed_another() {
+        let mut started = started();
+        started.start(3, "windows.setup");
+        started.start(4, "org.kde.kmines");
+        started.opened(3, 0);
+        started.opened(4, 1);
+        started.closed(1);
+        started.ended(4);
+        assert!(!started.take_installs());
+        started.closed(0);
+        assert!(started.take_installs() && !started.take_installs());
+        started.ended(3);
+        assert!(started.take_installs());
     }
 
     #[test]

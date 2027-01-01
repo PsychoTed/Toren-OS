@@ -374,6 +374,17 @@ fn buffers(bits: u32) -> Option<(&'static str, Msg)> {
     })
 }
 
+/// Whether the processor leaves nothing of a division for the next program.
+fn divider(bits: u32) -> Option<(&'static str, Msg)> {
+    Some(match bits >> 30 {
+        1 => ("unneeded", Msg::SecIsolationNotNeeded),
+        2 => ("prevented", Msg::SecOn),
+        3 => ("left", Msg::SecDividerLeft),
+        // A kernel from before it, or for ARM.
+        _ => return None,
+    })
+}
+
 /// How the kernel is kept from Spectre v2: two bits for what the processor has, and two for whom it is used, where that is a choice.
 fn kernel_branches(bits: u32) -> (&'static str, Msg) {
     match (bits >> 21 & 3, bits >> 23 & 3) {
@@ -1479,6 +1490,10 @@ impl Shell {
             let buffers = self.t(buffers);
             self.status_line(Msg::SecBuffers, code != "left", format_args!("{buffers}"));
         }
+        if let Some((code, divider)) = divider(bits) {
+            let divider = self.t(divider);
+            self.status_line(Msg::SecDivider, code != "left", format_args!("{divider}"));
+        }
         // A kernel from before it, or for ARM, says nothing.
         let (code, branches) = kernel_branches(bits);
         if code != "unknown" {
@@ -1602,7 +1617,8 @@ impl Shell {
                 .field_bool("barrier_available", bits & SEC_HAS_BARRIER != 0)
                 .field_bool("barrier", bits & SEC_BARRIER != 0)
                 .field_str("kernel_branches", kernel_branches(bits).0)
-                .field_str("buffers", buffers(bits).map_or("unknown", |(code, _)| code));
+                .field_str("buffers", buffers(bits).map_or("unknown", |(code, _)| code))
+                .field_str("divider", divider(bits).map_or("unknown", |(code, _)| code));
             j.key("kaslr");
             if bits & SEC_KASLR_KNOWN != 0 {
                 j.begin_obj()

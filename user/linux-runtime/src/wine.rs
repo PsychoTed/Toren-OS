@@ -36,6 +36,7 @@ done
 /// program to start, so there Wine shows its own window with the files.
 const TERMINAL: &str =
     "[ -e \"$HOME/.wine/system.reg\" ] || { wine wineboot --init; wineserver -w; }
+list_font
 [ $# -gt 0 ] || set -- explorer
 wine \"$@\"
 status=$?
@@ -127,6 +128,7 @@ if [ "$(cat "$HOME/.wine/toren-version")" != "$1" ]; then
     renew
     echo "$1" > "$HOME/.wine/toren-version"
 fi
+list_font
 dialogs
 starts=$(mktemp -d)
 tab=$(printf '\t')
@@ -218,6 +220,20 @@ dialogs() {
 }
 "#;
 
+/// Put Toren's font (`FONT_FILE`) in the list of the fonts that are installed in Windows, as an installer of fonts does. Programs that
+/// draw text with DirectWrite only find fonts through it. [`prepare`] has told Wine that this one stands in for `Arial`, and where
+/// it was missing in the list Steam wrote an error report at each start. The list is in the computer's part of the registry, a file of
+/// several MiB that Wine only reads when its server starts, so this comes before any Windows program.
+const LIST_FONT: &str = r#"
+list_font() {
+    registry=$HOME/.wine/system.reg
+    line='"Noto Sans (TrueType)"="NotoSans-Regular.ttf"'
+    [ -f "$registry" ] && ! grep -qxF "$line" "$registry" || return 0
+    # Below the line with the time, which follows the key's name.
+    sed -i '/^\[Software\\\\Microsoft\\\\Windows NT\\\\CurrentVersion\\\\Fonts\]/{n;s/$/\n'"$line"'/}' "$registry"
+}
+"#;
+
 /// An X server of the app's own, for Windows programs that need one ([`put_x_server`]). Wine takes X11 before Wayland if it finds both, so
 /// without the server the programs start as others do. It has to be there before Wine's desktop, which decides for all windows.
 /// `-ac`: whoever is in the app may use it, and nobody else can reach it. What an earlier start has left behind in `/tmp` would be
@@ -262,8 +278,11 @@ pub fn arguments(args: &[&[u8]], is_desktop: bool, x11: bool) -> Vec<Vec<u8>> {
     let server = if x11 { X_SERVER } else { "" };
     let (script, given) = match is_desktop {
         true if makes_windows(args) => ([PARTS, SHARE, DRAW, MAKE].concat(), 2),
-        true => ([PARTS, SHARE, DRAW, DIALOGS, server, START].concat(), 2),
-        false => ([PARTS, DIALOGS, TERMINAL].concat(), 1),
+        true => (
+            [PARTS, SHARE, DRAW, DIALOGS, LIST_FONT, server, START].concat(),
+            2,
+        ),
+        false => ([PARTS, DIALOGS, LIST_FONT, TERMINAL].concat(), 1),
     };
     let place = match args.first() {
         Some(name) if *name == PROTON.as_bytes() => GAMES,
@@ -680,6 +699,40 @@ mod tests {
         let parts = std::fs::read_link(home.join(".wine/dosdevices/w:")).unwrap();
         assert_eq!(parts.as_os_str(), "/app/share/wine");
         std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn the_font_is_in_the_list_once() {
+        let font = core::str::from_utf8(FONT_FILE).unwrap();
+        let line = format!("\"{FONT_NAME} (TrueType)\"=\"{font}\"\n");
+        let name = format!("toren-wine-font-{}", std::process::id());
+        let home = std::env::temp_dir().join(name);
+        std::fs::create_dir_all(home.join(".wine")).unwrap();
+        let registry = home.join(".wine/system.reg");
+        let run = || {
+            let script = [LIST_FONT, "list_font"].concat();
+            let mut shell = std::process::Command::new("/bin/sh");
+            let status = shell.args(["-ec", &script]).env("HOME", &home).status();
+            assert!(status.unwrap().success());
+        };
+        // There is no `C:` yet.
+        run();
+        assert!(!registry.exists());
+        let key = r"[Software\\Microsoft\\Windows NT\\CurrentVersion\\Fonts] 17";
+        let before = format!("WINE REGISTRY Version 2\n\n[A\\\\Fonts] 1\n\n{key}\n#time=1d\n");
+        let after = "\"Tahoma\"=\"tahoma.ttf\"\n\n[B] 1\n#time=1e\n";
+        std::fs::write(&registry, format!("{before}{after}")).unwrap();
+        for _ in 0..2 {
+            run();
+            let now = std::fs::read_to_string(&registry).unwrap();
+            assert_eq!(now, format!("{before}{line}{after}"));
+        }
+        std::fs::remove_dir_all(home).unwrap();
+        // Every start does it, before the first Windows program but after Wine is up to date.
+        for (args, is_desktop) in [(&[WINE, b"own", b"v1"][..], true), (&[WINE], false)] {
+            let script = String::from_utf8(arguments(args, is_desktop, false)[2].clone()).unwrap();
+            assert!(script.contains(LIST_FONT) && script.contains("\nlist_font\n"));
+        }
     }
 
     #[test]

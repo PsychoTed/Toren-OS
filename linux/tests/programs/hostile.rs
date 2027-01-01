@@ -540,8 +540,8 @@ fn is_whole(kernel: &Kernel) {
 /// scheduler runs on another CPU with the mask already set), and in a copy; and giving up more while a
 /// second thread runs is refused (9) and does not take, so no other CPU keeps a stale copy.
 pub fn racing() {
-    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
     const SYS_GIVE_UP: u64 = 59;
     // A call a confined program gives up (see `given_up_calls`). Once it is given up every attempt returns
     // NOT_SUPPORTED (9), whatever capabilities the caller holds, so the check does not depend on them.
@@ -551,7 +551,10 @@ pub fn racing() {
     let kernel = Kernel::find();
 
     // Alone, giving up a call takes (0), and the call is then refused (9) on this CPU.
-    println!("give up alone: {}", kernel.call(SYS_GIVE_UP, [1 << DROPPED, 0, 0]));
+    println!(
+        "give up alone: {}",
+        kernel.call(SYS_GIVE_UP, [1 << DROPPED, 0, 0])
+    );
     println!("dropped here: {}", kernel.call(DROPPED, [0, 0, 0]));
 
     // A thread started afterwards runs on another CPU with the mask already set: no window. (A copy
@@ -573,7 +576,10 @@ pub fn racing() {
     while !running.load(Ordering::Relaxed) {
         std::hint::spin_loop();
     }
-    println!("give up with two threads: {}", kernel.call(SYS_GIVE_UP, [1 << DROPPED, 0, 0]));
+    println!(
+        "give up with two threads: {}",
+        kernel.call(SYS_GIVE_UP, [1 << DROPPED, 0, 0])
+    );
     keep.store(false, Ordering::Relaxed);
     busy.join().unwrap();
 }
@@ -601,7 +607,9 @@ pub fn run(with_filter: bool) {
         root: fs::metadata(".").unwrap().ino(),
         secret: secret.metadata().unwrap().ino(),
         own: own.metadata().unwrap().ino(),
-        program: fs::metadata(std::env::current_exe().unwrap()).unwrap().ino(),
+        program: fs::metadata(std::env::current_exe().unwrap())
+            .unwrap()
+            .ino(),
         memory: memory.metadata().unwrap().ino(),
         listener: fs::metadata("locked-socket").unwrap().ino(),
         parent: call(GETPID, [0; 6]) as u32,

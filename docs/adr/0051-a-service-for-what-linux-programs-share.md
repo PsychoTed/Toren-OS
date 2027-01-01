@@ -28,6 +28,9 @@ no more with it than without.
 6. **What only one process has stays there.** The position of an open file moves to the service when another process gets the
    file. A program that never starts another one reads, writes and starts threads without any message to the
    service.
+   A read or write of more than 64 KiB at a position that is there moves it for the whole call first, so that it is one piece for
+   the others, as on Linux, and goes back if it transferred less. If another program has gone on from there meanwhile, it does
+   not, and a write that had no room leaves a gap (DOS-358).
 7. **The service never waits for a program.** A call that has to wait ends with "not yet". The process then sleeps on a
    notification that the service raises at the next change. The question and the going to sleep are one request, so no change is missed.
 8. **Lifetime.** The shell keeps the service's process and the first program's, and the service keeps the others. When
