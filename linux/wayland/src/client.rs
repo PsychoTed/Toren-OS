@@ -937,7 +937,8 @@ impl<H: Host> Client<H> {
             None => return Ok(()),
         };
         if let Some((_, buffer)) = &surface.held {
-            let screen = surface.fraction.map(|_| self.screen.scale);
+            // Firefox asks for its window alone, and draws its menus for the same scale.
+            let screen = self.has_fractions.then_some(self.screen.scale);
             let (scale, crop) = (surface.buffer_scale, surface.crop);
             let fit = match Fit::new(buffer, scale, crop, surface.size, screen) {
                 Ok(fit) => fit,

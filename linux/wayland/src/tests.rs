@@ -1754,13 +1754,12 @@ fn a_part_for_the_screen_in_a_window_for_a_whole_scale() {
     s.bind(12, "wp_viewporter", VIEWPORTER);
     s.send(VIEWPORTER, 1, &[VIEWPORT, PART]);
     s.bind(14, "wp_fractional_scale_manager_v1", FRACTIONS);
-    s.send(FRACTIONS, 1, &[FRACTION, PART]);
     s.send(VIEWPORT, 2, &[8, 8]);
     s.send(SUBSURFACE, 1, &[4, 8]);
     s.send(PART, 6, &[]);
     s.send(SURFACE, 8, &[2]);
     s.show(SURFACE, BUFFER);
-    // 50 units are 62.5 pixels.
+    // Without a word about the scale for the part: as Firefox does with its menus. 50 units are 62.5 pixels.
     let shown = ["0: 100x100 at 0,0", "1: 10x10 at 5,10", "63x63: 0,0 63x63"];
     assert_eq!(s.lines(), shown);
     // Only what changed in the part.

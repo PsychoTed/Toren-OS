@@ -465,8 +465,8 @@ pub struct Fit {
 }
 
 impl Fit {
-    /// `scale` is the picture's in whole pixels, `crop` in 256ths of a unit, `size` in units. `screen` is the scale
-    /// that the program was told for this surface, if it can draw for any. The error is one of `wp_viewport`.
+    /// `scale` is the picture's in whole pixels, `crop` in 256ths of a unit, `size` in units. `screen` is the
+    /// screen's scale, if the program can draw for any. The error is one of `wp_viewport`.
     pub fn new<M>(
         buffer: &Buffer<M>,
         scale: u32,
