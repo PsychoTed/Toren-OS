@@ -325,6 +325,8 @@ pub enum Msg {
     Processor,
     CpuCores,
     CpuRunning,
+    CpuAtStart,
+    CpuAsked,
     PoolSystem,
     PoolFramebuffer,
     PoolNote,
@@ -1152,6 +1154,9 @@ pub fn t(lang: Lang, msg: Msg) -> &'static str {
         Msg::Processor => ("Processor:", "Processor:"),
         Msg::CpuCores => ("Cores:", "Kärnor:"),
         Msg::CpuRunning => ("RUNNING", "KÖR"),
+        // How fast the processor ran before Toren asked for its highest speed, and what was asked for.
+        Msg::CpuAtStart => ("AT START", "VID START"),
+        Msg::CpuAsked => ("ASKED", "BEGÄRT"),
         Msg::PoolSystem => ("System RAM", "Systemminne"),
         Msg::PoolFramebuffer => ("Framebuffer", "Bildbuffert"),
         Msg::PoolNote => (

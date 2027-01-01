@@ -722,6 +722,13 @@ impl Shell {
                             "" => j.null(),
                             name => j.str(name),
                         };
+                        for (at, key) in [(80, "mhz"), (84, "mhz_at_start"), (88, "mhz_asked")] {
+                            j.key(key);
+                            match r.u32(at) {
+                                0 => j.null(),
+                                n => j.u64(u64::from(n)),
+                            };
+                        }
                         j.end_obj();
                     }
                     j.end_arr().end_obj();
@@ -735,7 +742,9 @@ impl Shell {
                 out!(s, "{online} / {cpus}\n");
                 out!(
                     s,
-                    "{DIM}  CPU    HW-ID  KAP   LLC  {}{NORMAL}\n",
+                    "{DIM}  CPU    HW-ID  KAP   LLC   MHz  {:>9}  {:>6}  {}{NORMAL}\n",
+                    s.t(Msg::CpuAtStart),
+                    s.t(Msg::CpuAsked),
                     s.t(Msg::CpuRunning)
                 );
                 for r in cores.filter(|r| r.u32(4) != 0) {
@@ -743,13 +752,17 @@ impl Shell {
                         "" => "-",
                         name => name,
                     };
+                    let mhz = |at| OrDash(if r.u32(at) == 0 { NONE_U32 } else { r.u32(at) });
                     out!(
                         s,
-                        "  {:>3}  {:>7}  {:>4}  {:>4}  {running}\n",
+                        "  {:>3}  {:>7}  {:>4}  {:>4}  {:>4}  {:>9}  {:>6}  {running}\n",
                         r.u32(0),
                         r.u64(8),
                         r.u32(16),
-                        OrDash(r.u32(36))
+                        OrDash(r.u32(36)),
+                        mhz(80),
+                        mhz(84),
+                        mhz(88)
                     );
                 }
             }

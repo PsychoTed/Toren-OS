@@ -4,6 +4,7 @@ mod apic;
 pub use apic::timer_calibration;
 #[cfg(feature = "selftest")]
 pub use apic::{cores_behind, set_test_source, test_cpuid_reference, test_timer_consensus, tsc_per_ms as apic_tsc_per_ms};
+mod clock_speed;
 mod cmos;
 pub mod compat;
 pub mod context;
@@ -65,6 +66,7 @@ pub fn init_late(acpi: &crate::acpi::Info, trace: bool, skip_ps2: bool) {
     user::init_cpu();
     irq::install();
     apic::init(acpi, trace);
+    clock_speed::start(0);
     if skip_ps2 {
         keyboard::disable();
         crate::println!("Boot: PS/2 skipped (nops2)");
@@ -108,6 +110,9 @@ pub fn monotonic_ns() -> u64 {
 }
 
 pub use apic::user_counter;
+pub use clock_speed::speeds;
+#[cfg(feature = "selftest")]
+pub use clock_speed::test as test_clock_speed;
 
 /// The boot loader's tables never have the picture as cached memory here.
 #[inline(always)]

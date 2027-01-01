@@ -2,6 +2,7 @@
 //! TCP connections of the programs (ADR-0053): what smoltcp's sockets do not tell, such as why a
 //! connection ended, and the limits. No system calls: `crate::doors` gives them to the programs.
 
+use crate::places::free_place;
 use crate::protocol::{
     BACKLOG_MAX, CAN_READ, CAN_WRITE, CONNECTED, CONNECTING, ENDED, ERR_BUSY, ERR_IN_USE,
     ERR_MALFORMED, ERR_NOT_CONNECTED, ERR_OFFLINE, ERR_REFUSED, ERR_RESET, ERR_RIGHT, ERR_TIMEOUT,
@@ -96,7 +97,7 @@ fn buffer(bytes: usize) -> Option<SocketBuffer<'static>> {
 
 impl Connections {
     pub fn new() -> Self {
-        Self((0..SOCKETS).map(|_| None).collect())
+        Self(Vec::with_capacity(SOCKETS))
     }
 
     /// Connections in all, or of one owner.
@@ -107,7 +108,7 @@ impl Connections {
     }
 
     pub fn open(&mut self, sockets: &mut SocketSet<'_>, owner: u64) -> Result<usize, u32> {
-        let id = self.0.iter().position(Option::is_none).ok_or(ERR_BUSY)?;
+        let id = free_place(&mut self.0, SOCKETS).ok_or(ERR_BUSY)?;
         self.0[id] = Some(Connection::new(sockets, owner)?);
         Ok(id)
     }
@@ -582,7 +583,7 @@ impl Connections {
         if of(Some(id)) >= backlog || of(None) >= INCOMING || full(self, owner) {
             return None;
         }
-        let place = self.0.iter().position(Option::is_none)?;
+        let place = free_place(&mut self.0, SOCKETS)?;
         let mut connection = Connection::new(sockets, owner).ok()?;
         let socket = sockets.get_mut::<Socket<'_>>(connection.socket);
         socket.set_nagle_enabled(nagle);

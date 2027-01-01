@@ -168,14 +168,22 @@ fn serve(
     let mut waiting: [Option<ReplyToken>; REQUESTS] = [const { None }; REQUESTS];
     let mut clock = Clock::default();
     let mut doors = Doors::new();
-    let mut ready = 0;
+    // What has rung and not been answered to the end: everything that came before the bells were bound.
+    let mut ready = CLIENTS | DRIVERS | LIMITED;
     let mut said = np::Status::default();
     let mut silent_names = None;
     loop {
+        // First, so that what the programs send goes out at once.
+        let calls = ready & !(CLIENTS | DRIVERS | LIMITED);
+        if calls != 0 {
+            let stack = link.as_mut().map(|link| &mut *link.stack);
+            ready &= !calls;
+            ready |= doors.serve(calls, stack, wake, clock_get()?)?;
+        }
         let mut again = false;
         if let Some(attached) = &mut link {
-            again = attached.poll(clock_get()?);
             let now = clock_get()?;
+            again = attached.poll(now);
             if now >= attached.look {
                 attached.look = now.saturating_add(LOOK_NS);
                 attached.gone = !Notification(attached.port.wake.handle()).is_heard();
@@ -232,9 +240,16 @@ fn serve(
                 doors.offline();
             }
         }
-        again |= serve_drivers(drivers, &mut link, wake, &mut waiting, &mut doors, &allowed)?;
-        for endpoint in [clients, limited] {
-            again |= serve_clients(
+        if ready & DRIVERS != 0
+            && !serve_drivers(drivers, &mut link, wake, &mut waiting, &mut doors, &allowed)?
+        {
+            ready &= !DRIVERS;
+        }
+        for (endpoint, bell) in [(clients, CLIENTS), (limited, LIMITED)] {
+            if ready & bell == 0 {
+                continue;
+            }
+            let (more, started) = serve_clients(
                 endpoint,
                 (limited, &mut programs, &allowed),
                 &mut link,
@@ -242,13 +257,12 @@ fn serve(
                 &mut waiting,
                 &mut doors,
             )?;
+            again |= started;
+            if !more {
+                ready &= !bell;
+            }
         }
-        if ready != 0 {
-            let stack = link.as_mut().map(|link| &mut *link.stack);
-            ready = doors.serve(ready, stack, wake, clock_get()?)?;
-            // What the programs sent goes out at once.
-            again = true;
-        }
+        again |= ready != 0;
 
         let status = status(&link);
         if status != said {
@@ -266,7 +280,7 @@ fn serve(
             next.map_or(Deadline::Never, |at| Deadline::At(at.max(now + TICK_NS)))
         };
         match wake.wait(deadline) {
-            Ok(bits) => ready |= bits & !(CLIENTS | DRIVERS | LIMITED),
+            Ok(bits) => ready |= bits,
             Err(Error::TimedOut | Error::WouldBlock) => {}
             Err(error) => return Err(error),
         }
@@ -344,7 +358,7 @@ fn send(wire: Wire, mut token: ReplyToken, op: u32, payload: &[u8], caps: &[Owne
     }
 }
 
-/// `true`: more calls may wait, or the stack has something new to send.
+/// Whether more calls may wait, and whether the stack has something new to send.
 /// `limited`: where capabilities with fewer rights lead, how many there have been, and what the user changed since.
 fn serve_clients(
     clients: Endpoint,
@@ -353,12 +367,12 @@ fn serve_clients(
     wake: Notification,
     waiting: &mut [Option<ReplyToken>; REQUESTS],
     doors: &mut Doors,
-) -> Result<bool, Error> {
+) -> Result<(bool, bool), Error> {
     let mut started_any = false;
     for _ in 0..REQUEST_BURST {
         let mut buffer = [0; HEADER_SIZE + np::NAME_MAX];
         let Some((message, token)) = next(clients, &mut buffer)? else {
-            return Ok(started_any);
+            return Ok((false, started_any));
         };
         // No request carries capabilities. Unwanted ones would fill the table.
         message.caps().for_each(|cap| {
@@ -465,7 +479,7 @@ fn serve_clients(
             Err(code) => fail(CLIENT, token, code),
         }
     }
-    Ok(true)
+    Ok((true, started_any))
 }
 
 /// A new capability with only `rights`, and its badge, which no other has.

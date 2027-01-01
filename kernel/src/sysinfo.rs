@@ -448,6 +448,12 @@ fn cpu(out: &mut Out) {
             }
         }
         r.str(crate::sched::current_on(i).unwrap_or(""), 32);
+        #[cfg(target_arch = "x86_64")]
+        arch::speeds(i).into_iter().for_each(|mhz| {
+            r.u32(mhz);
+        });
+        #[cfg(not(target_arch = "x86_64"))]
+        r.u32(0).u32(0).u32(0);
         out.push(&mut r);
     }
 }
