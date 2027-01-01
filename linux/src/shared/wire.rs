@@ -533,8 +533,9 @@ pub struct AnswerEnd {
     /// All the bytes in some of them, of which this process is the only reader. They stay there until it says how much it
     /// took ([`Call::Took`]).
     pub ahead: Vec<(Pipe, Vec<u8>)>,
-    /// Pipes that the process can have in memory that it shares with the one at the other end ([`super::ring`]).
-    pub direct: Vec<Pipe>,
+    /// Pipes that the process can have in memory that it shares with the one at the other end ([`super::ring`]), and whether
+    /// it may write there.
+    pub direct: Vec<(Pipe, bool)>,
     /// Another number when somebody can want to hear more of files than before. 0 while no program watches any.
     pub watched: u64,
     /// The `IN_*` that somebody wants to hear of these open files, which the process told something of.
