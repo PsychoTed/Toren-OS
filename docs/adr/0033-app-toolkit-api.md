@@ -329,7 +329,8 @@ from the start, the app proposes it and the user has the last word.
   app (up to the buffer limit: 16 MiB, 48 MiB since GUI-123, a whole 4K screen), and shows the background past its largest text grid.
 * **Fullscreen** covers the whole output without decorations, with ADR-0024's indicator that the app
   cannot cover. The user enters it with **F11**, an app can ask for it (op 32, `RequestState`), only
-  in answer to a user action (a key or click the app received). Leaving it: **F11 always** (the
+  in answer to a user action (a key or click the app received in the last five seconds: a busy Firefox
+  takes its time). Leaving it: **F11 always** (the
   compositor's key, as ADR-0024 requires), and **Esc** unless the app declares in its `WindowSpec`
   that it uses Esc itself (games, editors); then the indicator names F11. The secure attention key
   (ADR-0025) works in every state.

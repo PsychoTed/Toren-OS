@@ -214,13 +214,13 @@ impl Client {
     }
 }
 
-/// How long after a key or pointer press an app may still ask for full
-/// screen or maximize (ADR-0033 section 8).
+/// How long after a key or pointer press an app may still ask for the window
+/// to follow the mouse, or to be minimized (ADR-0033 section 8).
 pub const USER_ACTION_NS: u64 = 1_000_000_000;
 
-/// The same for a dialog or another app's window ([`ClientEvent::Pick`]). An app can have work to do first: Firefox on a busy
-/// computer asks seconds after the click. Browsers give web pages as long for theirs.
-pub const USER_PICK_NS: u64 = 5_000_000_000;
+/// The same for full screen or maximize, a dialog or another app's window ([`ClientEvent::Pick`]). An app can have work
+/// to do first: Firefox on a busy computer asks seconds after the click. Browsers give web pages as long for theirs.
+pub const USER_REQUEST_NS: u64 = 5_000_000_000;
 
 const KEY_CAPACITY: usize = 64;
 const KEY_RELEASE: u16 = 0x8000;
@@ -935,7 +935,7 @@ impl<T> Compositor<T> {
                 if client.geometry().state != WindowState::Desktop
                     && (state == WindowState::Normal
                         || (state != WindowState::Tiled
-                            && client.answers_input(now, USER_ACTION_NS))) =>
+                            && client.answers_input(now, USER_REQUEST_NS))) =>
             {
                 reply.wish = Some(Wish::State(state));
                 client.session.response(CompositorEvent::StateRequested)
@@ -950,7 +950,7 @@ impl<T> Compositor<T> {
             // A file pick (ADR-0037): the same user-action rule, one per
             // window, then the powerbox draws the dialog.
             Request::Pick(request) => {
-                let recent = client.answers_input(now, USER_PICK_NS);
+                let recent = client.answers_input(now, USER_REQUEST_NS);
                 // A result of a pick it did not ask for (`OpenInApp`) may wait.
                 let waits = self.results.first(client.id);
                 let waits = waits.is_some_and(|result| !result.given);
@@ -2373,10 +2373,10 @@ mod tests {
             host.call(&mut client, ClientEvent::ReadKey, None),
             CompositorEvent::KeyInput { pressed: true, .. }
         ));
-        // The key arrived at time 0: a second later it no longer counts.
+        // The key arrived at time 0: five seconds later it no longer counts.
         assert_eq!(ask(&mut host, &client, 1), CompositorEvent::StateRequested);
         assert_eq!(
-            ask(&mut host, &client, USER_ACTION_NS),
+            ask(&mut host, &client, USER_REQUEST_NS),
             CompositorEvent::Rejected(Rejection::NotAllowed)
         );
     }
@@ -2573,11 +2573,11 @@ mod tests {
     fn a_press_counts_longer_for_a_dialog_than_for_the_window() {
         let mut host = Harness::new();
         let mut client = ready(&mut host, 1);
-        assert!(!client.answers_input(0, USER_PICK_NS));
+        assert!(!client.answers_input(0, USER_REQUEST_NS));
         client.input_at = Some(7);
-        let late = 7 + USER_PICK_NS;
-        assert!(client.answers_input(late - 1, USER_PICK_NS));
-        assert!(!client.answers_input(late, USER_PICK_NS));
+        let late = 7 + USER_REQUEST_NS;
+        assert!(client.answers_input(late - 1, USER_REQUEST_NS));
+        assert!(!client.answers_input(late, USER_REQUEST_NS));
         assert!(!client.answers_input(late - 1, USER_ACTION_NS));
     }
 
