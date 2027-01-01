@@ -6,6 +6,8 @@
 
 extern crate alloc;
 
+#[path = "../../src/desk.rs"]
+mod desk;
 #[path = "../../src/files.rs"]
 mod files;
 #[path = "../../src/format.rs"]
@@ -26,11 +28,11 @@ use arbitrary::Arbitrary;
 use libfuzzer_sys::fuzz_target;
 use std::sync::Mutex;
 use std::time::Duration;
-use toren_gui::Size;
 use toren_gui::app::{
     Button, EntryKind, Environment, FileError, Home, HomeAccess, HomeEntry, Layout, Palette,
     Pointer, SemanticRole, SystemLock, SystemSaved, TrashEntry, Ui, visible,
 };
+use toren_gui::{Size, WindowState};
 
 const TRANSLATIONS: [(&str, &str); 2] = [
     ("en", include_str!("../../i18n/en.ftl")),
@@ -68,6 +70,8 @@ enum Step {
 #[derive(Arbitrary, Debug)]
 struct Input {
     swedish: bool,
+    /// Files is the desktop itself.
+    desktop: bool,
     entries: Vec<Entry>,
     /// What the file service answers to changes, one after the other.
     answers: Vec<u8>,
@@ -129,6 +133,18 @@ impl HomeAccess for Disk {
         state.entries.push(HomeEntry {
             name: leaf(path).to_vec(),
             kind: EntryKind::Folder,
+            size: 0,
+            modified_ns: 1,
+        });
+        Ok(())
+    }
+
+    fn make_file(&self, path: &[u8]) -> Result<(), FileError> {
+        let mut state = self.state();
+        state.next()?;
+        state.entries.push(HomeEntry {
+            name: leaf(path).to_vec(),
+            kind: EntryKind::File,
             size: 0,
             modified_ns: 1,
         });
@@ -250,6 +266,9 @@ fuzz_target!(|input: Input| {
         fonts: Vec::new(),
     };
     let mut ui = Ui::new(files::Files::default(), environment, SIZE).unwrap();
+    if input.desktop {
+        ui.set_window_state(WindowState::Desktop);
+    }
     ui.set_data_ready(false);
     assert!(ui.take_pick().unwrap().home);
     let state = State {
