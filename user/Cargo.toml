@@ -27,6 +27,7 @@ members = [
     "toren-ask",
     "toren-setup",
     "toren-time",
+    "toren-drivers",
     "toren-net",
     "toren-audio",
     "toren-sound",

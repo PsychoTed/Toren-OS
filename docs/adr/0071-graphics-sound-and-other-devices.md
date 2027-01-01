@@ -68,6 +68,16 @@ Owner's direction (2026-12-27): use Linux's drivers, and let them be loaded onli
 - **Licences:** each package is published with Linux's source, as the network guest is. Firmware is passed on unmodified with its
   terms. **NVIDIA's and AMD's terms have not been read yet:** that comes before the first package with their files.
 
+**How a device finds its package (2027-01-01).** The owner's objection: if every device has to be programmed in by hand, the design is a dead end. So:
+
+- **Each guest comes with a list of the devices that its drivers take, made from Linux's own tables when the guest is built.** That is how Linux itself finds a
+  driver. A new Linux brings the new cards, and nobody writes numbers. `tools/driver-vm/devices/rules.txt` has the few exceptions, each with its reason.
+- **The lists are in the system,** signed with it, also those of packages that are not on the computer. So Toren can say of every device: it works, a package for it can
+  be fetched, or there is none.
+- **A list gives no rights.** What kind of device may be lent at all, and how it is reset and shielded, is still decided by the kernel (section 1, ADR-0067). A
+  device of a kind that was never decided stays unused, whatever a list says.
+- Built so far: the lists. The kernel's own lists of makers and products go when it reads these.
+
 ### 4. The screen stays with Toren
 
 ADR-0022 section 5 stands. The card draws into memory; Toren's compositor puts the result on the screen. A guest that has been taken
@@ -192,6 +202,15 @@ HDMI sound belongs to the graphics card and follows it.
 | Gamepads, drawing tablets, touch screens | Toren's own HID | Exists for USB and I2C, needs more kinds |
 | Fingerprint readers | Never to a guest | They unlock the computer |
 | Card readers, Thunderbolt | Later | Thunderbolt brings new PCI devices while running, which the IOMMU must meet first |
+
+**What each of them lacks before a downloaded driver would be of any use** (looked up in the code, 2027-01-01):
+
+| Kind | Linux has the driver | What Toren lacks |
+|---|---|---|
+| Bluetooth | yes (`btusb`) | Handing such an adapter to a guest, Linux's `bluetoothd` in it, a protocol for pairing, a window for it, and the way for sound. First the decision about keyboards |
+| Webcams | yes (`uvcvideo`) | Isochronous transfers in `xhci-driver`, a camera service that programs ask, a permission for it in each app's page, and its counterpart in the Linux library |
+| USB sound | yes (`snd-usb-audio`) | Isochronous transfers, and the choice between our own driver and a guest |
+| Sound over HDMI | yes, in the card's own driver | The card in a guest that also plays sound, or the sound function on its own. Cards that show the screen cannot be lent yet (section 8) |
 
 ### 11. Computers without an IOMMU
 

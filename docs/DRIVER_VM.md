@@ -208,6 +208,14 @@ A card is lent also where nothing shields it fully (ADR-0067, the amendment). Th
   can reach and the card are then not in use at the same time. The user can change it while Toren runs: if that means other cards, `vm-host` ends and starts again with those
   (`protection_set`, `set_only_shielded` in `kernel/src/virtual_guest/host.rs`), and this does not count toward the restarts after failures.
 
+### The lists of devices
+
+`tools/driver-vm/devices/` has a list for each guest: the PCI devices that its drivers take. `tools/driver-vm/device-list.py` makes them from the tables that
+Linux's build leaves, and GitHub checks that they are what the built guest says. So a card is added by adding its driver to the guest's configuration, never by writing its number. `rules.txt`
+holds the exceptions with their reasons: cards whose firmware the guest lacks, for example.
+
+`user/toren-drivers` looks a device up in them. **Nothing in Toren uses them yet:** the kernel still has rules of its own for what it lends, by class and maker.
+
 ### Which cards
 
 | Maker | Linux driver | Tried |
