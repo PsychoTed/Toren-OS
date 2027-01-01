@@ -14,6 +14,7 @@
 //! hoppar aldrig tillbaka, så allt som låg på kärnstacken då skulle aldrig
 //! släppas. Processen (`Arc<Process>`) hålls därför av tråden i schemaläggaren
 //! och släpps när tråden städas bort, och starttråden fångar inga värden.
+#![cfg_attr(not(feature = "selftest"), deny(clippy::arithmetic_side_effects))] // DOS-229
 
 use crate::programs::spawn::Label;
 use crate::mm::addrspace::AddressSpace;
@@ -54,6 +55,7 @@ impl StackPlace {
     const HALF: u64 = Self::WINDOW / PAGE_SIZE / 2;
 
     /// The place that three random values pick.
+    #[cfg_attr(not(feature = "selftest"), expect(clippy::arithmetic_side_effects, reason = "the places lie within `STACK_REGION`"))]
     pub fn pick([window, stack, startup]: [u64; 3]) -> StackPlace {
         let windows = (STACK_REGION.end - STACK_REGION.start) / Self::WINDOW;
         let base = STACK_REGION.start + window % windows * Self::WINDOW;
@@ -389,7 +391,7 @@ impl Process {
     fn new(name: &'static str, personality: Personality, space: Arc<AddressSpace>, place: StackPlace, image: core::ops::Range<u64>, family: Arc<AtomicI32>) -> Result<Arc<Process>, SpawnError> {
         let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
         let caps = crate::cap::Table::for_process(id, space.account()).map_err(|_| SpawnError::NoMemory)?;
-        Ok(Arc::new(Process {
+        crate::mm::try_arc(Process {
             id,
             name,
             personality,
@@ -409,7 +411,8 @@ impl Process {
             label: crate::sync::Mutex::new(Label::NONE),
             child: crate::sync::Mutex::new(None),
             tty: crate::sync::Mutex::new(None),
-        }))
+        })
+        .map_err(|_| SpawnError::NoMemory)
     }
 
     /// Most pages the process may hold (see the field).
@@ -485,6 +488,7 @@ impl Process {
     /// image the offset from its start, which is the address in the ELF file
     /// (`addr2line` takes it as it is) and says nothing about where the
     /// process was loaded; elsewhere the address itself.
+    #[cfg_attr(not(feature = "selftest"), expect(clippy::arithmetic_side_effects, reason = "`rip` is in the image"))]
     fn fault_rip(&self, rip: u64) -> u64 {
         if self.image.contains(&rip) { rip - self.image.start } else { rip }
     }
@@ -683,6 +687,7 @@ pub const MAX_SEGMENTS: usize = 16;
 ///   användarhalvan och kanonisk. Att hoppa dit kan alltså aldrig ge ett
 ///   undantag i kärnan (`iretq` till en icke-kanonisk adress ger #GP i
 ///   ring 0) eller börja i kärnans adressrymd.
+#[cfg_attr(not(feature = "selftest"), expect(clippy::arithmetic_side_effects, reason = "the segments before this one are checked"))]
 pub fn check_image(segments: &[Segment], entry: u64) -> Result<u64, SpawnError> {
     use crate::arch::paging::USER_END;
     use mm::addrspace::USER_MIN;
@@ -795,6 +800,7 @@ pub fn spawn_with(
 pub type Fill<'a> = &'a dyn Fn(usize, u64, *mut u8);
 
 /// `spawn_with`, with segment contents from `fill` as well.
+#[cfg_attr(not(feature = "selftest"), expect(clippy::arithmetic_side_effects, reason = "`check_image` has checked the range"))]
 pub fn spawn_filled(
     identity: Identity,
     segments: &[Segment],
@@ -833,7 +839,8 @@ pub fn spawn_filled(
             SpawnError::Map(e)
         })?;
     }
-    let p = Process::new(name, personality, space, place, random_image(segments), Arc::new(AtomicI32::new(0)))?;
+    let family = crate::mm::try_arc(AtomicI32::new(0)).map_err(|_| SpawnError::NoMemory)?;
+    let p = Process::new(name, personality, space, place, random_image(segments), family)?;
     let arg = init(&p)?;
     crate::sched::spawn_user(p.clone(), cpu, name, (entry, place.top, arg), start).map_err(SpawnError::Thread)?;
     Ok(p)

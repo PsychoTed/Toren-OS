@@ -437,6 +437,7 @@ fn demand_probe(last: &[u8]) -> ! {
 unsafe extern "C" {
     fn thread_entry();
     fn demand_entry();
+    fn change_entry();
 }
 
 // A thread starts with an aligned stack, and a function expects one after a call.
@@ -446,8 +447,12 @@ core::arch::global_asm!(".hidden thread_entry", ".global thread_entry", "thread_
 core::arch::global_asm!(".hidden thread_entry", ".global thread_entry", "thread_entry:", "call {}", "ud2", sym other_thread);
 #[cfg(target_arch = "aarch64")]
 core::arch::global_asm!(".hidden demand_entry", ".global demand_entry", "demand_entry:", "bl {}", "udf #0", sym demand_thread);
+#[cfg(target_arch = "aarch64")]
+core::arch::global_asm!(".hidden change_entry", ".global change_entry", "change_entry:", "bl {}", "udf #0", sym change_thread);
 #[cfg(target_arch = "x86_64")]
 core::arch::global_asm!(".hidden demand_entry", ".global demand_entry", "demand_entry:", "call {}", "ud2", sym demand_thread);
+#[cfg(target_arch = "x86_64")]
+core::arch::global_asm!(".hidden change_entry", ".global change_entry", "change_entry:", "call {}", "ud2", sym change_thread);
 
 fn u32_at(b: &[u8], off: usize) -> u32 {
     u32::from_le_bytes([b[off], b[off + 1], b[off + 2], b[off + 3]])
@@ -824,13 +829,18 @@ extern "C" fn start(startup: *const u8) -> ! {
     if let Some(last) = args.strip_prefix(b"protect ") {
         protect_probe(last);
     }
+    if args == b"quiet" {
+        exit(0);
+    }
     if args == b"wait" {
         // A child for `spawn` to kill: runs until it is ended.
         loop {
             syscall(SYS_YIELD, 0, 0, 0);
         }
     }
-    if let Some(len) = args.strip_prefix(b"spawn ") {
+    let no_memory = args.strip_prefix(b"spawn-no-memory ");
+    let changing = args.strip_prefix(b"spawn-changing ");
+    if let Some(len) = args.strip_prefix(b"spawn ").or(no_memory).or(changing) {
         let named = |want: &[u8]| (0..caps).find_map(|i| {
             let e = &block[32 + i * 32..64 + i * 32];
             let l = e[..24].iter().position(|&b| b == 0).unwrap_or(24);
@@ -838,6 +848,8 @@ extern "C" fn start(startup: *const u8) -> ! {
         });
         let len = core::str::from_utf8(len).ok().and_then(|l| l.parse::<u64>().ok());
         match (named(b"spawner"), named(b"image"), len) {
+            (Some(s), Some(i), Some(len)) if no_memory.is_some() => spawn_without_memory(s, i, len),
+            (Some(s), Some(i), Some(len)) if changing.is_some() => spawn_changing(s, i, len),
             (Some(s), Some(i), Some(len)) => spawn_probe(s, i, len),
             _ => fail(70, b"spawn grants"),
         }
@@ -1519,6 +1531,107 @@ fn spawn_probe(spawner: u64, image: u64, len: u64) -> ! {
         syscall(SYS_CAP_CLOSE, h, 0, 0);
     }
     write(b"elftest: spawn OK\n");
+    exit(0)
+}
+
+/// Started with a `spawner` (budget 1) and this file as `image`. The kernel lets an allocation fail in each start, a later one each
+/// time, so the starts fail until it has come past the last one. A failed start must give the budget back.
+fn spawn_without_memory(spawner: u64, image: u64, len: u64) -> ! {
+    let (st, n) = syscall(SYS_NOTIFY_CREATE, 0, 0, 0);
+    if st != 0 {
+        fail(73, b"notify");
+    }
+    let g = [grant(b"note", n, RIGHT_SEND, 0)];
+    let mut in_a_row = 0;
+    while in_a_row < 8 {
+        match spawn_req(spawner, &Spawn { image, len, flags: 0, personality: 0, grants: &g, args: b"quiet" }, 48) {
+            (0, p) => {
+                if reap(p, n) != EXITED_0 || syscall(SYS_CAP_CLOSE, p, 0, 0).0 != 0 {
+                    fail(86, b"spawn without memory: child");
+                }
+                in_a_row += 1;
+            }
+            (NO_MEMORY, _) => in_a_row = 0,
+            // A child that started before its handle could be made is still ending.
+            (WOULD_BLOCK, _) => {
+                syscall(SYS_YIELD, 0, 0, 0);
+            }
+            _ => fail(87, b"spawn without memory: another error"),
+        }
+    }
+    syscall(SYS_CAP_CLOSE, n, 0, 0);
+    write(b"elftest: spawn without memory OK\n");
+    exit(0)
+}
+
+/// The file whose header `change_thread` changes, and a stack for that thread below it.
+const CHANGING: u64 = SHARED + 0x100_0000;
+/// Two words of the ELF header: the entry, and the one with the number of program headers in its first two bytes.
+const ENTRY_WORD: u64 = 24 / 8;
+const COUNT_WORD: u64 = 56 / 8;
+
+/// Change the header until `DONE`: right, an entry in the kernel's half, right, far too many program headers.
+extern "C" fn change_thread(file: *mut u64) -> ! {
+    // SAFETY: mapped and writable, and the other thread reads it no longer.
+    let word = |at: u64| unsafe { AtomicU64::from_ptr(file.add(at as usize)) };
+    let (entry, count) = (word(ENTRY_WORD).load(Ordering::Relaxed), word(COUNT_WORD).load(Ordering::Relaxed));
+    let mut round = 0u64;
+    while DONE.load(Ordering::Acquire) == 0 {
+        word(ENTRY_WORD).store(if round % 4 == 1 { 0xffff_8000_0000_0000 } else { entry }, Ordering::Relaxed);
+        word(COUNT_WORD).store(if round % 4 == 3 { count | 0xffff } else { count }, Ordering::Relaxed);
+        round += 1;
+        // Not in step with the starts, and sometimes long enough for a whole one.
+        for _ in 0..round * 37 % 5000 {
+            core::hint::spin_loop();
+        }
+    }
+    word(ENTRY_WORD).store(entry, Ordering::Relaxed);
+    word(COUNT_WORD).store(count, Ordering::Relaxed);
+    DONE.store(2, Ordering::Release);
+    syscall(SYS_THREAD_EXIT, 0, 0, 0);
+    fail(88, b"thread_exit returned")
+}
+
+/// Started with a `spawner` and this file as `image`: start a copy of the file while another thread changes its header. The kernel
+/// checks a copy of the header and uses only that, so each start is refused or gives a whole program, never a mix.
+fn spawn_changing(spawner: u64, image: u64, len: u64) -> ! {
+    let pages = len.div_ceil(4096);
+    let original = CHANGING + pages * 4096;
+    let (st, copy) = syscall(SYS_MEM_CREATE, pages, 0, 0);
+    if st != 0
+        || syscall(SYS_MEM_MAP_OBJECT, copy, CHANGING, MAP_WRITE) != (0, pages)
+        || syscall(SYS_MEM_MAP_OBJECT, image, original, 0).0 != 0
+        || syscall(SYS_MEM_MAP, CHANGING - 2 * 4096, 4096, MAP_WRITE) != (0, 1)
+    {
+        fail(89, b"spawn changing: memory");
+    }
+    // SAFETY: both mapped with at least `len` bytes, and apart.
+    unsafe { core::ptr::copy_nonoverlapping(original as *const u8, CHANGING as *mut u8, len as usize) };
+    let (st, n) = syscall(SYS_NOTIFY_CREATE, 0, 0, 0);
+    if st != 0 || syscall(SYS_THREAD_CREATE, change_entry as *const () as u64, CHANGING - 4096, CHANGING).0 != 0 {
+        fail(90, b"spawn changing: thread");
+    }
+    let start = || match spawn_req(spawner, &Spawn { image: copy, len, flags: 0, personality: 0, grants: &[], args: b"quiet" }, 48) {
+        (0, p) => {
+            if reap(p, n) != EXITED_0 || syscall(SYS_CAP_CLOSE, p, 0, 0).0 != 0 {
+                fail(91, b"spawn changing: a program that is not whole");
+            }
+            true
+        }
+        (INVALID_ARGUMENT, _) => false,
+        _ => fail(92, b"spawn changing: another error"),
+    };
+    for _ in 0..100 {
+        start();
+    }
+    DONE.store(1, Ordering::Release);
+    while DONE.load(Ordering::Acquire) != 2 {
+        syscall(SYS_YIELD, 0, 0, 0);
+    }
+    if !start() {
+        fail(93, b"spawn changing: the right file was refused");
+    }
+    write(b"elftest: spawn changing OK\n");
     exit(0)
 }
 

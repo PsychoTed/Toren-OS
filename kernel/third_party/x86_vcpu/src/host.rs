@@ -37,6 +37,12 @@ pub trait X86HostOps: Sized + 'static {
         false
     }
 
+    /// Whether `VERW` clears the buffers that TSA can read from, on an AMD processor that is open to it. Some do not say so
+    /// themselves: the host knows from their microcode.
+    fn verw_clears() -> bool {
+        false
+    }
+
     /// Convert nanoseconds to host ticks.
     fn nanos_to_ticks(nanos: u64) -> u64;
 

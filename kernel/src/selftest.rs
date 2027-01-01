@@ -103,6 +103,8 @@ pub const TESTS: &[Test] = &[
     Test { id: "acpi_server", run: crate::programs::test_acpi_server },
     Test { id: "ipc_demo", run: crate::programs::test_ipc_demo },
     Test { id: "process_spawn", run: crate::programs::spawn::test_spawn },
+    Test { id: "process_spawn_changing", run: crate::programs::spawn::test_spawn_changing },
+    Test { id: "process_spawn_no_memory", run: crate::programs::spawn::test_spawn_no_memory },
     Test { id: "mem_objects", run: crate::mm::memobj::test_mem_objects },
     Test { id: "endpoint_bind", run: crate::ipc::test_endpoint_bind },
     #[cfg(target_arch = "x86_64")]

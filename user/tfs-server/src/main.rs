@@ -1162,13 +1162,7 @@ mod target {
         };
         // Others can use the pool between two pieces.
         let write = |request: &[u8], out: &mut [u8]| tree_request(id, TREE_WRITE, request, out);
-        let (op, n) = crate::service::trees::write_pieces(node, offset, &bytes, out, write)?;
-        let op = if op == TREE_WRITE {
-            TREE_WRITE_SHARED
-        } else {
-            op
-        };
-        Ok((op, n))
+        crate::service::trees::write_pieces(node, offset, &bytes, out, write)
     }
 
     /// Remove the grant `badge` whose capability never reached anyone.

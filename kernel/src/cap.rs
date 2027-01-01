@@ -36,6 +36,7 @@
 //! **Lock order:** a process's table → the arena. Revocation releases the
 //! arena lock every `REVOKE_BATCH` nodes; the node being revoked is marked
 //! first, so nothing can be derived below it while the walk runs.
+#![cfg_attr(not(feature = "selftest"), deny(clippy::arithmetic_side_effects))] // DOS-229
 
 use crate::sync::Mutex;
 use alloc::boxed::Box;
@@ -330,6 +331,7 @@ impl Budget {
         self.used.load(Ordering::Acquire)
     }
 
+    #[cfg_attr(not(feature = "selftest"), expect(clippy::arithmetic_side_effects, reason = "below `most`"))]
     fn charge(&self) -> bool {
         let mut u = self.used.load(Ordering::Acquire);
         while u < self.most {
@@ -427,6 +429,7 @@ impl Arena {
     /// A free slot in an existing chunk, or the index of an empty chunk slot
     /// (`Err`) that a new chunk could fill. Neither if the node is for an
     /// `ordinary` program and only the reserved ones are left.
+    #[cfg_attr(not(feature = "selftest"), expect(clippy::arithmetic_side_effects, reason = "both are indices in the arena"))]
     fn free_slot(&self, ordinary: bool) -> Result<u32, Option<usize>> {
         if ordinary && self.live >= MAX_CHUNKS * CHUNK_NODES - RESERVED_NODES {
             return Err(None);
@@ -445,6 +448,7 @@ impl Arena {
         Err(empty)
     }
 
+    #[cfg_attr(not(feature = "selftest"), expect(clippy::arithmetic_side_effects, reason = "no more nodes than the arena has room for"))]
     fn insert(&mut self, i: u32, node: Node) {
         match &node.object {
             Some(Object::Endpoint(e)) => e.holder_added(node.rights),
@@ -498,6 +502,7 @@ impl Arena {
 
     /// Free a node that has no children. Returns what must be dropped
     /// outside the lock (the object, the budget, maybe an empty chunk).
+    #[cfg_attr(not(feature = "selftest"), expect(clippy::arithmetic_side_effects, reason = "the node was counted, and `RETIRED` is the last generation"))]
     fn free_leaf(&mut self, i: u32) -> Freed {
         debug_assert!(self.node_mut(i).first_child == NONE);
         self.unlink(i);
@@ -664,6 +669,7 @@ pub fn close_mapping_node(m: MappingNode) {
 /// Without this an empty chunk stayed for good, since chunks are otherwise
 /// freed only when their last node is (DOS-040). A chunk whose nodes are
 /// retired is kept, as in `free_leaf`. Dropped outside the lock.
+#[cfg_attr(not(feature = "selftest"), expect(clippy::arithmetic_side_effects, reason = "below `RETIRED`"))]
 fn release_spare() {
     loop {
         let chunk = {
@@ -836,6 +842,7 @@ impl Table {
 
     /// Make the table twice as long if it still has `len` entries, all of them in use.
     /// `NoMemory` if it may not be longer, or there is no memory for that.
+    #[cfg_attr(not(feature = "selftest"), expect(clippy::arithmetic_side_effects, reason = "`len` is below `most_slots`"))]
     fn grow(&self, len: usize) -> Result<(), CapError> {
         if len >= self.most_slots() {
             return Err(CapError::NoMemory);
@@ -1047,6 +1054,7 @@ impl Table {
         self.derive_into_checked(h, new_rights, new_flags, dest, true)
     }
 
+    #[cfg_attr(not(feature = "selftest"), expect(clippy::arithmetic_side_effects, reason = "no depth is above `MAX_DEPTH`"))]
     fn derive_into_checked(&self, h: u32, new_rights: u32, new_flags: u32, dest: &Table, transfer: bool) -> Result<u32, CapError> {
         if new_rights & !rights::ALL != 0 || new_flags & !flags::ALL != 0 {
             return Err(CapError::InvalidArgument);
@@ -1077,6 +1085,7 @@ impl Table {
     /// of `h`'s without `RECEIVE` (a badge names a client, never a server).
     /// Flags as for `derive`. The child is in the derivation tree below `h`,
     /// so revoking `h` (or anything above it) reaches it.
+    #[cfg_attr(not(feature = "selftest"), expect(clippy::arithmetic_side_effects, reason = "no depth is above `MAX_DEPTH`"))]
     pub fn mint_badge(&self, h: u32, new_rights: u32, new_flags: u32, badge: u64) -> Result<u32, CapError> {
         if new_rights & !rights::ALL != 0 || new_flags & !flags::ALL != 0 || badge == 0 || new_rights & rights::RECEIVE != 0 {
             return Err(CapError::InvalidArgument);
@@ -1126,6 +1135,7 @@ impl Table {
     /// receiving cannot fail for want of a table slot after a message was
     /// taken. Reserved entries are not handles; unused ones are given back
     /// when the `Reservation` is dropped.
+    #[cfg_attr(not(feature = "selftest"), expect(clippy::arithmetic_side_effects, reason = "at most `MAX_TRANSFER`"))]
     pub fn reserve(&self, n: usize) -> Result<Reservation<'_>, CapError> {
         let mut r = Reservation { table: self, slots: [0; MAX_TRANSFER], n: 0 };
         loop {
@@ -1246,6 +1256,7 @@ impl Reservation<'_> {
     /// Put the arriving capabilities into the reserved entries, in order;
     /// returns their handles (0 where none arrived). The reservation must
     /// have room for all of them.
+    #[cfg_attr(not(feature = "selftest"), expect(clippy::arithmetic_side_effects, reason = "at most `n`"))]
     pub fn attach(mut self, caps: [Option<Detached>; MAX_TRANSFER]) -> ([u32; MAX_TRANSFER], usize) {
         let mut out = [0u32; MAX_TRANSFER];
         let mut count = 0;
@@ -1316,6 +1327,7 @@ fn close_node(i: u32, g: u32) -> Option<Freed> {
 }
 
 /// Free all descendants of node `i` (generation `g`), in batches.
+#[cfg_attr(not(feature = "selftest"), expect(clippy::arithmetic_side_effects, reason = "counts nodes, and threads that are here"))]
 fn revoke_below(i: u32, g: u32) -> usize {
     {
         let mut a = ARENA.lock();

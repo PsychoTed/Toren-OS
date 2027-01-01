@@ -156,6 +156,12 @@ const fn amd_buffers(signature: u32, eax: u32, ecx: u32, microcode: u32) -> Buff
     if known { Buffers::Cleared } else { Buffers::Left }
 }
 
+/// Does `VERW` clear AMD's buffers here? What a guest is told: it cannot see the microcode.
+pub(crate) fn verw_clears() -> bool {
+    let [_, ebx, ecx, edx] = cpuid(0, 0);
+    is_amd_family_vendor(ebx, edx, ecx) && matches!(buffers(), Buffers::Cleared)
+}
+
 pub(crate) fn buffers() -> Buffers {
     let [max, ebx, ecx, edx] = cpuid(0, 0);
     match (&ebx.to_le_bytes(), &edx.to_le_bytes(), &ecx.to_le_bytes()) {
@@ -303,10 +309,10 @@ pub fn kernel_branches() -> KernelBranches {
 }
 
 /// Is the barrier what keeps programs' branches from the kernel on this AMD or Hygon processor (family 17h or 18h, Zen 1 and Zen 2, that has
-/// it but no IBRS)? Not on older ones: there one can take 48 µs (DOS-209), far too much for each system call.
+/// it)? Also where it has IBRS, which would leave the kernel's returns open there (DOS-324). Not on older ones: there one can take 48 µs (DOS-209), far too much for each system call.
 const fn barrier_at_entry(signature: u32, features: u32) -> bool {
     let family = (signature >> 8 & 0xf) + (signature >> 20 & 0xff);
-    matches!(family, 0x17 | 0x18) && features & AMD_IBRS == 0 && features & AMD_IBPB != 0
+    matches!(family, 0x17 | 0x18) && features & AMD_IBPB != 0
 }
 
 /// How this CPU does `KernelBranches::EachEntry` (`ENTRY_OPEN` where it does not), found once.
@@ -520,8 +526,8 @@ pub(crate) fn flush_before_guest() {
 pub(super) const ENTRY_OPEN: u8 = 0;
 /// IBRS, and off again for the program.
 pub(super) const ENTRY_IBRS: u8 = 1;
-/// The barrier (IBPB), which forgets all branches, the program's own too. For AMD's Zen 1 and Zen 2 without IBRS (DOS-315). They can also
-/// be made to mispredict returns (Retbleed), which IBRS would not stop there and the barrier does.
+/// The barrier (IBPB), which forgets all branches, the program's own too. For AMD's Zen 1 and Zen 2 (DOS-315). They can also be
+/// made to mispredict returns (Retbleed), which IBRS does not stop there and the barrier does (DOS-324).
 pub(super) const ENTRY_BARRIER: u8 = 2;
 
 /// The entry code of `ENTRY_BARRIER`: as `ibpb` with `fill_rsb`, since these processors' barrier leaves the return buffer. It uses rax, rcx,
@@ -588,7 +594,8 @@ const _: () = {
     assert!(!lfence_needs_bit(0x0020_0f31, 0));
     // Ryzen 7 3700X, with and without IBRS; 5700X3D; E2-9000e.
     assert!(barrier_at_entry(0x0087_0f10, AMD_IBPB));
-    assert!(!barrier_at_entry(0x0087_0f10, AMD_IBPB | AMD_IBRS));
+    assert!(barrier_at_entry(0x0087_0f10, AMD_IBPB | AMD_IBRS));
+    assert!(!barrier_at_entry(0x0087_0f10, AMD_IBRS));
     assert!(!barrier_at_entry(0x0087_0f10, 0));
     assert!(!barrier_at_entry(0x00a2_0f12, AMD_IBPB));
     assert!(!barrier_at_entry(0x0067_0f00, AMD_IBPB));

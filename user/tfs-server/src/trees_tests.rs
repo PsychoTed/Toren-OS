@@ -1030,7 +1030,13 @@ fn large_reads_use_shared_memory_when_it_works() {
 }
 
 /// Shared memory for writes that works every second time, and how often it did.
-struct SharingWrites(Client, usize, Rc<Cell<usize>>);
+struct SharingWrites {
+    client: Client,
+    tries: usize,
+    /// Otherwise each does.
+    every_second_works: bool,
+    worked: Rc<Cell<usize>>,
+}
 
 impl Channel for SharingWrites {
     fn call(
@@ -1039,7 +1045,7 @@ impl Channel for SharingWrites {
         message: &mut [u8; 4080],
         len: usize,
     ) -> Result<(u32, usize), HostError> {
-        self.0.call(op, message, len)
+        self.client.call(op, message, len)
     }
 
     fn write_shared(
@@ -1047,13 +1053,13 @@ impl Channel for SharingWrites {
         file: Node,
         offset: u64,
         data: &[u8],
-    ) -> Option<Result<u64, HostError>> {
+    ) -> Option<Result<(u64, usize), HostError>> {
         assert!((16_320..=SHARED_BYTES).contains(&data.len()));
-        self.1 += 1;
-        if !self.1.is_multiple_of(2) {
+        self.tries += 1;
+        if self.every_second_works && !self.tries.is_multiple_of(2) {
             return Some(Err(HostError::Io));
         }
-        let Client(shared, id) = &self.0;
+        let Client(shared, id) = &self.client;
         let mut out = [0; 64];
         // As the server does it.
         let write = |request: &[u8], out: &mut [u8]| {
@@ -1062,9 +1068,14 @@ impl Channel for SharingWrites {
             Ok::<_, HostError>(answer)
         };
         let answer = trees::write_pieces(file, offset, data, &mut out, write);
-        assert_eq!(answer, Ok((TREE_WRITE, 8)));
-        self.2.set(self.2.get() + 1);
-        Some(Ok(u64::from_le_bytes(*out.first_chunk().unwrap())))
+        let Ok((TREE_WRITE_SHARED, 12)) = answer else {
+            assert!(!self.every_second_works);
+            return Some(Err(HostError::Io));
+        };
+        self.worked.set(self.worked.get() + 1);
+        let written = u32::from_le_bytes(out[8..12].try_into().unwrap());
+        let end = u64::from_le_bytes(*out.first_chunk().unwrap());
+        Some(Ok((end, written as usize)))
     }
 }
 
@@ -1074,7 +1085,12 @@ fn large_writes_through_shared_memory_are_the_same() {
     let opened = shared.borrow_mut().0.open_tree(0, b"/linux", 5, false);
     let root = opened.unwrap();
     let times = Rc::new(Cell::new(0));
-    let client = SharingWrites(Client(shared.clone(), 0), 0, times.clone());
+    let client = SharingWrites {
+        client: Client(shared.clone(), 0),
+        tries: 0,
+        every_second_works: true,
+        worked: times.clone(),
+    };
     let mut files = Disk::new(client, root);
     let file = files.create(root, b"big", Kind::File, 0o644).unwrap();
     let mut model = Vec::new();
@@ -1098,6 +1114,96 @@ fn large_writes_through_shared_memory_are_the_same() {
     assert_eq!(files.read_file(file, 0, &mut back), Ok(model.len()));
     assert!(back[..model.len()] == model);
     assert!(times.get() > 20);
+}
+
+/// A program is told of all that it appended, and nothing is there twice, also when the disk gets full in the middle (DOS-354).
+#[test]
+fn a_large_append_that_does_not_fit_is_counted() {
+    let shared = service();
+    let opened = shared.borrow_mut().0.open_tree(0, b"/linux", 5, false);
+    let client = SharingWrites {
+        client: Client(shared.clone(), 0),
+        tries: 0,
+        every_second_works: false,
+        worked: Rc::default(),
+    };
+    let mut files = Disk::new(client, opened.unwrap());
+    let root = files.root();
+    let file = files.create(root, b"log", Kind::File, 0o644).unwrap();
+    let mut model = Vec::new();
+    let mut rng = tfs::dev::sim::SimRng::new(11);
+    let mut short = 0;
+    let error = loop {
+        // Nothing that packs well.
+        let data: Vec<u8> = (0..128 << 10).map(|_| rng.below(256) as u8).collect();
+        match files.append(file, &data) {
+            Ok((len, end)) => {
+                short += usize::from(len < data.len());
+                model.extend_from_slice(&data[..len]);
+                assert_eq!(end, model.len() as u64);
+            }
+            Err(error) => break error,
+        }
+    };
+    assert_eq!(error, HostError::NoSpace);
+    assert!(short > 0);
+    let mut back = std::vec![1; model.len() + (1 << 20)];
+    assert_eq!(files.read_file(file, 0, &mut back), Ok(model.len()));
+    assert!(back[..model.len()] == model);
+}
+
+/// Another program appends between two pieces. Nobody's data is lost.
+#[test]
+fn appends_beside_a_large_one_stay() {
+    let shared = service();
+    let mut files = open(&shared, 0);
+    let root = files.root();
+    let file = files.create(root, b"log", Kind::File, 0o644).unwrap();
+    let data = std::vec![1; 100_000];
+    let mut pieces = 0;
+    let mut out = [0; 64];
+    let write = |request: &[u8], out: &mut [u8]| {
+        let (service, now) = &mut *shared.borrow_mut();
+        let answer = service.handle_tree(0, TREE_WRITE, request, out, *now);
+        let other = [
+            &file.to_le_bytes()[..],
+            &crate::protocol::APPEND.to_le_bytes(),
+            &[2; 100],
+        ]
+        .concat();
+        let appended = service.handle_tree(0, TREE_WRITE, &other, &mut [0; 64], *now);
+        assert_eq!(appended.0, TREE_WRITE);
+        pieces += 1;
+        Ok::<_, HostError>(answer)
+    };
+    let answer = trees::write_pieces(file, crate::protocol::APPEND, &data, &mut out, write);
+    assert_eq!(answer, Ok((TREE_WRITE_SHARED, 12)));
+    assert!(pieces > 1 && out[8..12] == 100_000_u32.to_le_bytes());
+    let mut files = Disk::new(Client(shared.clone(), 0), root);
+    let held = all(&mut files, file);
+    let count = |value: u8| held.iter().filter(|byte| **byte == value).count();
+    assert_eq!((count(1), count(2)), (100_000, pieces * 100));
+}
+
+/// The caller chooses how long its answer may be. One that is too short changes nothing.
+#[test]
+fn a_large_write_without_room_for_the_answer_is_refused() {
+    let shared = service();
+    let mut files = open(&shared, 0);
+    let root = files.root();
+    let file = files.create(root, b"log", Kind::File, 0o644).unwrap();
+    files.append(file, b"before").unwrap();
+    for room in [0, 3, 4, 7, 8, 11] {
+        let write = |request: &[u8], out: &mut [u8]| {
+            let (service, now) = &mut *shared.borrow_mut();
+            Ok::<_, HostError>(service.handle_tree(0, TREE_WRITE, request, out, *now))
+        };
+        let mut out = std::vec![0; room];
+        let data = [1; 20_000];
+        let answer = trees::write_pieces(file, crate::protocol::APPEND, &data, &mut out, write);
+        assert_eq!(answer, Ok((FAILURE, if room < 4 { 0 } else { 4 })));
+    }
+    assert_eq!(all(&mut files, file), b"before");
 }
 
 /// A part's memory, which the test reaches as a program does.
