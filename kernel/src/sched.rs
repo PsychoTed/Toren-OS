@@ -864,7 +864,6 @@ fn spawn_boxed(
     t.fpu = fpu;
     if let Some((p, start)) = process {
         t.group = p.id;
-        t.guarded = p.runs_foreign_code();
         t.process = Some(p);
         t.user_start = Some(start);
     }
@@ -1265,20 +1264,20 @@ fn siblings_apart(cpu: usize) -> u16 {
 }
 
 fn group_of(t: &Thread) -> Group {
-    if t.group == ANYONE || t.guarded || sharing() != Threads::Guard { t.group } else { COMMON }
+    if t.group == ANYONE || t.guarded || sharing() != Threads::Guard {
+        return t.group;
+    }
+    match t.process.as_ref().map_or(0, |p| p.app.load(Ordering::Relaxed)) {
+        0 => COMMON,
+        app => app,
+    }
 }
 
-/// The process with the group `id`, which the current thread belongs to, has a core for itself from now on.
-pub fn guard_process(id: Group) {
-    let others = with(|s, c| {
-        for t in s.slots.iter_mut().flatten().filter(|t| t.group == id) {
-            t.guarded = true;
-        }
-        let me = arch::cpu_index();
-        (0..MAX_CPUS).filter(|&i| i != me && c[i].current != NONE && s.at(c[i].current).group == id).fold(0, |mask, i| mask | 1 << i)
-    });
+/// The app of the current process has its cores for itself from now on.
+pub fn guard_app() {
+    let me = arch::cpu_index();
     // Their cores may have others on them.
-    each(others).for_each(arch::smp::kick);
+    (0..MAX_CPUS).filter(|&i| i != me).for_each(arch::smp::kick);
     yield_now();
 }
 

@@ -320,6 +320,8 @@ pub struct Process {
     /// How many places its threads, and those of every process that is a copy of it or that it is a copy of, have in the scheduler's
     /// table. A Linux app starts its processes as copies, so this is the whole app. Counted by the scheduler.
     pub family: Arc<AtomicI32>,
+    /// The group of the whole app once a part of it runs foreign code, and 0 until then. It has the service that started it too.
+    pub app: Arc<AtomicU64>,
     exit_waiter: AtomicU64,
     /// The process's capabilities (0.5, ADR-0023). Closed when the last
     /// thread ends, not when the last `Arc` goes (the shell may hold one).
@@ -390,7 +392,7 @@ pub fn ending() -> bool {
 
 impl Process {
     /// With one thread, which the caller starts, and no capabilities.
-    fn new(name: &'static str, personality: Personality, space: Arc<AddressSpace>, place: StackPlace, image: core::ops::Range<u64>, family: Arc<AtomicI32>) -> Result<Arc<Process>, SpawnError> {
+    fn new(name: &'static str, personality: Personality, space: Arc<AddressSpace>, place: StackPlace, image: core::ops::Range<u64>, family: Arc<AtomicI32>, app: Arc<AtomicU64>) -> Result<Arc<Process>, SpawnError> {
         let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
         let caps = crate::cap::Table::for_process(id, space.account()).map_err(|_| SpawnError::NoMemory)?;
         crate::mm::try_arc(Process {
@@ -407,6 +409,7 @@ impl Process {
             status: AtomicU64::new(0),
             threads: AtomicU32::new(1),
             family,
+            app,
             exit_waiter: AtomicU64::new(0),
             caps,
             ipc: crate::ipc::Pending::new(),
@@ -439,6 +442,7 @@ impl Process {
 
     /// It has locked itself in and made code since, as what runs a web page does. Then it gets a core for itself
     /// (`cpu::Threads::Guard`). One that only reads what others wrote, such as the decoder of a film, never does.
+    #[allow(dead_code)]
     pub fn runs_foreign_code(&self) -> bool {
         self.makes_code.load(Ordering::Acquire)
     }
@@ -447,7 +451,9 @@ impl Process {
     pub fn about_to_make_code(&self, how: &str) {
         if self.locked_in() && !self.makes_code.swap(true, Ordering::AcqRel) {
             crate::syslog::kernel(format_args!("guard: {} {} makes code ({how})\n", self.id, self.name));
-            crate::sched::guard_process(self.id);
+            if self.app.compare_exchange(0, 1 << 59 | self.id, Ordering::AcqRel, Ordering::Relaxed).is_ok() {
+                crate::sched::guard_app();
+            }
         }
     }
 
@@ -850,7 +856,14 @@ pub fn spawn_filled(
     let place = StackPlace::random();
     let space = when_there_is_memory(account, pages, || fill_space(account, segments, place, fill))?;
     let family = crate::mm::try_arc(AtomicI32::new(0)).map_err(|_| SpawnError::NoMemory)?;
-    let p = Process::new(name, personality, space, place, random_image(segments), family)?;
+    let app = match crate::sched::current_process() {
+        Some(starter) if personality == Personality::Linux => {
+            crate::syslog::kernel(format_args!("guard: {} starts a Linux program {name}\n", starter.name));
+            starter.app.clone()
+        }
+        _ => crate::mm::try_arc(AtomicU64::new(0)).map_err(|_| SpawnError::NoMemory)?,
+    };
+    let p = Process::new(name, personality, space, place, random_image(segments), family, app)?;
     let arg = init(&p)?;
     crate::sched::spawn_user(p.clone(), cpu, name, (entry, place.top, arg), start).map_err(SpawnError::Thread)?;
     Ok(p)
@@ -922,7 +935,7 @@ pub fn copy(original: &Process, name: &'static str, start_at: Start, init: impl 
         MapNewError::Quota => SpawnError::TooLarge,
         MapNewError::BadRange | MapNewError::NoMemory => SpawnError::NoMemory,
     })?;
-    let p = Process::new(name, original.personality, space, original.place, original.image.clone(), original.family.clone())?;
+    let p = Process::new(name, original.personality, space, original.place, original.image.clone(), original.family.clone(), original.app.clone())?;
     // A copy of a confined process is confined the same way, before it runs its first instruction.
     p.given_up.store(original.given_up.load(Ordering::Relaxed), Ordering::Relaxed);
     p.makes_code.store(original.makes_code.load(Ordering::Acquire), Ordering::Release);
