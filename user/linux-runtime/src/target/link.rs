@@ -6,6 +6,7 @@
 //! capability. The service for the programs only knows what is open, held and locked.
 
 use super::host::{Direct, FileService, Folders};
+use super::room::{self, Room};
 use super::{NOT_STARTED, direct};
 use crate::files::Disk;
 use crate::text::label;
@@ -59,6 +60,11 @@ pub const DIRECT: u32 = 9;
 pub const SEND_SOCKET: u32 = 10;
 /// The socket with this number (u64), which the process got from another program. Without a capability if somebody has it already.
 pub const RECEIVE_SOCKET: u32 = 11;
+/// Memory for what does not fit in a message ([`Room`]), as a capability. Without it if there is none for this process, or it has it
+/// already. From then on a long answer is there and not in the messages, if it fits.
+pub const ROOM: u32 = 12;
+/// As [`LAST`], but the whole request is in that memory. The payload is how long it is (u32).
+pub const THERE: u32 = 13;
 
 /// In a process's notification: there may be something for a thread that waits.
 pub const CHANGED: u64 = 1;
@@ -117,6 +123,10 @@ pub struct Link {
     first: bool,
     /// For each request and its answer. Cleared after use as far as it was written, like the heap.
     buffer: Box<[u8; MAX_MESSAGE]>,
+    /// For long requests and answers, from the first one on.
+    room: Option<Room>,
+    /// It has asked for that.
+    asked: bool,
 }
 
 fn gone() -> ! {
@@ -221,6 +231,22 @@ impl Link {
         }
     }
 
+    /// The memory for something that does not fit in a message.
+    fn room(&mut self) -> Option<&mut Room> {
+        if !self.asked {
+            self.asked = true;
+            let mut memory = None;
+            self.ask(ROOM, &[], None, |_, caps| {
+                memory = caps.next().map(OwnedHandle::from_received);
+            });
+            if let Some(memory) = memory {
+                // The service puts answers there from now on.
+                self.room = Some(Room::from_service(memory).unwrap_or_else(|| gone()));
+            }
+        }
+        self.room.as_mut()
+    }
+
     fn lost(&mut self, process: u32) {
         self.ask(LOST, &[&process.to_le_bytes()], None, |_, _| ());
     }
@@ -228,18 +254,32 @@ impl Link {
 
 impl Channel for Link {
     fn call(&mut self, request: &[u8], answer: &mut Vec<u8>) {
-        let mut rest = request;
-        while let Some((piece, more)) = rest.split_at_checked(PIECE).filter(|(_, m)| !m.is_empty())
-        {
-            self.ask(MORE, &[piece], None, |_, _| ());
-            rest = more;
-        }
         let mut len = 0;
-        self.ask(LAST, &[rest], None, |payload, _| {
+        let mut first = |payload: &[u8], _: &mut dyn Iterator<Item = Handle>| {
             let (total, first) = number(payload).unwrap_or_else(|| gone());
             len = total as usize;
             answer.extend_from_slice(first);
-        });
+        };
+        if request.len() > PIECE && self.room().is_some_and(|room| room.put(request)) {
+            let len = request.len() as u32;
+            self.ask(THERE, &[&len.to_le_bytes()], None, &mut first);
+        } else {
+            let mut rest = request;
+            while let Some((piece, more)) =
+                rest.split_at_checked(PIECE).filter(|(_, m)| !m.is_empty())
+            {
+                self.ask(MORE, &[piece], None, |_, _| ());
+                rest = more;
+            }
+            self.ask(LAST, &[rest], None, &mut first);
+        }
+        if answer.is_empty()
+            && (1..=room::LEN).contains(&len)
+            && let Some(room) = &self.room
+        {
+            room.take(len, answer).unwrap_or_else(|| gone());
+        }
+        let is_long = answer.len() < len;
         while answer.len() < len {
             let before = answer.len();
             self.ask(REST, &[], None, |payload, _| {
@@ -248,6 +288,10 @@ impl Channel for Link {
             if answer.len() == before {
                 gone();
             }
+        }
+        if is_long {
+            // The next one does not come in pieces.
+            self.room();
         }
     }
 
@@ -283,6 +327,8 @@ impl Shared {
             service: Endpoint(service),
             first: true,
             buffer: Box::new([0; MAX_MESSAGE]),
+            room: None,
+            asked: false,
         };
         Shared {
             member: Member::new(link, pid),
@@ -301,6 +347,8 @@ impl Shared {
             service: Endpoint(service),
             first: false,
             buffer: Box::new([0; MAX_MESSAGE]),
+            room: None,
+            asked: false,
         };
         // What the last one shared with others is not here. Its handles mean something else now, and are not closed.
         self.member = Member::new(link, pid);

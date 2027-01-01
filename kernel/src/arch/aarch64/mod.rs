@@ -491,6 +491,7 @@ pub fn security() -> Security {
         barrier: false,
         branches: crate::arch::KernelBranches::Unknown,
         buffers: crate::arch::Buffers::Unknown,
+        divider: crate::arch::Divider::Unknown,
         hw_random: rng::present(),
         mem_encryption: None,
     }
