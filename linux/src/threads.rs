@@ -80,6 +80,8 @@ pub struct Call {
     /// Bytes that it has transferred, and how many of them the repeated call still has to pass over.
     pub done: u64,
     pub skip: u64,
+    /// The part of a file that is only for it, if it has one.
+    pub taken: Option<Taken>,
     /// It has set the signal mask that is only for the wait.
     pub masked: bool,
     /// Signals that it waits for although they are blocked.
@@ -106,6 +108,15 @@ pub struct Call {
     pub named: Option<bool>,
     /// What it waits for another program to do.
     pub errand: Option<ErrandId>,
+}
+
+/// What [`Files::take_position`](crate::Files::take_position) gave a call.
+#[derive(Clone, Copy, Debug)]
+pub struct Taken {
+    pub open: OpenFile,
+    /// Where its first byte goes, or comes from.
+    pub start: u64,
+    pub end: u64,
 }
 
 /// A place in the queue of those that wait for a `futex`.
