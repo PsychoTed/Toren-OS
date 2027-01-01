@@ -77,7 +77,7 @@ mod target {
         FLAG_TABLE_WRITES, FLUSH, INFO, INFO_BYTES, INFO_MOST, MODEL, NAME, PROOF, PROOF_BYTES,
         READ, SLOT_SCRATCH, WINDOW_BYTES, WINDOW_PAGES, WRITE,
     };
-    use crate::protocol::ERR_IO;
+    use crate::protocol::{ERR_IO, ERR_UNREADABLE};
     use crate::serve::{Boot, Mode, Others};
     use core::fmt::{self, Write};
     use libtoren::startup::Startup;
@@ -266,7 +266,7 @@ mod target {
             Ok(remote)
         }
 
-        /// One transfer, failing the disk closed on any error.
+        /// One transfer. Any error but sectors that cannot be read fails the disk closed.
         fn transfer(
             &mut self,
             op: u32,
@@ -292,8 +292,9 @@ mod target {
             payload[12..16].copy_from_slice(&slot.to_le_bytes());
             payload[16..20].copy_from_slice(&offset.to_le_bytes());
             call(endpoint, op, &payload, None, &mut []).map_err(|code| {
-                self.failed = true;
+                self.failed = code != ERR_UNREADABLE;
                 match code {
+                    ERR_UNREADABLE => "the disk cannot read some sectors",
                     ERR_IO => "the disk driver reports a device error",
                     _ => "the disk driver refused a request",
                 }
@@ -355,6 +356,9 @@ mod target {
                 self.failed = true;
             }
             result
+        }
+        fn goes_on(&self) -> bool {
+            !self.failed
         }
         fn read(
             &mut self,

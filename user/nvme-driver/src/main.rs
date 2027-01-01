@@ -198,6 +198,8 @@ mod target {
         interrupts: u64,
         /// The last command completed before its interrupt was seen.
         owed: bool,
+        /// The last request was a read, and the disk could not read all of it.
+        unreadable: bool,
         /// `LATE_IRQ_NS` in the self-test, which counts every interrupt; 0
         /// otherwise (see the AHCI driver).
         late_irq_ns: u64,
@@ -290,7 +292,8 @@ mod target {
         }
 
         /// Wait for the next command to be completed, and take its completion. After an error the controller gets no more
-        /// commands: others can still be under way, and use the buffer.
+        /// commands: others can still be under way, and use the buffer. Blocks that cannot be read or written are only the status of the
+        /// completion.
         fn completed(&mut self, io: bool, timeout_ns: u64) -> Result<l::Completion, &'static str> {
             let deadline = now()? + timeout_ns;
             let mut interrupted = false;
@@ -362,12 +365,15 @@ mod target {
                 return Err("completion does not match the command");
             }
             if entry.status != 0 {
-                self.failed |= io;
+                let answer = entry.status >> 8 == l::MEDIA_ERROR;
+                self.failed |= io && !answer;
                 report(format_args!(
                     "nvme: command {} on queue {queue_id} failed: status {:#x}\n",
                     entry.id, entry.status
                 ));
-                return Err("controller reported an error");
+                if !io || !answer {
+                    return Err("controller reported an error");
+                }
             }
             Ok(entry)
         }
@@ -414,7 +420,8 @@ mod target {
             let most = self.command_sectors();
             if count <= most {
                 let command = self.piece(write, sector, 0, count, 0)?;
-                return self.submit(true, command).map(|_| ());
+                let status = self.submit(true, command)?.status;
+                return self.media(status != 0);
             }
             let start = now()?;
             libtoren::hwlog::refresh(start);
@@ -422,8 +429,10 @@ mod target {
             // The number of the command that has each PRP list, while it is under way.
             let mut lists = [None; l::COMMANDS as usize];
             let mut posted = 0;
+            let mut bad = false;
             loop {
                 while posted < count
+                    && !bad
                     && let Some(list) = lists.iter().position(Option::is_none)
                 {
                     let part = (count - posted).min(most);
@@ -440,6 +449,8 @@ mod target {
                     return Err("completion does not match a command");
                 };
                 *done = None;
+                // The others under way still use the buffer.
+                bad |= entry.status != 0;
             }
             // One interrupt can be for several of them, so nothing is known to be owed. One that comes later only
             // makes the next wait look once more.
@@ -448,7 +459,17 @@ mod target {
             if hwlog::is_on() && us >= SLOW_US {
                 hwlog!("I/O of {count} blocks took {us} us");
             }
-            Ok(())
+            self.media(bad)
+        }
+
+        /// No command is under way, and the disk could not read or write some of the blocks if `bad`.
+        fn media(&mut self, bad: bool) -> Result<(), &'static str> {
+            self.unreadable = bad;
+            if bad {
+                Err("the disk reported bad blocks")
+            } else {
+                Ok(())
+            }
         }
 
         /// The command that moves `count` blocks between `sector` and the block `at` of the bounce buffer, with its PRP list.
@@ -520,8 +541,8 @@ mod target {
             if self.read_only {
                 return Err("device is read-only");
             }
-            self.submit(true, l::flush(0, self.namespace_id))
-                .map(|_| ())
+            let status = self.submit(true, l::flush(0, self.namespace_id))?.status;
+            self.media(status != 0)
         }
 
         /// Disable the controller: deletes the queues and stops all DMA. A
@@ -627,6 +648,10 @@ mod target {
                 return Ok(());
             }
             self.flush_cache()
+        }
+
+        fn goes_on(&mut self) -> bool {
+            core::mem::take(&mut self.unreadable) && !self.failed
         }
 
         fn fail(&self) {
@@ -845,6 +870,7 @@ mod target {
             requests: 0,
             interrupts: 0,
             owed: false,
+            unreadable: false,
             late_irq_ns: if mode == Mode::Selftest {
                 LATE_IRQ_NS
             } else {

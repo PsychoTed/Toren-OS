@@ -64,6 +64,7 @@ pub fn windows() -> Disk {
         .into(),
         free: [mib(41 * G, end)].into(),
         whole: mib(1, end),
+        swap: 0,
     }
 }
 

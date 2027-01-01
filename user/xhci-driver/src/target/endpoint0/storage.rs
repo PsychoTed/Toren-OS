@@ -268,6 +268,8 @@ pub(in crate::target) struct UsbDisk<B> {
     model_len: usize,
     /// The device may still use the buffers, so nothing more is sent to it.
     failed: bool,
+    /// The last read failed because the disk cannot read some of the blocks.
+    unreadable: bool,
 }
 
 /// The address of `offset` in the DMA window, for a range that this process mapped.
@@ -306,6 +308,7 @@ impl<B: Bus> UsbDisk<B> {
             model: [0; 40],
             model_len: 0,
             failed: false,
+            unreadable: false,
         };
         let mut inquiry = [0u8; bot::INQUIRY_SIZE];
         if disk.command(&bot::inquiry())? == Status::Passed(0) {
@@ -532,11 +535,14 @@ impl<B: Bus> UsbDisk<B> {
     fn read_write(&mut self, write: bool, lba: u64, count: u32) -> Result<(), &'static str> {
         let cmd = bot::read_write(write, lba, count, self.block_size).ok_or("request too long")?;
         for _ in 0..2 {
+            // Only what the last try said counts.
+            self.unreadable = false;
             if self.command(&cmd)? == Status::Passed(0) {
                 return Ok(());
             }
-            if self.sense()?.0 == bot::DATA_PROTECT {
-                return Err("USB storage is write-protected");
+            match self.sense()?.0 {
+                bot::DATA_PROTECT => return Err("USB storage is write-protected"),
+                key => self.unreadable = !write && key == bot::MEDIUM_ERROR,
             }
         }
         Err(if write {
@@ -637,6 +643,10 @@ impl<B: Bus> crate::serve::Disk for UsbDisk<B> {
             self.sense()?;
         }
         Ok(())
+    }
+
+    fn goes_on(&mut self) -> bool {
+        core::mem::take(&mut self.unreadable) && !self.failed
     }
 
     fn fail(&self) {}

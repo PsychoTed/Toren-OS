@@ -223,6 +223,7 @@ impl Plan {
         for (area, format, name) in &self.created {
             let usage = match format {
                 Format::Linux => Use::Linux,
+                Format::Swap => Use::Swap,
                 _ => Use::Data,
             };
             items.push(new(*area, name, usage, Fate::Created(*format)));
@@ -318,6 +319,11 @@ impl Plan {
         items.any(|item| item.part.is_none() && item.area == space)
     }
 
+    /// A swap partition can be made: the disk has none, and none is planned.
+    pub fn may_swap(&self) -> bool {
+        self.disk.swap > 0 && !self.created.iter().any(|new| new.1 == Format::Swap)
+    }
+
     fn may_change(&self) -> Result<(), Refused> {
         if !self.editable() {
             Err(Refused::Table)
@@ -337,7 +343,7 @@ impl Plan {
         name: &str,
     ) -> Result<Range, Refused> {
         self.may_change()?;
-        if !self.is_free(space) {
+        if !self.is_free(space) || format == Format::Swap && !self.may_swap() {
             return Err(Refused::Item);
         }
         let area = self.cut(space, bytes, DATA_MIN)?;
@@ -379,6 +385,9 @@ impl Plan {
 
     /// A new file system in a partition for ordinary files.
     pub fn format(&mut self, area: Range, format: Format, name: &str) -> Result<(), Refused> {
+        if format == Format::Swap {
+            return Err(Refused::Item);
+        }
         if let Some(new) = self.created.iter_mut().find(|new| new.0 == area) {
             (new.1, new.2) = (format, name.into());
             return Ok(());

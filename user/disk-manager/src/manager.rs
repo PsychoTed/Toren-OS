@@ -2,6 +2,7 @@
 
 use crate::blockproto::{TABLE_GPT, TABLE_NONE};
 use crate::disk_changes::{self, Size, Way};
+use crate::gpt;
 use crate::lock::Lock;
 use alloc::format;
 use alloc::string::String;
@@ -16,7 +17,7 @@ use libtoren::{
 use toren_ask::disk as line;
 use toren_ask::{CODE, Line, Question, Subject, Verdict};
 use toren_setup::{
-    ASKED_MAX, Change, Computer, Disk, Format, Order, Phase, Refusal, Request, Room, State,
+    ASKED_MAX, Change, Computer, Disk, Format, Order, Phase, Refusal, Request, Room, State, Use,
 };
 
 libtoren::entry!(run);
@@ -51,6 +52,8 @@ static VIEW_ENDPOINT: AtomicU32 = AtomicU32::new(0);
 static WAKE: AtomicU32 = AtomicU32::new(0);
 /// The disks are on USB.
 static USB: AtomicU32 = AtomicU32::new(0);
+/// How much memory the computer has.
+static MEMORY_MIB: AtomicU32 = AtomicU32::new(0);
 static WAYS: Lock<Vec<Way>> = Lock::new(Vec::new());
 
 /// What there is to do, and how far it is. One lock for both, so that no thread ever sees one without the other.
@@ -124,14 +127,13 @@ fn run(start: Startup<'_>) -> u32 {
     }
     WINDOW_ENDPOINT.store(window.raw(), Ordering::Release);
     VIEW_ENDPOINT.store(view.raw(), Ordering::Release);
-    USB.store(
-        start
-            .args()
-            .split(' ')
-            .any(|word| word == "disk=usb")
-            .into(),
-        Ordering::Release,
-    );
+    for word in start.args().split(' ') {
+        match word.split_once('=') {
+            Some(("disk", "usb")) => USB.store(1, Ordering::Release),
+            Some(("memory-mib", n)) => MEMORY_MIB.store(n.parse().unwrap_or(0), Ordering::Release),
+            _ => {}
+        }
+    }
     let ways = DISKS.iter().map_while(|(block, key)| {
         let (block, key) = (start.capability(block)?, start.capability(key));
         Some(Way { block, key })
@@ -277,7 +279,7 @@ fn way(which: u8) -> Option<Way> {
 }
 
 fn look(block: Handle) -> Option<Disk> {
-    disk_changes::look(block, |disk| {
+    let mut disk = disk_changes::look(block, |disk| {
         Some(match disk.table {
             _ if disk.partitions == 0 => Room::Empty,
             TABLE_NONE => Room::Empty,
@@ -285,7 +287,18 @@ fn look(block: Handle) -> Option<Disk> {
             TABLE_GPT => Room::Damaged,
             _ => Room::NoTable,
         })
-    })
+    })?;
+    // As the installer does it: not on what can be pulled out, or on a memory card, which wears out.
+    let can = disk.editable
+        && USB.load(Ordering::Acquire) == 0
+        && disk.driver != "sdhci"
+        && disk.parts.iter().any(|part| part.runs)
+        && !disk.parts.iter().any(|part| part.usage == Use::Swap);
+    if can {
+        let memory = u64::from(MEMORY_MIB.load(Ordering::Acquire)) << 20;
+        disk.swap = (gpt::swap_bytes(memory, u64::MAX) >> 20) as u32;
+    }
+    Some(disk)
 }
 
 /// Puts the order before the person, if it can be carried out.
@@ -305,6 +318,10 @@ fn ask(order: Order) -> Result<(), Refusal> {
     let shown = look(way.block).ok_or(Refusal::Disk)?;
     if shown.table != order.table || shown.sectors != order.sectors {
         return Err(Refusal::Changed);
+    }
+    // On USB or a memory card: the partition server does not know of that.
+    if shown.swap == 0 && order.changes.iter().any(disk_changes::is_swap) {
+        return Err(Refusal::Order);
     }
     let lines = lines(&shown, &order).ok_or(Refusal::Order)?;
     let mut random = [0u8; 4 + CODE];
@@ -338,6 +355,7 @@ fn lines(disk: &Disk, order: &Order) -> Option<Vec<Line>> {
         Format::Fat32 => ", FAT32",
         Format::Windows => ", Windows",
         Format::Linux => ", Linux",
+        Format::Swap => ", Toren swap",
     };
     let part = |number| {
         let part = disk.parts.iter().find(|part| part.number == number)?;

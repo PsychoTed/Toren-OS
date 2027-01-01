@@ -20,12 +20,14 @@ system"), on disk images: one that Toren runs from, one laid out as Windows leav
 7. The disk is changed by somebody else, or is pulled out, between the plan and the code: nothing is written.
 8. The program that writes dies between two changes. The table is whole, no partition server has kept the key, and the
    window can be opened again and change a disk.
+`swap`
+9. Toren without a swap partition gets one from the free space on its disk, and uses it at once. Then no second one is offered.
 `desktop`, only by name, with an ISO that has gui-control-server/test-trace:
-9. The desktop dies while a question is open. Nothing is written, and the next desktop can ask again.
+10. The desktop dies while a question is open. Nothing is written, and the next desktop can ask again.
 
 Needs an ISO with the test features that .github/workflows/apps.yml builds.
 
-Usage: check-disks.py ISO [--pictures FOLDER] [changes|repair|trouble|desktop ...]
+Usage: check-disks.py ISO [--pictures FOLDER] [changes|repair|trouble|swap|desktop ...]
 """
 import argparse
 import importlib.util
@@ -396,6 +398,59 @@ def trouble(iso, out, pictures):
         print("ok: an emptied disk gets a partition", flush=True)
 
 
+def swap(iso, out, pictures):
+    disks = Disks(out)
+    # Without the partition, but with 2 GiB after Toren's.
+    with open(disks.own, "r+b") as file:
+        file.truncate(2 << 30)
+    gpt_disk.sgdisk("-d", "4", "-e", str(disks.own))
+    disks.outside = gpt_disk.outside_sha(disks.own, 3)
+    with Window(iso, devices=disks.options()) as pc:
+        pc.pictures = pictures
+        pc.open_disks()
+        pc.guard(b"at the start")
+        pc.wait_serial(b"no swap partition", 30)
+        pc.press(MODEL, "ListItem")
+        pc.press("Free", "ListItem")
+        pc.press("New partition")
+        if any(n.name == "For Toren’s memory" for n in pc.says("For Linux")):
+            raise SystemExit("FAIL a swap partition is offered on a disk that Toren does not run from")
+        pc.press("virtio-blk", "ListItem")
+        pc.press("Free", "ListItem")
+        pc.press("New partition")
+        pc.write("1")
+        pc.press("For Toren’s memory")
+        pc.keep("disks-6-swap")
+        pc.press("OK")
+        pc.press("Next")
+        ask(pc)
+        if b"can use the swap partition" in pc.text() or gpt_disk.outside_sha(disks.own, 3) != disks.outside:
+            raise SystemExit("FAIL Toren had the swap partition before it was allowed")
+        lines = allowed(pc, [WHICH, NEW])
+        if lines[1] != f"{NEW} 1.0 GiB, Toren swap":
+            raise SystemExit(f"FAIL the view shows {lines}")
+        pc.says("The disk is changed", 60)
+        pc.wait_serial(b"swap-service: programs can use the swap partition", 30)
+        pc.guard(b"after a change")
+        pc.press("To the disks")
+        pc.press("virtio-blk", "ListItem")
+        pc.says("Toren’s extra memory")
+        pc.press("Free", "ListItem")
+        pc.press("New partition")
+        if any(n.name == "For Toren’s memory" for n in pc.says("For Linux")):
+            raise SystemExit("FAIL a second swap partition is offered")
+    first, last, kind = gpt_disk.partition(disks.own, 4)
+    text = subprocess.run(["sgdisk", "-v", disks.own], capture_output=True, text=True).stdout
+    if "No problems found" not in text or kind != gpt_disk.SWAP or last + 1 - first != 1 << 21:
+        raise SystemExit(f"FAIL the swap partition is {first}..{last}, {kind}: {text}")
+    if first != gpt_disk.partition(disks.own, 3)[1] + 1:
+        raise SystemExit("FAIL the swap partition does not lie after Toren's")
+    for disk, before in disks.before.items():
+        if not beside.same(disk, before):
+            raise SystemExit(f"FAIL {disk.name} changed")
+    print("ok: an installed Toren gets a swap partition, and uses it at once", flush=True)
+
+
 def desktop(iso, out, pictures):
     disks = Disks(out)
     with Window(iso, devices=disks.options()) as pc:
@@ -418,7 +473,7 @@ def desktop(iso, out, pictures):
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("iso")
-    parser.add_argument("parts", nargs="*", default=["changes", "repair", "trouble"])
+    parser.add_argument("parts", nargs="*", default=["changes", "repair", "trouble", "swap"])
     parser.add_argument("--pictures", type=Path)
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="check-disks-") as folder:
@@ -435,7 +490,7 @@ def main():
             elif part == "repair":
                 repair(args.iso, place(part), args.pictures, broken)
             else:
-                {"trouble": trouble, "desktop": desktop}[part](args.iso, place(part), args.pictures)
+                {"trouble": trouble, "swap": swap, "desktop": desktop}[part](args.iso, place(part), args.pictures)
 
 
 if __name__ == "__main__":

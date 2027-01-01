@@ -340,7 +340,8 @@ pub(in crate::target) fn service(
             continue;
         };
         if busy {
-            if let Some(at) = state.next_deadline(now) {
+            // The end of what the controller is busy with wakes the caller too, so there is no hurry for what is late already.
+            if let Some(at) = state.next_deadline(now).filter(|&at| at > now) {
                 *wake = (*wake).min(at);
             }
             continue;
