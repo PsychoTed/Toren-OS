@@ -836,9 +836,15 @@ pub fn stats() -> (u64, u64) {
 
 // ---- 0.4: fryst kärnhalva och användarhalvor per process ----
 
+/// Devices mapped by `map_phys` may be below this. Firmware puts what does not fit below 4 GiB above the RAM, as high as 1 TiB on
+/// some AMD computers. Each 512 GiB takes one page.
+pub fn device_limit() -> u64 {
+    cpu::physical_limit().min(4 << 40)
+}
+
 /// Reserve the kernel's heap, stack and direct-map PML4 entries before
-/// processes copy the kernel half. The direct map covers RAM and the first
-/// 4 GiB, where devices and ACPI tables mapped by `map_phys` may reside.
+/// processes copy the kernel half. The direct map covers RAM and the devices,
+/// wherever in an entry it begins.
 pub fn freeze_kernel_half() {
     use crate::mm::{SLOT_HEAP, SLOT_STACKS, slot_base};
     let _g = LOCK.lock();
@@ -851,8 +857,9 @@ pub fn freeze_kernel_half() {
     for slot in [SLOT_HEAP, SLOT_STACKS] {
         ensure(slot_base(slot));
     }
-    let ram_end = crate::mm::frame::max_phys().max(EARLY_PHYS_LIMIT);
-    let (first, last) = (mm::hhdm_offset(), mm::hhdm_offset() + ram_end - 1);
+    let end = crate::mm::frame::max_phys().max(device_limit());
+    let end = (mm::hhdm_offset() + end).min(slot_base(SLOT_HEAP));
+    let (first, last) = (mm::hhdm_offset(), end - 1);
     for slot in index(first, 3)..=index(last, 3) {
         ensure(slot_base(slot as u64));
     }
