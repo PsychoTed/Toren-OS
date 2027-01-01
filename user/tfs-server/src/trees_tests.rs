@@ -3685,3 +3685,76 @@ fn a_failed_change_is_not_kept() {
     let root = many.told[0].root();
     assert_eq!(many.told[0].lookup(root, b"a").unwrap().1.size, 4);
 }
+
+fn make_folder(shared: &Shared, path: &[u8]) {
+    let service = &mut shared.borrow_mut().0;
+    let done = service.handle(Access::General, MKDIR, path, &mut [0; 8], 6);
+    assert_eq!(done, (MKDIR, 0));
+}
+
+#[test]
+fn an_app_finds_what_it_read_the_last_time() {
+    let shared = service();
+    let mut files = open(&shared, 0);
+    let root = files.root();
+    let data = vec![7; 2 * MAPPED_BYTES];
+    let file = files.create(root, b"f", Kind::File, 0o644).unwrap();
+    files.write_file(file, 0, &data).unwrap();
+    for app in [b"/linux/one", b"/linux/two"] {
+        make_folder(&shared, app);
+    }
+    let start = |id, app: &[u8], to_read: u8| {
+        let app = &[b"/linux/", app].concat()[..];
+        let request = [&[app.len() as u8][..], app, &[to_read], b"/linux"].concat();
+        shared.borrow_mut().0.open_app_tree(id, &request, 5)
+    };
+    let close = |id| shared.borrow_mut().0.close_tree(id);
+    let seen = Seen::default();
+    let look = |id, name: &[u8]| {
+        let (op, _) = request(&shared, id, TREE_LOOKUP, &[&root.to_le_bytes(), name]);
+        assert_eq!(op, TREE_LOOKUP);
+        let (op, _) = request(&shared, id, TREE_HOLD, &[&file.to_le_bytes()]);
+        assert_eq!(op, TREE_HOLD);
+        seen.pages(&shared, id, file, 0, 9).unwrap().1
+    };
+    assert_eq!(start(1, b"one", 1), Ok(root));
+    assert!(look(1, b"f"));
+    // Two trees of one app, also one that it may change.
+    assert_eq!(start(2, b"one", 0), Ok(root));
+    assert!(!look(2, b"f"));
+    close(1);
+    close(2);
+    assert_eq!(seen.kept(), 1);
+    // Another app, and a tree of nobody's, see nothing of it, and read for themselves.
+    assert_eq!(start(1, b"two", 1), Ok(root));
+    assert!(look(1, b"f"));
+    assert!(look(0, b"f"));
+    assert_eq!(seen.kept(), 3);
+    close(0);
+    assert_eq!(seen.kept(), 2);
+    assert_eq!(start(3, b"one", 1), Ok(root));
+    assert!(!look(3, b"f"));
+    close(3);
+    // It does not get what the file held before.
+    let mut files = open(&shared, 0);
+    assert_eq!(files.lookup(root, b"f").map(|found| found.0), Ok(file));
+    files.write_file(file, 0, b"new").unwrap();
+    assert_eq!(seen.kept(), 0);
+    // An app that is removed takes its number with it: another one with that folder is another app.
+    close(1);
+    assert_eq!(start(1, b"one", 1), Ok(root));
+    assert!(look(1, b"f") && !look(1, b"f"));
+    close(1);
+    files.remove(root, b"one").unwrap();
+    assert_eq!(start(1, b"one", 1), Err(ERR_NOT_FOUND));
+    make_folder(&shared, b"/linux/one");
+    assert_eq!(start(1, b"one", 1), Ok(root));
+    assert!(look(1, b"f"));
+    for request in [&b""[..], b"\x05/one", b"\x06/linux\x02/linux"] {
+        let opened = shared.borrow_mut().0.open_app_tree(5, request, 5);
+        assert_eq!(opened, Err(ERR_MALFORMED));
+    }
+    let protected = b"\x07/config\x01/linux";
+    let opened = shared.borrow_mut().0.open_app_tree(5, protected, 5);
+    assert_eq!(opened, Err(ERR_DENIED));
+}
