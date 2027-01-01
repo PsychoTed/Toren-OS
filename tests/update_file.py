@@ -21,6 +21,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))  # `python3 -I` leaves it out
 import gpt_disk  # noqa: E402
+from install_by_hand import text_first  # noqa: E402
 
 PASSPHRASE = b"only for this test run\n"
 KEYS = {" ": "spc", "/": "slash", ".": "dot"}
@@ -53,6 +54,7 @@ class Files:
         for image, its_updater in ((self.first, updater), (self.system, next_programs["updater"])):
             shutil.copy("build/system.img", image)
             self.put(image, "updater", its_updater)
+            text_first(image)
         for name, program in next_programs.items():
             self.put(self.system, name, program)
         whole = self.signed("whole", self.system, "0.99.0")

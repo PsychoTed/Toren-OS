@@ -85,6 +85,10 @@ category had a heading of its own, and installed programs had a group of their o
   beside the app's data (`/user/apps/<id>/group`, `/user/apps/linux/<id>/group`, `/user/apps/windows/<program>/group`),
   where the app itself does not reach. The worker for installed apps reads and writes it, and `tfs-server` lets it do no more than
   that. All programs on one `C:` move together.
+- The same question pins a program to the dock, and a right click on an entry there has a menu of its own. Toren's own apps are
+  in the setting `desktop.dock.pins`. That setting has no room for the ids of installed programs: those are in the file
+  `/user/apps/.dock`, a line each in their order, where no app reaches. It gives no rights. A
+  program that is removed keeps its line, and has its place again if it comes back.
 - Since a stranger's program now stands beside Toren's own, one with the same name as one of them shows as "Name (Linux)" or
   "Name (Windows)". Another name that only looks alike is not caught; the picture and the name come from the app.
 

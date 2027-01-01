@@ -2,6 +2,7 @@
 //! The app: which folder is open, what is selected, and what happens on each
 //! message. `view.rs` draws it.
 
+use crate::desk;
 use crate::format::{self, Column, Thrown, in_system, leaf, parent};
 use crate::icons::Icon;
 use crate::ids;
@@ -10,10 +11,11 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::time::Duration;
+use toren_gui::Size;
 use toren_gui::app::{
     Activity, App, Element, EntryKind, FileError, Header, Home, HomeEntry, Key, KeyEvent,
     Modifiers, MsgId, Named, PickError, SystemLock, SystemSaved, Task, Text, Timer, WindowSpec,
-    every,
+    after, every,
 };
 use toren_gui_proto::installed::is_windows_program;
 
@@ -57,8 +59,9 @@ const fn folder(id: &'static str, label: MsgId, icon: Icon, folder: &'static [u8
 
 /// The sidebar. The folders' names on the disk are the same in every language
 /// (ADR-0038). Network waits for the network stack.
-pub const PLACES: [Place; 10] = [
+pub const PLACES: [Place; 11] = [
     folder("home", ids::PLACE_HOME, Icon::Home, b""),
+    folder("desktop", ids::PLACE_DESKTOP, Icon::Desktop, desk::FOLDER),
     folder(
         "documents",
         ids::PLACE_DOCUMENTS,
@@ -96,6 +99,9 @@ const MAX_NAME: usize = 255;
 const HISTORY: usize = 64;
 /// How often the next step of a long copy or removal runs.
 const STEP: Duration = Duration::from_millis(1);
+/// How often the desktop looks whether another program has put something there, and how long it shows an answer.
+const WATCH: Duration = Duration::from_secs(3);
+const NOTICE: Duration = Duration::from_secs(6);
 
 #[derive(Clone, Debug)]
 pub enum Msg {
@@ -122,9 +128,18 @@ pub enum Msg {
     Select(usize),
     /// An arrow key while a button has the keyboard: go to the entries.
     Entries,
+    /// Nothing is selected.
+    Unselect,
+    /// This window is the desktop itself, and has this room.
+    Desktop(Size),
+    /// The desktop's folder in a window.
+    ShowInFiles,
+    /// The desktop has shown the answer long enough.
+    NoticeOver,
     Open(usize),
     Sort(Column),
     NewFolder,
+    NewDocument,
     Rename,
     Type(char),
     Erase,
@@ -171,12 +186,21 @@ pub enum Access {
     Unavailable,
 }
 
+/// What gets the name that is typed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Naming {
+    NewFolder,
+    /// An empty text document.
+    NewDocument,
+    /// This entry.
+    Old(Vec<u8>),
+}
+
 /// What the strip below the list asks.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Ask {
     Name {
-        /// The entry to rename; `None` for a new folder.
-        old: Option<Vec<u8>>,
+        what: Naming,
         text: String,
     },
     Remove {
@@ -247,6 +271,8 @@ pub struct Files {
     pub forward: Vec<Vec<u8>>,
     /// The place the user chose in the Apps menu was shown.
     started: bool,
+    /// The window is the desktop itself, and this large. It stays in its folder.
+    pub desktop: Option<Size>,
 }
 
 impl Default for Files {
@@ -275,6 +301,7 @@ impl Default for Files {
             back: Vec::new(),
             forward: Vec::new(),
             started: false,
+            desktop: None,
         }
     }
 }
@@ -585,6 +612,14 @@ impl Files {
                 self.read_changes();
                 Task::None
             }
+            Err(FileError::NotFound) if self.desktop.is_some() && !self.at_top() => {
+                // It comes back with the next thing that is put there.
+                self.entries.clear();
+                self.selected = None;
+                let home = self.home.as_ref();
+                let made = home.map_or(Ok(()), |home| home.make_folder(&self.folder));
+                made.map_or_else(|error| self.failed(error), |()| Task::None)
+            }
             // Somebody removed the open folder: show the nearest that is left.
             Err(FileError::NotFound | FileError::WrongKind) if !self.at_top() => {
                 self.folder = parent(&self.folder).to_vec();
@@ -866,28 +901,33 @@ impl Files {
             return Task::None;
         };
         match ask {
-            Ask::Name { old, text } => {
-                let name = text.as_bytes();
-                if old.as_deref() == Some(name) {
+            Ask::Name { what, text } => {
+                let mut name = text.clone().into_bytes();
+                if what == Naming::Old(name.clone()) {
                     return Task::Focus("files");
                 }
-                let to = join(&self.folder, name);
+                // The end says which app opens it.
+                if what == Naming::NewDocument && !name.contains(&b'.') {
+                    name.extend(b".txt");
+                }
+                let to = join(&self.folder, &name);
                 // A path would put it in another folder.
-                let result = match &old {
+                let result = match &what {
                     _ if name.contains(&b'/') => Err(FileError::InvalidName),
-                    Some(old) => home.rename(&join(&self.folder, old), &to),
-                    None => home.make_folder(&to),
+                    Naming::Old(old) => home.rename(&join(&self.folder, old), &to),
+                    Naming::NewFolder => home.make_folder(&to),
+                    Naming::NewDocument => home.make_file(&to),
                 };
                 if let Err(error) = result
                     && error != FileError::Revoked
                 {
                     // Let the user change the name instead of typing it again.
-                    self.ask = Some(Ask::Name { old, text });
+                    self.ask = Some(Ask::Name { what, text });
                     return self.failed(error);
                 }
                 match self.after(result) {
                     Task::None => {
-                        self.select(Some(name));
+                        self.select(Some(&name));
                         Task::Focus("files")
                     }
                     task => task,
@@ -983,6 +1023,7 @@ impl Files {
             return Task::None;
         };
         match entry.kind {
+            EntryKind::Folder if self.desktop.is_some() => self.open_with(index, Task::ShowFolder),
             EntryKind::Folder => {
                 let folder = join(&self.folder, &entry.name);
                 self.go(folder)
@@ -1018,6 +1059,21 @@ impl App for Files {
 
     fn update(&mut self, message: Msg) -> Task {
         match message {
+            Msg::Desktop(size) => self.desktop = Some(size),
+            // The desktop stays where it is.
+            Msg::Place(_) | Msg::Go(_) | Msg::Back | Msg::Forward | Msg::Up
+                if self.desktop.is_some() => {}
+            Msg::ShowInFiles => match String::from_utf8(self.folder.clone()) {
+                Ok(folder) => return Task::ShowFolder(folder),
+                Err(_) => self.not_opened(PickError::Failed),
+            },
+            Msg::NoticeOver if self.ask.is_none() => self.notice = None,
+            Msg::NoticeOver => {}
+            Msg::Unselect => {
+                self.selected = None;
+                self.notice = None;
+                self.ask = None;
+            }
             Msg::Opened(Ok(home)) => {
                 self.access = Access::Open;
                 // An app shows a folder of its own in one of the places.
@@ -1034,11 +1090,17 @@ impl App for Files {
                     };
                 }
                 let mut task = self.go_place(place.unwrap_or(0));
+                // Another window of Files asked for it, by its path.
+                if place == Some(0)
+                    && let Some(folder) = &folder
+                {
+                    task = self.go(folder.clone());
+                }
                 let is_there = |folder: &Vec<u8>| {
                     let is_it = |e: &HomeEntry| e.kind == EntryKind::Folder && e.name == *folder;
                     self.entries.iter().any(is_it)
                 };
-                if let Some(folder) = folder.filter(is_there) {
+                if let Some(folder) = folder.filter(|folder| place != Some(0) && is_there(folder)) {
                     task = self.go(join(&self.folder, &folder));
                 }
                 self.back.clear();
@@ -1164,10 +1226,14 @@ impl App for Files {
                 let selected = self.chosen().map(|e| e.name.clone());
                 self.sort(selected);
             }
-            Msg::NewFolder if self.ready() => {
+            Msg::NewFolder | Msg::NewDocument if self.ready() => {
                 self.notice = None;
+                let what = match message {
+                    Msg::NewDocument => Naming::NewDocument,
+                    _ => Naming::NewFolder,
+                };
                 self.ask = Some(Ask::Name {
-                    old: None,
+                    what,
                     text: String::new(),
                 });
                 return Task::Unfocus;
@@ -1178,7 +1244,7 @@ impl App for Files {
                     // starts empty.
                     let text = String::from_utf8(entry.name.clone()).unwrap_or_default();
                     self.ask = Some(Ask::Name {
-                        old: Some(entry.name.clone()),
+                        what: Naming::Old(entry.name.clone()),
                         text,
                     });
                     self.notice = None;
@@ -1262,6 +1328,7 @@ impl App for Files {
             }
             Msg::Step => return self.step(),
             Msg::NewFolder
+            | Msg::NewDocument
             | Msg::Rename
             | Msg::Remove
             | Msg::RemoveForGood
@@ -1278,6 +1345,7 @@ impl App for Files {
             }
             // A command that cannot be used now.
             Msg::NewFolder
+            | Msg::NewDocument
             | Msg::OpenWith
             | Msg::Start
             | Msg::Rename
@@ -1298,7 +1366,14 @@ impl App for Files {
     }
 
     fn view(&self) -> Element<'_, Msg> {
-        crate::view::view(self)
+        match self.desktop {
+            Some(size) => desk::view(self, size),
+            None => crate::view::view(self),
+        }
+    }
+
+    fn desktop(&self, size: Size) -> Option<Msg> {
+        Some(Msg::Desktop(size))
     }
 
     fn key(&self, event: &KeyEvent) -> Option<Msg> {
@@ -1362,6 +1437,14 @@ impl App for Files {
         }
         if self.lock != SystemLock::Locked {
             timers.push(every("lock", LOOK, Msg::LookAtLock));
+        }
+        if self.desktop.is_some() && self.home.is_some() {
+            if self.job.is_none() && self.ask.is_none() {
+                timers.push(every("watch", WATCH, Msg::Focused));
+            }
+            if self.notice.is_some() && self.ask.is_none() {
+                timers.push(after("notice", NOTICE, Msg::NoticeOver));
+            }
         }
         timers
     }

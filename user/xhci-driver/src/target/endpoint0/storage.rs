@@ -572,6 +572,10 @@ impl<B: Bus> crate::serve::Disk for UsbDisk<B> {
         false
     }
 
+    fn most(&self) -> u64 {
+        DATA_BYTES
+    }
+
     fn model(&self) -> &str {
         self.name()
     }

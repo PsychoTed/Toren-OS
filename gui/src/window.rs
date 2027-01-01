@@ -31,6 +31,8 @@ pub enum WindowState {
     Maximized,
     Fullscreen,
     Tiled,
+    /// The desktop itself, below all windows: see-through where nothing is drawn.
+    Desktop,
 }
 
 /// Window commands are separate from buffer ownership and drawing.

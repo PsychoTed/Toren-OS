@@ -664,6 +664,11 @@ impl Notification {
         self.waiters.lock().wake_all();
     }
 
+    /// Whether any of `bits` waits to be picked up.
+    pub(crate) fn has(&self, bits: u64) -> bool {
+        self.word.load(Ordering::Acquire) & bits != 0
+    }
+
     /// Take and clear the bits, for the kernel itself.
     pub(crate) fn take_bits(&self) -> u64 {
         self.word.swap(0, Ordering::AcqRel)

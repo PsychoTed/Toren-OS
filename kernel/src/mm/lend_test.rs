@@ -256,6 +256,17 @@ pub fn test_for_apps() -> bool {
     c.that("counted", desktop.charged_pages() >= mine + N);
     c.that("zeroed and writable", (0..N).all(|i| word(&desktop, 100 + i) == Some(0) && set(&desktop, 100 + i, i)));
     c.that("its own budget is as it was", matches!(desktop.map_new(at(200), N, MapFlags::RW, tight), Err(MapNewError::Quota)));
+    // A memory object of the same kind.
+    let before = desktop.charged_pages();
+    let trusted = frame::charged().trusted;
+    let object = desktop.create_object_for_apps(N);
+    c.that("an object of theirs", object.as_ref().is_ok_and(|object| (0..N).all(|i| frame::is_for_apps(object.frame(i)))));
+    c.that("not of the reserve", frame::charged().trusted == trusted);
+    c.that("the object is counted", desktop.charged_pages() == before + N && desktop.object_charge().1.load(core::sync::atomic::Ordering::Acquire) == 0);
+    drop(object);
+    c.that("the object is gone", desktop.charged_pages() == before);
+    c.that("too large", matches!(desktop.create_object_for_apps(super::addrspace::most_in_objects() + 1), Err(CreateError::Quota | CreateError::NoMemory)));
+    c.that("no object for an ordinary program", matches!(a.create_object_for_apps(1), Err(CreateError::BadSize)));
     c.that("in the way", desktop.map_for_apps(at(100 + N - 1), 2, tight).is_err() && word(&desktop, 100 + N).is_none());
     c.that("an ordinary program", matches!(a.map_for_apps(at(0), 1, LIMIT), Err(MapNewError::BadRange)));
     c.that("too much at once", matches!(desktop.map_for_apps(at(0), 4097, LIMIT), Err(MapNewError::BadRange)));

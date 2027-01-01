@@ -1,8 +1,9 @@
-# ADR-0081: Long messages between a Linux program and its service go through memory
+# ADR-0083: Long messages between a Linux program and its service go through memory
 
-- Status: Proposal
-- Date: 2027-01-01
-- Refines: [ADR-0063](0063-confining-chromiums-processes.md), [ADR-0069](0069-two-programs-share-memory-for-a-pipe.md)
+- **Status:** Proposal
+- **Type:** Security boundary, performance
+- **Date:** 2027-01-01
+- **Builds on:** [ADR-0063](0063-confining-chromiums-processes.md) (doors), [ADR-0069](0069-two-programs-share-memory-for-a-pipe.md) (pipes in shared memory)
 
 ## Context
 

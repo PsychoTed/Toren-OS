@@ -9,6 +9,9 @@ const STACK_SIZE: u64 = 4 * 4096;
 /// An app is there within milliseconds, but with the installer's window the kernel also copies the installer, which holds
 /// the whole system (over 100 MB): seconds on a slow computer. Only this thread waits.
 const CALL_NS: u64 = 30_000_000_000;
+/// Longer than the pause that the launcher wants.
+const PATIENCE_NS: u64 = 2_000_000_000;
+const ASK_AGAIN_NS: u64 = 50_000_000;
 
 static REQUEST: AtomicU32 = AtomicU32::new(0);
 /// In `REQUEST`, beside the app: it begins without the internet.
@@ -128,7 +131,7 @@ extern "C" fn worker_main(arg: u64) -> ! {
                         Notification(wake).wait(Deadline::At(now.saturating_add(1_500_000_000)));
                 }
             }
-            let result = request(Endpoint(launcher), index);
+            let result = patient_request(Endpoint(launcher), Notification(wake), index);
             #[cfg(feature = "test-trace")]
             let _ = libtoren::debug_write("gui-launcher: worker finished\n");
             let handle = result.as_ref().map_or(0, |app| app.gui.handle().raw());
@@ -160,6 +163,21 @@ extern "C" fn worker_main(arg: u64) -> ! {
         }
     }
     libtoren::thread_exit()
+}
+
+/// The launcher starts one app at a time, with a pause after each. What the user starts just after another one waits for
+/// that.
+fn patient_request(launcher: Endpoint, wake: Notification, index: u32) -> Result<Launched, Error> {
+    let until = clock_get()?.saturating_add(PATIENCE_NS);
+    loop {
+        let result = request(launcher, index);
+        let now = clock_get()?;
+        if !matches!(result, Err(Error::WouldBlock)) || now >= until {
+            return result;
+        }
+        // Nothing wakes it before: there is one request at a time.
+        let _ = wake.wait(Deadline::At(now.saturating_add(ASK_AGAIN_NS)));
+    }
 }
 
 fn request(launcher: Endpoint, request: u32) -> Result<Launched, Error> {

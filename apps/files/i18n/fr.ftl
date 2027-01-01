@@ -10,6 +10,9 @@ refresh = Actualiser
 menu = Menu
 
 new-folder = Nouveau dossier
+new-document = Nouveau document texte
+open = Ouvrir
+show-in-files = Afficher dans Fichiers
 open-with = Ouvrir avec…
 start-file = Lancer enfermé…
 start-windows = Lancer…
@@ -32,6 +35,7 @@ keys-new-folder = Ctrl+Maj+N
 
 places = Emplacements
 place-home = Dossier personnel
+place-desktop = Bureau
 place-documents = Documents
 place-pictures = Images
 place-downloads = Téléchargements
@@ -65,6 +69,7 @@ items = { $n ->
 }
 empty = Ce dossier est vide.
 new-folder-name = Nom du nouveau dossier : { $name }|
+new-document-name = Nom du nouveau document texte : { $name }|
 rename-to = Nouveau nom : { $name }|
 remove-file = Supprimer définitivement « { $name } » ?
 remove-folder = Supprimer définitivement « { $name } » et tout son contenu ?
@@ -160,3 +165,7 @@ apps-unlock = Ouvrir les données…
 apps-open = Déverrouillé encore { $n } min. Modifier ici peut casser une application.
 apps-copy-first = Copiez d’abord « { $name } » dans un de vos dossiers, puis ouvrez-le.
 apps-empty = Aucune application n’a encore rien enregistré.
+
+# The desktop itself, which Files draws (ADR-0081).
+desktop-contents = Le bureau
+more-entries = { $n } de plus…

@@ -8,8 +8,8 @@ use core::sync::atomic::{AtomicU32, Ordering, fence};
 use libtoren::{Deadline, Endpoint, Error, Handle, Message, Notification, OwnedHandle, window};
 use toren_gui_proto::installed::{
     EDGE, Ending, Engine, ICON_BYTES, ICON_HEAD, Kind, Language, MAX_ENCODED, Name, Outcome,
-    Request, Rights, WINE, decode_app, decode_group, decode_icon, decode_outcome, decode_rights,
-    own_id, rights,
+    Request, Rights, WINE, decode_app, decode_group, decode_icon, decode_outcome, decode_pin,
+    decode_pinned, decode_rights, own_id, rights,
 };
 
 use crate::apps::APPS;
@@ -85,6 +85,8 @@ struct Slot {
     change: Option<Change>,
     /// As for `remove`: the app is in this group of the menu from now on.
     group: Option<(AppId, Kind)>,
+    /// As for `remove`: this program is in the dock from now on, or not any more.
+    pin: Option<(AppId, bool)>,
     /// The list is the one that the menu has, with more icons.
     icons: bool,
     /// Which of [`LISTS`] to make: the one that the menu does not have.
@@ -108,6 +110,8 @@ enum Answer {
     Told(Change, bool),
     /// The app is in that group, or it could not be saved.
     Moved(AppId, Kind, bool),
+    /// Whether the program is in the dock, or not any more, was saved.
+    Pinned(AppId, bool),
 }
 
 struct Shared<T>(UnsafeCell<T>);
@@ -122,6 +126,7 @@ static SLOT: Shared<Slot> = Shared(UnsafeCell::new(Slot {
     choice: None,
     change: None,
     group: None,
+    pin: None,
     icons: false,
     list: 0,
     answer: None,
@@ -153,6 +158,8 @@ pub enum Done {
     NotChanged(AppId),
     /// The app is in this group of the menu from now on, which the next list says, or it is not.
     Moved(AppId, Kind, bool),
+    /// What the user has chosen about this program and the dock could not be saved.
+    NotPinned(AppId),
 }
 
 pub struct Worker {
@@ -172,6 +179,8 @@ pub struct Worker {
     opener: Option<(Ending, bool)>,
     /// These are to be in other groups of the menu, the oldest first.
     moves: [Option<(AppId, Kind)>; MOVES],
+    /// These are to be in the dock, or not any more, the oldest first.
+    pins: [Option<(AppId, bool)>; MOVES],
     /// What the user has chosen, the oldest first.
     choices: [Option<Choice>; CHOICES],
     /// The one that the worker has.
@@ -215,6 +224,7 @@ impl Worker {
             remove: None,
             opener: None,
             moves: [None; MOVES],
+            pins: [None; MOVES],
             choices: [None; CHOICES],
             doing: None,
             known: [None; KNOWN],
@@ -244,6 +254,21 @@ impl Worker {
         *place = Some((id, kind));
         self.go_on()?;
         Ok(true)
+    }
+
+    /// This program is in the dock from now on, or not any more. `false`: too many wait.
+    pub fn pin(&mut self, id: AppId, on: bool) -> Result<bool, Error> {
+        let Some(place) = self.pins.iter_mut().find(|own| own.is_none()) else {
+            return Ok(false);
+        };
+        *place = Some((id, on));
+        self.go_on()?;
+        Ok(true)
+    }
+
+    /// What the user has chosen about the dock that a list which comes now does not say yet.
+    pub fn waiting_pins(&self) -> impl Iterator<Item = (AppId, bool)> + '_ {
+        self.pins.iter().flatten().copied()
     }
 
     /// What may this app do? For its Permissions page over `window`.
@@ -407,7 +432,8 @@ impl Worker {
             || self.next.is_some()
             || self.remove.is_some()
             || self.opener.is_some()
-            || self.moves[0].is_some();
+            || self.moves[0].is_some()
+            || self.pins[0].is_some();
         let has_work = is_asked || self.look || self.icons;
         if !has_work {
             return Ok(());
@@ -420,7 +446,7 @@ impl Worker {
         slot.choice = self.doing;
         slot.change = change;
         (slot.start, slot.remove, slot.opener) = (None, None, None);
-        slot.group = None;
+        (slot.group, slot.pin) = (None, None);
         if slot.choice.is_none() && slot.change.is_none() {
             slot.start = self.next.take();
             if slot.start.is_none() {
@@ -431,6 +457,10 @@ impl Worker {
                 if slot.opener.is_none() {
                     slot.group = self.moves[0].take();
                     self.moves.rotate_left(1);
+                    if slot.group.is_none() {
+                        slot.pin = self.pins[0].take();
+                        self.pins.rotate_left(1);
+                    }
                 }
             }
         }
@@ -477,6 +507,13 @@ impl Worker {
             Answer::Moved(id, kind, is_done) => {
                 self.look |= is_done;
                 Done::Moved(id, kind, is_done)
+            }
+            Answer::Pinned(id, is_done) => {
+                self.look = true;
+                match is_done {
+                    true => Done::Forgotten,
+                    false => Done::NotPinned(id),
+                }
             }
             Answer::Told(change, is_done) => {
                 self.own.told(change);
@@ -542,9 +579,16 @@ extern "C" fn worker_main(arg: u64) -> ! {
             // SAFETY: the desktop has handed the slot over with its signal.
             let slot = unsafe { &mut *SLOT.0.get() };
             let asked = (slot.start.take(), slot.remove.take(), slot.opener.take());
-            if let Some((id, kind)) = slot.group.take() {
+            let moved = slot.group.take().map(|(id, kind)| {
                 let is_done = group(Endpoint(apps), id.as_str(), Some(kind)) == Some(kind);
-                slot.answer = Some(Answer::Moved(id, kind, is_done));
+                Answer::Moved(id, kind, is_done)
+            });
+            let pinned = slot.pin.take().map(|(id, on)| {
+                let is_done = pin(Endpoint(apps), id.as_str(), on);
+                Answer::Pinned(id, is_done)
+            });
+            if let Some(answer) = moved.or(pinned) {
+                slot.answer = Some(answer);
                 fence(Ordering::Release);
                 if Notification(completion).signal(INSTALLED_READY).is_err() {
                     break;
@@ -641,6 +685,33 @@ fn make_list(apps: Endpoint, list: &mut List) {
     for (index, app) in APPS.iter().enumerate() {
         list.set_own_kind(index, group(apps, app.id, None));
     }
+    add_pins(apps, list);
+}
+
+/// Which of them are in the dock.
+#[inline(never)]
+fn add_pins(apps: Endpoint, list: &mut List) {
+    let mut buf = [0; MAX_ENCODED];
+    for place in 0.. {
+        let Ok((len, _)) = ask(apps, Request::Pinned { place }, [None; 2], &mut buf) else {
+            break;
+        };
+        let Ok(Some(id)) = decode_pinned(&buf[..len]) else {
+            break;
+        };
+        // One that is not installed any more has no place there.
+        if let Some(index) = list.exactly(id) {
+            list.docked.set(index, true);
+        }
+    }
+}
+
+/// Whether it was saved.
+#[inline(never)]
+fn pin(apps: Endpoint, id: &str, on: bool) -> bool {
+    let mut buf = [0; MAX_ENCODED];
+    let sent = ask(apps, Request::Pin { id, on }, [None; 2], &mut buf);
+    sent.is_ok_and(|(len, _)| decode_pin(&buf[..len]) == Ok(true))
 }
 
 /// The group of the menu that the user has chosen for an app. `kind`: from now on this one.

@@ -218,6 +218,32 @@ def menu(iso, out):
     return conf.read_text()
 
 
+def text_first(disk):
+    """`disk`, an installed one or a system for it, starts "Toren OS (text)" by itself from now on, and not the desktop."""
+    # Read and not mapped: to look at a hole through a mapping would fill it, where the disk lies in memory (/dev/shm).
+    head, window, step = b"# Limine configuration\n", 65536, 16 << 20
+    menus = 0
+    with open(disk, "r+b") as file:
+        at = 0
+        while True:
+            file.seek(at)
+            data = file.read(step + window)
+            start = data.find(head)
+            while 0 <= start < step:
+                names = re.findall(rb"^/(.*)$", data[start:start + window], re.M)
+                new = b"default_entry: %d\n" % (names.index(b"Toren OS (text)") + 1)
+                # In the place of a comment, so that the file is as long as it was and stays where it is.
+                file.seek(at + start)
+                file.write(new + b"#" * (len(head) - len(new) - 1) + b"\n")
+                menus += 1
+                start = data.find(head, start + 1)
+            if len(data) <= step:
+                break
+            at += step
+    if not menus:
+        raise SystemExit(f"FAIL {disk}: no boot menu")
+
+
 def install(pc, has_apps, size="", disk=None):
     """Install encrypted, with the first choice everywhere, and `size` GiB if it asks. `disk`: the number of one of several."""
     command = "install" if disk is None else f"install {disk}"
@@ -425,6 +451,7 @@ def main():
             inside.check(pc)
     say("ok: the file is there after a power-off")
     # Two threads in each core, so that there is something to choose. The last -smp counts.
+    text_first(disk)
     with Machine(out, "allow", qemu, [*alone(), "-vga", "std", "-smp", "4,cores=2,threads=2"], disk) as pc:
         pc.unlock()
         allow_less(pc)

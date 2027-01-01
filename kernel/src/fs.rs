@@ -608,9 +608,8 @@ fn create(disk: Option<(TryArc<Endpoint>, Table)>) -> Result<Service, Error> {
     // Argon2id's working memory is mapped only while a password slot is
     // opened, and given back right after (user/tfs-server/src/heap.rs). The
     // allocator maps in 16 MiB steps, so one step more.
-    // The pages of files that it lends are beside the limit, but not their page tables (a 512th), nor what it remembers about
-    // each 64 KiB of them (less than 256 bytes).
-    let for_lent = crate::mm::addrspace::most_to_lend() / 512 * 3;
+    // The pages of files that it lends are beside the limit, but not their page tables, nor what it remembers about them.
+    let for_lent = crate::mm::addrspace::tables_to_lend(crate::mm::frame::stats().0);
     server.raise_page_limit(crate::process::TRUSTED_PAGES + budget / 4 + HEAP_STEP_PAGES + shown.div_ceil(4096) + for_lent);
     drop(disk);
     *FILES.lock() = Some(works);

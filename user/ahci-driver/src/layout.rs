@@ -64,13 +64,18 @@ pub const DISKS_MAX: usize = 8;
 /// command list (1 KiB aligned), received-FIS area (256 bytes aligned) and one
 /// command table (128 bytes aligned) with its single PRDT entry; the rest is
 /// the bounce buffer, which the disks share (one command at a time).
-pub const DMA_PAGES: u64 = 16;
+pub const DMA_PAGES: u64 = 64;
 pub const COMMAND_LIST: u64 = 0;
 pub const RECEIVED_FIS: u64 = 0x400;
 pub const COMMAND_TABLE: u64 = 0x800;
 pub const PRDT: u64 = COMMAND_TABLE + 0x80;
 pub const DATA: u64 = DISKS_MAX as u64 * PAGE;
 pub const DATA_BYTES: u64 = DMA_PAGES * PAGE - DATA;
+/// The longest request that a client is asked to send. Measured on an Ivy Bridge laptop under KVM, 384 MiB read from
+/// start to end: 38 MB/s with 64 KiB and no work in the background, 40-50 with 128 KiB and 28-29 with 448 KiB. All the
+/// bytes pass through the processor's caches several times, and its second level holds 256 KiB.
+pub const MOST_BYTES: u64 = 0x2_0000;
+const _: () = assert!(MOST_BYTES <= DATA_BYTES);
 
 const _: () = assert!(COMMAND_LIST.is_multiple_of(1024) && COMMAND_LIST + 32 <= RECEIVED_FIS);
 const _: () = assert!(RECEIVED_FIS.is_multiple_of(256) && RECEIVED_FIS + 256 <= COMMAND_TABLE);

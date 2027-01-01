@@ -320,7 +320,7 @@ impl<'a> Request<'a> {
                 Ok(len)
             }
             Self::Chosen { serial, kind, name } => {
-                if serial == 0 || !pick::valid_name(name) {
+                if serial == 0 || !pick::valid_chosen(kind, name) {
                     return Err(DecodeError::Value);
                 }
                 let len = header(output, PROTOCOL, VERSION, CHOSEN, 0, 16 + name.len())?;
@@ -348,14 +348,11 @@ impl<'a> Request<'a> {
             CHOSEN => {
                 let [serial, kind] = words(p)?;
                 let name = core::str::from_utf8(&p[16..]).map_err(|_| DecodeError::Value)?;
-                if serial == 0 || !pick::valid_name(name) {
+                let kind = object_kind(kind)?;
+                if serial == 0 || !pick::valid_chosen(kind, name) {
                     return Err(DecodeError::Value);
                 }
-                Ok(Self::Chosen {
-                    serial,
-                    kind: object_kind(kind)?,
-                    name,
-                })
+                Ok(Self::Chosen { serial, kind, name })
             }
             END if p.len() == 16 => {
                 let [serial, reason] = words(p)?;

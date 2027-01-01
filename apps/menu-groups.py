@@ -6,6 +6,8 @@
 2. The Menu key and "Move to" put a program in another group at once, one of Toren's own and the installed one.
 3. Both are still there after Toren has been started again.
 4. In the right pane the pointer's right button asks the same.
+5. The same question pins both to the dock, where they are after a new start too. There a click starts a program, and the right button
+   has a menu that unpins it, and that closes its window.
 
 It needs an ISO with the compositor's feature test-menu-trace.
 
@@ -57,6 +59,47 @@ def move(toren, app, downs, picture=None):
     toren.press_in_menu("esc")
 
 
+def pin(toren, app, picture):
+    """Pin an app to the dock with the keyboard, or unpin it."""
+    toren.select_program(app)
+    toren.press_in_menu("compose", "down")
+    picture("pin")
+    toren.press_in_menu("ret", "esc")
+
+
+def dock(toren, *expected):
+    """Wait until the dock has these entries after the terminal's: where to click each."""
+    until = time.monotonic() + 20
+    while True:
+        lines = bytes(toren.transcript).decode(errors="replace").split("gui-dock-end")
+        # The last whole list.
+        lines = [line.split("gui-dock: ")[1].split() for line in lines[-2].splitlines() if "gui-dock: " in line]
+        if [" ".join(line[2:]) for line in lines] == ["app terminal", *expected]:
+            return {line[3]: (int(line[0]), int(line[1])) for line in lines}
+        if time.monotonic() > until:
+            raise AssertionError(f"the dock has {lines}, not {expected}")
+        toren.pump()
+
+
+def click(toren, place, button="left"):
+    toren.home()
+    toren.move(*place)
+    toren.button(True, button)
+    toren.button(False, button)
+
+
+def choose(toren, place, row, picture):
+    """Choose a row of the menu that the right button opens on an entry in the dock."""
+    mark = len(toren.transcript)
+    click(toren, place, "right")
+    toren.wait_serial(b"gui-popup: ", 10, after=mark)
+    time.sleep(1)
+    picture(f"dock-menu-{row}")
+    line = bytes(toren.transcript[mark:]).split(b"gui-popup: ")[1].split(b"\n")[0]
+    x, y, _ = map(int, line.split())
+    click(toren, (x + 20, y + 24 * row + 12))
+
+
 def check(iso, disk, folder, app):
     def picture(name):
         if folder:
@@ -81,6 +124,11 @@ def check(iso, disk, folder, app):
         move(toren, "calculator", 0, picture)
         assert "calculator" in rows(toren, "games") and "calculator" not in rows(toren, "programs")
         print("menu: a program is in another group as soon as the user has moved it")
+        pin(toren, "calculator", picture)
+        pin(toren, app, picture)
+        dock(toren, "app calculator", f"app {app}")
+        picture("dock")
+        print("dock: one of Toren's own programs and an installed one are pinned from the menu")
         assert b"could not" not in toren.transcript
         # The disk has it before QEMU is stopped.
         time.sleep(2)
@@ -108,6 +156,16 @@ def check(iso, disk, folder, app):
         assert line.startswith("tools ") and app not in rows(toren, "tools")
         assert app in rows(toren, "programs")
         print("menu: the right button asks the same")
+        places = dock(toren, "app calculator", f"app {app}")
+        choose(toren, places[app], 1, picture)
+        places = dock(toren, "app calculator")
+        print("dock: both were there after a new start, and its own menu unpins")
+        click(toren, places["calculator"])
+        places = dock(toren, "window calculator")
+        time.sleep(3)
+        choose(toren, places["calculator"], 2, picture)
+        dock(toren, "app calculator")
+        print("dock: a click starts a pinned program, and the menu closes its window")
 
 
 def main():

@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! A TFS [`BlockDevice`] over the block service (protocol 4, `../../block-protocol.rs`): the
-//! disk driver's endpoint plus a 64 KiB window of shared memory that this process creates and
-//! passes to the driver in `OPEN`. Data is copied between TFS's buffers and the window; the
+//! partition server's endpoint plus a window of shared memory that this process creates and
+//! passes to it in `OPEN`. The first half is for the requests that somebody waits for, and the other one for the
+//! file service's request behind them (`hand.rs`). Data is copied between TFS's buffers and the window; the
 //! window is only accessed through raw pointers, as the driver writes it too.
 
 use crate::blockproto::{
-    self, BLOCK, DISCARD, FAILURE, FLAG_FLUSH, FLAG_READ_ONLY, FLUSH, OK, OPEN, READ, WINDOW_BYTES,
-    WINDOW_PAGES, WRITE,
+    self, BLOCK, DISCARD, FAILURE, FLAG_FLUSH, FLAG_READ_ONLY, FLUSH, LARGE_WINDOW_PAGES, OK, OPEN,
+    READ, WINDOW_BYTES, WINDOW_PAGES, WRITE,
 };
 use libtoren::wire::{HEADER_SIZE, MAX_MESSAGE, u32_at, u64_at};
 use libtoren::{
@@ -17,11 +18,9 @@ use tfs::dev::{BlockDevice, IoError, check_blocks, check_range};
 /// The window in this process: above the serving stack
 /// (0x3000_1000, 256 KiB), with nothing else mapped near it.
 const WINDOW_VA: u64 = 0x3800_0000;
-/// Blocks per request: the whole window.
-const CHUNK: u64 = WINDOW_BYTES / BLOCK;
-/// How long one request may take. The driver times out each device request after 2 s; a
-/// window-sized request is at most 4 of those.
-const REQUEST_TIMEOUT_NS: u64 = 30_000_000_000;
+/// How long one request may take. The partition server gives the driver 20 s for a request, and says at once to all who wait when it has given up. Before this one
+/// it may have another of this client and some of others to do. So this limit is only for a partition server that hangs.
+const REQUEST_TIMEOUT_NS: u64 = 120_000_000_000;
 
 pub struct BlockClient {
     /// The window's memory object, kept open for as long as the window is used.
@@ -29,6 +28,12 @@ pub struct BlockClient {
     endpoint: Endpoint,
     blocks: u64,
     flags: u32,
+    /// How many pages the window has.
+    pages: u64,
+    /// How many bytes of it requests can use: a driver that had no memory for all of it has mapped less.
+    usable: u64,
+    /// The most bytes that one request has.
+    most: u64,
     /// Set by the first failed request: the driver has stopped the device (fail closed), so
     /// every later request fails here without a call.
     failed: bool,
@@ -45,15 +50,14 @@ impl BlockClient {
 
     /// `open` with an `OPEN` payload (the installer names the partition to serve).
     pub fn open_with(endpoint: Handle, payload: &[u8]) -> Result<Self, OpenError> {
-        let memory = mem_create(WINDOW_PAGES).map_err(|_| "no memory for the window")?;
+        let memory = mem_create(LARGE_WINDOW_PAGES)
+            .or_else(|_| mem_create(WINDOW_PAGES))
+            .map_err(|_| "no memory for the window")?;
         // SAFETY: WINDOW_VA.. is reserved for the window; it is accessed through raw
         // pointers only.
         let pages =
             unsafe { libtoren::mem_map_object(memory.handle(), libtoren::window(WINDOW_VA), true) }
                 .map_err(|_| "window mapping failed")?;
-        if pages != WINDOW_PAGES {
-            return Err("window has the wrong size");
-        }
         let shared = memory
             .handle()
             .derive(
@@ -66,9 +70,12 @@ impl BlockClient {
             endpoint: Endpoint(endpoint),
             blocks: 0,
             flags: 0,
+            pages,
+            usable: 0,
+            most: WINDOW_BYTES,
             failed: false,
         };
-        let mut reply = [0u8; 16];
+        let mut reply = [0u8; 24];
         let len = client
             .call(OPEN, payload, Some(shared.handle()), &mut reply)
             .map_err(|code| match code {
@@ -79,10 +86,12 @@ impl BlockClient {
                 blockproto::ERR_DENIED => "the driver does not allow this (install mode)",
                 _ => "the driver refused OPEN",
             })?;
-        let (Some(blocks), Some(size), Some(flags), 16) = (
+        let (Some(blocks), Some(size), Some(flags), Some(most), Some(usable), 24) = (
             u64_at(&reply, 0),
             u32_at(&reply, 8),
             u32_at(&reply, 12),
+            u32_at(&reply, 16),
+            u32_at(&reply, 20),
             len,
         ) else {
             return Err("malformed OPEN reply");
@@ -92,7 +101,38 @@ impl BlockClient {
         }
         client.blocks = blocks;
         client.flags = flags;
+        client.usable = usable.into();
+        if client.half() > 0 {
+            client.most = (u64::from(most) / BLOCK * BLOCK).clamp(WINDOW_BYTES, client.half());
+        }
         Ok(client)
+    }
+
+    /// The most bytes that one request has: as many as the disk takes at once, and at least 64 KiB.
+    #[allow(dead_code)] // `updater` does not ask
+    pub fn most(&self) -> usize {
+        self.most as usize
+    }
+
+    /// Where the second half of the window begins, which is as long as the first. 0: the window is too small to have one.
+    pub fn half(&self) -> u64 {
+        if self.pages.saturating_mul(4096).min(self.usable) >= LARGE_WINDOW_PAGES * 4096 {
+            LARGE_WINDOW_PAGES / 2 * 4096
+        } else {
+            0
+        }
+    }
+
+    #[allow(dead_code)] // for `hand.rs`
+    pub fn endpoint(&self) -> Handle {
+        self.endpoint.0
+    }
+
+    /// A request that did not go through [`Self::call`] got this error.
+    #[allow(dead_code)] // for `hand.rs`
+    pub fn refused(&mut self, code: u32, block: u64, count: u64) -> IoError {
+        self.failed |= code == blockproto::ERR_IO;
+        io_error(code, block, count)
     }
 
     pub fn read_only(&self) -> bool {
@@ -150,6 +190,11 @@ impl BlockClient {
             .map(|_| ())
             .map_err(|code| io_error(code, block, count))
     }
+}
+
+/// The byte of the window at `offset`, which is mapped while there is a client.
+pub fn place(offset: u64) -> *mut u8 {
+    libtoren::window(WINDOW_VA + offset) as *mut u8
 }
 
 /// One request to the driver: `op` with `payload` (and `cap`), the reply payload into `out`.
@@ -223,7 +268,7 @@ impl Drop for BlockClient {
     /// can map its own at the same address.
     fn drop(&mut self) {
         // SAFETY: `open` mapped exactly this range for the window; nothing uses it after this.
-        let _ = unsafe { libtoren::mem_unmap(libtoren::window(WINDOW_VA), WINDOW_BYTES) };
+        let _ = unsafe { libtoren::mem_unmap(libtoren::window(WINDOW_VA), self.pages * 4096) };
     }
 }
 
@@ -234,18 +279,12 @@ impl BlockDevice for BlockClient {
 
     fn read(&mut self, block: u64, buf: &mut [u8]) -> Result<(), IoError> {
         check_range(self.blocks, block, buf.len())?;
-        for (i, part) in buf.chunks_mut(WINDOW_BYTES as usize).enumerate() {
-            let at = block + i as u64 * CHUNK;
+        for (i, part) in buf.chunks_mut(self.most as usize).enumerate() {
+            let at = block + i as u64 * (self.most / BLOCK);
             self.transfer(READ, at, (part.len() as u64) / BLOCK)?;
             // SAFETY: the window is mapped and `part` fits in it; the driver has finished
             // writing it (the reply came after its copy).
-            unsafe {
-                core::ptr::copy_nonoverlapping(
-                    libtoren::window(WINDOW_VA) as *const u8,
-                    part.as_mut_ptr(),
-                    part.len(),
-                )
-            };
+            unsafe { core::ptr::copy_nonoverlapping(place(0), part.as_mut_ptr(), part.len()) };
         }
         Ok(())
     }
@@ -255,16 +294,10 @@ impl BlockDevice for BlockClient {
         if self.read_only() {
             return Err(IoError::Medium { block });
         }
-        for (i, part) in buf.chunks(WINDOW_BYTES as usize).enumerate() {
-            let at = block + i as u64 * CHUNK;
+        for (i, part) in buf.chunks(self.most as usize).enumerate() {
+            let at = block + i as u64 * (self.most / BLOCK);
             // SAFETY: as in `read`; the driver reads the window only during a request.
-            unsafe {
-                core::ptr::copy_nonoverlapping(
-                    part.as_ptr(),
-                    libtoren::window(WINDOW_VA) as *mut u8,
-                    part.len(),
-                )
-            };
+            unsafe { core::ptr::copy_nonoverlapping(part.as_ptr(), place(0), part.len()) };
             self.transfer(WRITE, at, (part.len() as u64) / BLOCK)?;
         }
         Ok(())

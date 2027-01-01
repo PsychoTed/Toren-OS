@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: MIT OR Apache-2.0
 """Open Performance as a user does, on the real kernel's numbers.
 
-Needs an ISO built with `make iso APP_FEATURES=usage/test-trace
+Needs an ISO built with `make iso TEXT_FIRST=1 APP_FEATURES=usage/test-trace
 USER_FEATURES=gui-control-server/test-menu-trace` (tools/app-ci.py runs it).
 
 1. From the Apps menu it has the grant `usage`: both cores of the computer, its memory, and the programs that run,

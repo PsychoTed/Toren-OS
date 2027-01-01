@@ -51,7 +51,7 @@
 use crate::boot_slots::{
     CUT_OFF, LOCATOR_AT, Locator, Menu, Other, SECTOR, Slot, conf_get, conf_set,
 };
-use crate::disk_protocol::{SLOT_FAT, SLOT_FOREIGN, SLOT_MAIN, SLOT_MANAGE, SLOT_SYSTEM};
+use crate::disk_protocol::{SLOT_FAT, SLOT_FOREIGN, SLOT_MAIN, SLOT_MANAGE, SLOT_SYSTEM, SLOTS};
 use crate::gpt::{self, Kind, Layout, Table};
 use crate::protocol::{
     self, BEGIN, BLOCK, CONF_GET, CONF_SET, CREATE, DATA_BASIC, DATA_LINUX, DELETE, DISCARD, EMPTY,
@@ -107,12 +107,14 @@ pub trait Device {
     /// Only a virtual test disk (virtio-blk) may get a partition table, and its Toren partition
     /// a file system, without the installer. Real disks never do (docs/STORAGE_DRIVERS.md).
     fn auto_format(&self) -> bool;
+    /// The bytes that the device gets at once.
+    fn most(&self) -> u32;
     /// The disk's model, or "" when the device does not report one.
     fn model(&self) -> &str;
     /// Pass a client's window on to the driver, into `slot` (`disk-protocol.rs` `SLOT_*`). The
-    /// handle is consumed. `Err`: a block protocol `ERR_*` code (`ERR_MALFORMED` for a window
+    /// handle is consumed. `Ok`: how many bytes of it requests can use. `Err`: a block protocol `ERR_*` code (`ERR_MALFORMED` for a window
     /// the driver refuses, `ERR_IO` when the driver is gone).
-    fn attach(&mut self, slot: u32, window: Handle) -> Result<(), u32>;
+    fn attach(&mut self, slot: u32, window: Handle) -> Result<u64, u32>;
     /// Read `count` sectors from `sector` into window `slot` at byte `offset`.
     fn read(&mut self, sector: u64, count: u64, slot: u32, offset: u64)
     -> Result<(), &'static str>;
@@ -171,6 +173,8 @@ struct State {
     update: Update,
     trial: Option<Trial>,
     idle: Option<Idle>,
+    /// How many bytes of the window in each of the driver's slots requests can use. 0: there is none.
+    windows: [u64; SLOTS as usize],
     foreign: Foreign,
     /// The partition the FAT/exFAT write endpoint serves.
     fat: Foreign,
@@ -268,6 +272,7 @@ pub fn serve(
         },
         trial: None,
         idle: None,
+        windows: [0; SLOTS as usize],
         foreign: Foreign::default(),
         fat: Foreign::default(),
         managed: Foreign::default(),
@@ -1048,7 +1053,7 @@ fn serve_loop(
     }
 }
 
-/// `OPEN`: pass the client's window (exactly `WINDOW_PAGES`, writable) on to the driver and
+/// `OPEN`: pass the client's window (writable) on to the driver and
 /// describe the served partition.
 fn open(
     disk: &mut impl Device,
@@ -1092,7 +1097,7 @@ fn open(
             _ => Err(ERR_MALFORMED),
         };
         let ((first, last), read_only) = match chosen.and_then(|range| {
-            if out.len() >= 16 {
+            if out.len() >= OPENED {
                 Ok(range)
             } else {
                 Err(ERR_MALFORMED)
@@ -1115,7 +1120,7 @@ fn open(
     } else if state.open {
         let _ = window.close();
         return Err(ERR_BUSY);
-    } else if !payload.is_empty() || out.len() < 16 {
+    } else if !payload.is_empty() || out.len() < OPENED {
         let _ = window.close();
         return Err(ERR_MALFORMED);
     }
@@ -1131,10 +1136,21 @@ fn open(
     if disk.auto_format() {
         flags |= FLAG_AUTO_FORMAT;
     }
-    out[..8].copy_from_slice(&state.blocks.to_le_bytes());
+    let window = state.windows[SLOT_MAIN as usize];
+    Ok(opened(out, state.blocks, flags, disk.most(), window))
+}
+
+/// Bytes of the reply to `OPEN`.
+const OPENED: usize = 24;
+
+/// The reply to `OPEN`, into `out`, which has room for it.
+fn opened(out: &mut [u8], blocks: u64, flags: u32, most: u32, window: u64) -> usize {
+    out[..8].copy_from_slice(&blocks.to_le_bytes());
     out[8..12].copy_from_slice(&(BLOCK as u32).to_le_bytes());
     out[12..16].copy_from_slice(&flags.to_le_bytes());
-    Ok(16)
+    out[16..20].copy_from_slice(&most.to_le_bytes());
+    out[20..OPENED].copy_from_slice(&(window as u32).to_le_bytes());
+    OPENED
 }
 
 /// `PART_DATA`: where the partition is that gets a new file system. Nothing but one that is for people's
@@ -1400,7 +1416,7 @@ fn manage_request(
             disk.lock_table();
             done
         }
-        (OPEN, 12) if u32_at(payload, 0) == Some(PART_DATA) && out.len() >= 16 => {
+        (OPEN, 12) if u32_at(payload, 0) == Some(PART_DATA) && out.len() >= OPENED => {
             state.managed.open = false;
             let (first, last) = data_partition(disk, state, payload, scratch, name)?;
             let_go(disk, state, (first, last), scratch, name)?;
@@ -1417,10 +1433,8 @@ fn manage_request(
             };
             let flags = if disk.can_flush() { FLAG_FLUSH } else { 0 };
             let blocks = state.managed.sectors / state.sectors_per_block;
-            out[..8].copy_from_slice(&blocks.to_le_bytes());
-            out[8..12].copy_from_slice(&(BLOCK as u32).to_le_bytes());
-            out[12..16].copy_from_slice(&flags.to_le_bytes());
-            Ok(16)
+            let window = state.windows[SLOT_MANAGE as usize];
+            Ok(opened(out, blocks, flags, disk.most(), window))
         }
         _ if !state.managed.open => Err(ERR_BUSY),
         (READ | WRITE, 16) => {
@@ -1454,7 +1468,7 @@ fn block_io(
     else {
         return Err(ERR_MALFORMED);
     };
-    protocol::check(blocks, block, count, offset)?;
+    protocol::check(blocks, block, count, state.windows[slot as usize], offset)?;
     if state.failed {
         return Err(ERR_IO);
     }
@@ -1576,7 +1590,7 @@ fn slot_request(
         return Err(ERR_BUSY);
     }
     match (op, payload.len()) {
-        (OPEN, 0) if out.len() >= 16 => {
+        (OPEN, 0) if out.len() >= OPENED => {
             let window = window.take().ok_or(ERR_MALFORMED)?;
             // A client that is gone may have left it half-written: the next one begins again.
             (idle.open, idle.begun) = (false, false);
@@ -1585,10 +1599,8 @@ fn slot_request(
             idle.open = true;
             state.idle = Some(idle);
             let flags = if disk.can_flush() { FLAG_FLUSH } else { 0 };
-            out[..8].copy_from_slice(&idle.blocks.to_le_bytes());
-            out[8..12].copy_from_slice(&(BLOCK as u32).to_le_bytes());
-            out[12..16].copy_from_slice(&flags.to_le_bytes());
-            Ok(16)
+            let window = state.windows[SLOT_SYSTEM as usize];
+            Ok(opened(out, idle.blocks, flags, disk.most(), window))
         }
         (READ | WRITE, 16) => {
             if op == WRITE && !idle.begun {
@@ -2079,7 +2091,13 @@ fn request_op(
             ) else {
                 return Err(ERR_MALFORMED);
             };
-            protocol::check(state.blocks, block, count, offset)?;
+            protocol::check(
+                state.blocks,
+                block,
+                count,
+                state.windows[SLOT_MAIN as usize],
+                offset,
+            )?;
             if op == WRITE && state.read_only {
                 return Err(ERR_READ_ONLY);
             }
@@ -2089,7 +2107,6 @@ fn request_op(
             let sectors = u64::from(count) * state.sectors_per_block;
             let sector = partition_sector(state, block, sectors).ok_or(ERR_RANGE)?;
             let offset = u64::from(offset);
-            debug_assert!(offset + u64::from(count) * BLOCK <= WINDOW_BYTES);
             // `check` keeps the range inside the window; the driver checks it again.
             let done = if op == READ {
                 disk.read(sector, sectors, SLOT_MAIN, offset)
@@ -2296,11 +2313,13 @@ fn label(
 
 /// Pass a client's window on to the driver. A dead driver fails the disk closed.
 fn attach(disk: &mut impl Device, state: &mut State, slot: u32, window: Handle) -> Result<(), u32> {
+    state.windows[slot as usize] = 0;
     let attached = disk.attach(slot, window);
     if attached == Err(ERR_IO) {
         state.failed = true;
     }
-    attached
+    state.windows[slot as usize] = attached?;
+    Ok(())
 }
 
 /// A device result: the first error stops the device for good.

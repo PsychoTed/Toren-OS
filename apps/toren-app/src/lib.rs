@@ -177,17 +177,17 @@ pub use settings::{keyboard, language};
 #[cfg(any(target_os = "none", toren))]
 pub use window::{Host, run, serve};
 
-/// The pixel layout the compositor reads (B, G, R, unused) from the
-/// toolkit's RGBA: one place for both, so a test can pin it.
-pub fn bgr0(rgba: [u8; 4]) -> [u8; 4] {
-    let [red, green, blue, _] = rgba;
-    [blue, green, red, 0]
+/// The pixel layout the compositor reads from the toolkit's RGBA: one place for both, so a test can pin it. The
+/// fourth byte says how much of the background the desktop covers; in all other windows nobody reads it.
+pub fn bgra(rgba: [u8; 4]) -> [u8; 4] {
+    let [red, green, blue, alpha] = rgba;
+    [blue, green, red, alpha]
 }
 
 #[cfg(test)]
 mod tests {
     #[test]
-    fn frame_bytes_are_blue_green_red_unused() {
-        assert_eq!(super::bgr0([1, 2, 3, 255]), [3, 2, 1, 0]);
+    fn frame_bytes_are_blue_green_red_coverage() {
+        assert_eq!(super::bgra([1, 2, 3, 200]), [3, 2, 1, 200]);
     }
 }

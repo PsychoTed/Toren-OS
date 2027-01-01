@@ -72,6 +72,7 @@ pub struct Session {
     width: u32,
     height: u32,
     scale: u16,
+    state: WindowState,
     startup: Startup,
 }
 
@@ -82,6 +83,7 @@ impl Session {
             width,
             height,
             scale: 100,
+            state: WindowState::Normal,
             startup: Startup::WaitingForConnect,
         })
     }
@@ -100,7 +102,7 @@ impl Session {
                     width: self.width,
                     height: self.height,
                     serial: 0,
-                    state: WindowState::Normal,
+                    state: self.state,
                     scale: self.scale,
                 },
                 (Startup::DrawNext, ClientEvent::NextEvent) => CompositorEvent::DrawNext,
@@ -177,6 +179,11 @@ impl Session {
             self.width = width;
             self.height = height;
         }
+    }
+
+    /// The state that the first `Configure` carries: `Normal` unless this is called.
+    pub fn set_state(&mut self, state: WindowState) {
+        self.state = state;
     }
 
     /// The output scale the first `Configure` carries (percent). Invalid

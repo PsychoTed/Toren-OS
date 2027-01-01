@@ -7,7 +7,8 @@
 //! driver maps the registers and the first doorbells from BAR0, allocates
 //! its queues, PRP list and bounce buffer through the DMA grant, and gives
 //! the controller only the addresses the kernel returned. It uses the
-//! admin queue and one I/O queue pair, one command in flight at a time,
+//! admin queue and one I/O queue pair, one command in flight at a time
+//! or several that are parts of one long request,
 //! on the first active namespace. Completion is the controller's MSI-X (or
 //! MSI) interrupt on vector 0; without one the driver polls. Every wait has
 //! a timeout, and a fatal controller status fails the disk closed.
@@ -241,36 +242,57 @@ mod target {
 
         /// Submit `command` on the admin or I/O queue and wait for its
         /// completion.
-        fn issue(&mut self, io: bool, mut command: Command) -> Result<l::Completion, &'static str> {
+        fn issue(&mut self, io: bool, command: Command) -> Result<l::Completion, &'static str> {
+            // The previous command's interrupt, if it trails its completion.
+            self.collect_owed(Deadline::At(now()? + self.late_irq_ns));
+            let id = self.post(io, command)?;
+            let flush = io && command[0] as u8 == l::IO_FLUSH;
+            let entry = self.completed(
+                io,
+                if flush {
+                    FLUSH_TIMEOUT_NS
+                } else {
+                    COMMAND_TIMEOUT_NS
+                },
+            )?;
+            if entry.id != id {
+                self.failed = true;
+                report(format_args!(
+                    "nvme: completion for command {} (expected {id})\n",
+                    entry.id
+                ));
+                return Err("completion does not match the command");
+            }
+            Ok(entry)
+        }
+
+        /// Give `command` to the controller. Returns its number.
+        fn post(&mut self, io: bool, mut command: Command) -> Result<u16, &'static str> {
             if self.failed {
                 return Err("controller failed");
             }
             let id = self.next_id;
             self.next_id = self.next_id.wrapping_add(1);
             command[0] = (command[0] & 0xffff) | (u32::from(id) << 16);
-            let stride = self.stride;
             let queue = if io { &mut self.io } else { &mut self.admin };
             let slot = queue.sq + u64::from(queue.tail) * l::SQ_ENTRY;
             for (index, word) in command.iter().enumerate() {
                 dma_write::<u32>(slot + 4 * index as u64, *word);
             }
             queue.tail = (queue.tail + 1) % l::QUEUE_ENTRIES;
-            let tail = queue.tail;
-            let queue_id = queue.id;
-            // The previous command's interrupt, if it trails its completion.
-            self.collect_owed(Deadline::At(now()? + self.late_irq_ns));
+            let (tail, queue_id) = (queue.tail, queue.id);
             // Command before the doorbell.
             fence(Ordering::SeqCst);
             self.regs
-                .write(l::doorbell(stride, queue_id, false), u32::from(tail));
+                .write(l::doorbell(self.stride, queue_id, false), u32::from(tail));
+            self.requests += 1;
+            Ok(id)
+        }
 
-            let flush = io && command[0] as u8 == l::IO_FLUSH;
-            let deadline = now()?
-                + if flush {
-                    FLUSH_TIMEOUT_NS
-                } else {
-                    COMMAND_TIMEOUT_NS
-                };
+        /// Wait for the next command to be completed, and take its completion. After an error the controller gets no more
+        /// commands: others can still be under way, and use the buffer.
+        fn completed(&mut self, io: bool, timeout_ns: u64) -> Result<l::Completion, &'static str> {
+            let deadline = now()? + timeout_ns;
             let mut interrupted = false;
             let entry = loop {
                 let queue = if io { &self.io } else { &self.admin };
@@ -288,12 +310,16 @@ mod target {
                 match self.irq {
                     Some(irq) => match irq.wait(Deadline::At(deadline)) {
                         Ok(bits) if bits & IRQ_BIT != 0 => interrupted = true,
-                        Ok(_) => return Err("unexpected notification"),
+                        Ok(_) => {
+                            self.failed = true;
+                            return Err("unexpected notification");
+                        }
                         Err(libtoren::Error::TimedOut) => {
                             self.failed = true;
                             return Err("command timed out");
                         }
                         Err(error) => {
+                            self.failed = true;
                             report(format_args!("nvme: interrupt wait error {error:?}\n"));
                             return Err("interrupt wait failed");
                         }
@@ -322,24 +348,24 @@ mod target {
             if queue.head == 0 {
                 queue.phase = !queue.phase;
             }
-            let head = queue.head;
+            let (head, queue_id) = (queue.head, queue.id);
             self.regs
-                .write(l::doorbell(stride, queue_id, true), u32::from(head));
-            self.requests += 1;
+                .write(l::doorbell(self.stride, queue_id, true), u32::from(head));
             self.interrupts += u64::from(interrupted);
             self.owed = self.irq.is_some() && !interrupted;
-            if entry.id != id || entry.sq_id != queue_id {
+            if entry.sq_id != queue_id {
                 self.failed = true;
                 report(format_args!(
-                    "nvme: completion for command {} on queue {} (expected {id} on {queue_id})\n",
-                    entry.id, entry.sq_id
+                    "nvme: completion for queue {} on queue {queue_id}\n",
+                    entry.sq_id
                 ));
                 return Err("completion does not match the command");
             }
             if entry.status != 0 {
+                self.failed |= io;
                 report(format_args!(
-                    "nvme: command {:#04x} on queue {queue_id} failed: status {:#x}\n",
-                    command[0] as u8, entry.status
+                    "nvme: command {} on queue {queue_id} failed: status {:#x}\n",
+                    entry.id, entry.status
                 ));
                 return Err("controller reported an error");
             }
@@ -362,15 +388,21 @@ mod target {
                 .map(|_| ())
         }
 
-        fn max_sectors(&self) -> u64 {
+        /// The blocks that one command moves at most.
+        fn command_sectors(&self) -> u64 {
             let limit = match self.controller.max_transfer {
-                0 => DATA_BYTES,
-                bytes => bytes.min(DATA_BYTES),
+                0 => l::COMMAND_BYTES,
+                bytes => bytes.min(l::COMMAND_BYTES),
             };
-            (limit / self.namespace.block_size).min(u64::from(u16::MAX))
+            limit / self.namespace.block_size
         }
 
-        /// Move `count` blocks between the bounce buffer and the disk.
+        /// The blocks that fit in the bounce buffer.
+        fn max_sectors(&self) -> u64 {
+            DATA_BYTES / self.namespace.block_size
+        }
+
+        /// Move `count` blocks between the bounce buffer and the disk, with as many commands at a time as it takes.
         fn transfer(&mut self, write: bool, sector: u64, count: u64) -> Result<(), &'static str> {
             if write && self.read_only {
                 return Err("device is read-only");
@@ -379,14 +411,64 @@ mod target {
             if count > self.max_sectors() {
                 return Err("transfer larger than the bounce buffer");
             }
-            let bytes = count * self.namespace.block_size;
-            let data = self.dma + DATA;
-            let (prp1, prp2, entries) =
-                l::prps(data, self.dma + l::PRP_LIST, bytes).ok_or("transfer size")?;
-            for index in 0..entries {
-                dma_write::<u64>(l::PRP_LIST + 8 * index, data + (index + 1) * PAGE);
+            let most = self.command_sectors();
+            if count <= most {
+                let command = self.piece(write, sector, 0, count, 0)?;
+                return self.submit(true, command).map(|_| ());
             }
-            let command = l::read_write(
+            let start = now()?;
+            libtoren::hwlog::refresh(start);
+            self.collect_owed(Deadline::Now);
+            // The number of the command that has each PRP list, while it is under way.
+            let mut lists = [None; l::COMMANDS as usize];
+            let mut posted = 0;
+            loop {
+                while posted < count
+                    && let Some(list) = lists.iter().position(Option::is_none)
+                {
+                    let part = (count - posted).min(most);
+                    let command = self.piece(write, sector + posted, posted, part, list as u64)?;
+                    lists[list] = Some(self.post(true, command)?);
+                    posted += part;
+                }
+                if lists.iter().all(Option::is_none) {
+                    break;
+                }
+                let entry = self.completed(true, COMMAND_TIMEOUT_NS)?;
+                let Some(done) = lists.iter_mut().find(|id| **id == Some(entry.id)) else {
+                    self.failed = true;
+                    return Err("completion does not match a command");
+                };
+                *done = None;
+            }
+            // One interrupt can be for several of them, so nothing is known to be owed. One that comes later only
+            // makes the next wait look once more.
+            self.owed = false;
+            let us = now()?.saturating_sub(start) / 1000;
+            if hwlog::is_on() && us >= SLOW_US {
+                hwlog!("I/O of {count} blocks took {us} us");
+            }
+            Ok(())
+        }
+
+        /// The command that moves `count` blocks between `sector` and the block `at` of the bounce buffer, with its PRP list.
+        fn piece(
+            &self,
+            write: bool,
+            sector: u64,
+            at: u64,
+            count: u64,
+            list: u64,
+        ) -> Result<Command, &'static str> {
+            let size = self.namespace.block_size;
+            let data = self.dma + DATA + at * size;
+            let list = l::PRP_LIST + list * l::PRP_LIST_BYTES;
+            let (prp1, prp2, entries) =
+                l::prps(data, self.dma + list, count * size).ok_or("transfer size")?;
+            for index in 0..entries {
+                dma_write::<u64>(list + 8 * index, data + (index + 1) * PAGE);
+            }
+            l::read_write(
                 0,
                 write,
                 self.namespace_id,
@@ -395,8 +477,7 @@ mod target {
                 prp1,
                 prp2,
             )
-            .ok_or("transfer size")?;
-            self.submit(true, command).map(|_| ())
+            .ok_or("transfer size")
         }
 
         fn whole_sectors(&self, bytes: usize) -> Result<u64, &'static str> {
@@ -473,6 +554,10 @@ mod target {
 
         fn auto_format(&self) -> bool {
             false
+        }
+
+        fn most(&self) -> u64 {
+            crate::layout::DATA_BYTES
         }
 
         fn model(&self) -> &str {
@@ -903,6 +988,8 @@ mod target {
         /// A 64 KiB transfer, which needs a PRP list.
         const LARGE_AT: u64 = 8;
         const LARGE: u64 = 128;
+        /// Where the longest transfer goes.
+        const LONG_AT: u64 = 512;
         report(format_args!("nvme: read block 0 OK (test marker)\n"));
         let mut run = [0u8; (RUN * 512) as usize];
         for (index, byte) in run.iter_mut().enumerate() {
@@ -967,6 +1054,30 @@ mod target {
         ));
         if disk.irq.is_some() && (disk.requests == 0 || disk.interrupts != disk.requests) {
             return Err("commands completed without their interrupt");
+        }
+        // Parts that are under way together: here one interrupt can be for several.
+        let count = disk.max_sectors();
+        let parts = count.div_ceil(disk.command_sectors());
+        if LONG_AT + count <= disk.namespace.blocks && parts > 1 {
+            let expected = |index: u64| l::pattern(LONG_AT + index / 512, (index % 512) as usize);
+            for index in 0..count * 512 {
+                dma_write::<u8>(DATA + index, expected(index));
+            }
+            let before = disk.requests;
+            disk.transfer(true, LONG_AT, count)?;
+            for index in 0..count * 512 {
+                dma_write::<u8>(DATA + index, 0);
+            }
+            disk.transfer(false, LONG_AT, count)?;
+            if (0..count * 512).any(|index| dma_read::<u8>(DATA + index) != expected(index))
+                || disk.requests - before != 2 * parts
+            {
+                return Err("long transfer read back differently");
+            }
+            report(format_args!(
+                "nvme: {} KiB transfer as {parts} commands at once OK\n",
+                count / 2
+            ));
         }
         Ok(())
     }

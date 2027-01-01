@@ -24,8 +24,8 @@ How it works, so a check can do the same by hand:
 
 1. QEMU: `-M q35 -cpu max -m 1G -smp 2 -nic none -cdrom ISO -display none
    -serial stdio -monitor none -qmp unix:SOCKET,server,nowait -no-reboot`.
-   The default boot entry ("Toren OS") boots to the shell on the serial
-   port; no boot menu keys are needed.
+   With `TEXT_FIRST=1` the ISO starts the entry "Toren OS (text)", the shell
+   on the serial port; no boot menu keys are needed.
 2. Wait for the prompt `toren:/>`, then send `session --desktop
    gui-control-server <id>` (plus `\\r`): the desktop opens with the app as
    its only window, with the grants of its manifest. `Toren.launch` opens it

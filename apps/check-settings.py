@@ -3,7 +3,7 @@
 """Export the look from the Settings app, import it again and try it, as a
 user does.
 
-Needs an ISO built with `make iso APP_FEATURES=settings/test-trace
+Needs an ISO built with `make iso TEXT_FIRST=1 APP_FEATURES=settings/test-trace
 USER_FEATURES=gui-control-server/test-menu-trace` (tools/app-ci.py runs it).
 
 1. The shell sets a corner radius, and `launch` opens Settings through the
@@ -122,8 +122,8 @@ def selected(toren, theme):
 def import_file(toren, status, down=1):
     focus(toren, "Import a theme...")
     open_dialog(toren, OPEN_DIALOG)
-    # The folder `settings` comes first in the list.
-    for _ in range(down):
+    # The folders `Desktop` and `settings` come first in the list.
+    for _ in range(down + 1):
         toren.key("down")
     toren.key("ret")
     toren.wait_for("Status", status)

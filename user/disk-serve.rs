@@ -19,8 +19,8 @@
 use crate::disk_protocol::{
     self as protocol, ATTACH, ERR_BUSY, ERR_DENIED, ERR_IO, ERR_MALFORMED, ERR_READ_ONLY, FAILURE,
     FLAG_AUTO_FORMAT, FLAG_FAILED, FLAG_FLUSH, FLAG_READ_ONLY, FLAG_TABLE_WRITES, FLUSH, INFO,
-    INFO_BYTES, MODEL, NAME, OK, PROOF, PROOF_BYTES, READ, SLOT_SCRATCH, SLOTS, TABLE_KEY,
-    WINDOW_BYTES, WINDOW_PAGES, WRITE, touches_table,
+    INFO_BYTES, INFO_MOST, LARGE_WINDOW_PAGES, MODEL, NAME, OK, PROOF, PROOF_BYTES, READ,
+    SLOT_SCRATCH, SLOTS, TABLE_KEY, WINDOW_PAGES, WRITE, touches_table,
 };
 use crate::target::report;
 use libtoren::wire::{HEADER_SIZE, MAX_MESSAGE, u32_at, u64_at};
@@ -37,6 +37,8 @@ pub trait Disk {
     /// partition a file system, without the installer. Real disks never do
     /// (docs/STORAGE_DRIVERS.md).
     fn auto_format(&self) -> bool;
+    /// The bytes that the device gets at once.
+    fn most(&self) -> u64;
     /// The disk's model, or "" when the device does not report one.
     fn model(&self) -> &str;
     /// Read `count` sectors from `sector` into raw memory at `to`.
@@ -68,6 +70,7 @@ pub const DISKS_MAX: usize = 8;
 /// and is unmapped again.
 const WINDOW_VA: u64 = 0x5000_0000;
 const WINDOW_STRIDE: u64 = 0x10_0000;
+const _: () = assert!(LARGE_WINDOW_PAGES * 4096 <= WINDOW_STRIDE);
 
 /// The request and reply buffers. Not on the stack: the driver's stack is 16 KiB.
 struct Buffers(
@@ -92,8 +95,8 @@ fn take_buffers() -> Option<&'static mut [[u8; MAX_MESSAGE]; 2]> {
 struct State {
     /// The disk's number in this driver.
     disk: usize,
-    /// Which slots hold a mapped window.
-    attached: [bool; SLOTS as usize],
+    /// How many pages are mapped in each slot. 0: it has no window.
+    attached: [u64; SLOTS as usize],
     failed: bool,
     /// Writes to the GPT metadata zones are allowed (install mode, or a virtual test disk).
     table_writes: bool,
@@ -138,7 +141,7 @@ pub fn serve<D: Disk>(
 ) -> Result<(), &'static str> {
     let mut states = [State {
         disk: 0,
-        attached: [false; SLOTS as usize],
+        attached: [0; SLOTS as usize],
         failed: false,
         table_writes: false,
         read_only: true,
@@ -192,7 +195,7 @@ pub fn serve<D: Disk>(
         let out = &mut reply[HEADER_SIZE..capacity];
         let result = match (chosen, decoded) {
             (Some((_, state)), Some((ATTACH, payload, len))) if !extra => {
-                attach(state, window.take(), &payload[..len])
+                attach(state, window.take(), &payload[..len], out)
             }
             (Some((disk, state)), Some((INFO, _, 0))) if window.is_none() => {
                 info(disk, state, has_key, out, name)
@@ -278,6 +281,7 @@ fn info(
     };
     text(&mut out[16..16 + MODEL], disk.model());
     text(&mut out[16 + MODEL..16 + MODEL + NAME], name);
+    out[INFO_MOST..].copy_from_slice(&(disk.most() as u32).to_le_bytes());
     Ok(INFO_BYTES)
 }
 
@@ -285,9 +289,13 @@ fn window_address(state: &State, slot: u64) -> u64 {
     libtoren::window(WINDOW_VA) + (state.disk as u64 * u64::from(SLOTS) + slot) * WINDOW_STRIDE
 }
 
-/// `ATTACH(window, u32 slot)`: map the window (exactly `WINDOW_PAGES`, writable) into the slot,
-/// replacing the window there.
-fn attach(state: &mut State, window: Option<Handle>, payload: &[u8]) -> Result<usize, u32> {
+/// `ATTACH(window, u32 slot)`: map the window (writable) into the slot, replacing the window there.
+fn attach(
+    state: &mut State,
+    window: Option<Handle>,
+    payload: &[u8],
+    out: &mut [u8],
+) -> Result<usize, u32> {
     let window = window.ok_or(ERR_MALFORMED)?;
     let slot = match (u32_at(payload, 0), payload.len()) {
         (Some(slot), 4) if slot < SLOTS => slot as usize,
@@ -297,24 +305,30 @@ fn attach(state: &mut State, window: Option<Handle>, payload: &[u8]) -> Result<u
         }
     };
     let va = window_address(state, slot as u64);
-    if state.attached[slot] {
-        state.attached[slot] = false;
+    let before = core::mem::take(&mut state.attached[slot]);
+    if before != 0 {
         // SAFETY: the window this slot mapped before.
-        let _ = unsafe { mem_unmap(va, WINDOW_BYTES) };
+        let _ = unsafe { mem_unmap(va, before * 4096) };
     }
     // SAFETY: `va..` is reserved for this slot and only accessed through raw pointers. No more than its room is
     // mapped, however large the client's object is.
-    let mapped = unsafe { mem_map_object_part(window, va, true, 0, WINDOW_PAGES as u32) };
+    let map = |pages: u64| unsafe { mem_map_object_part(window, va, true, 0, pages as u32) };
+    let pages = [LARGE_WINDOW_PAGES, WINDOW_PAGES]
+        .into_iter()
+        .find(|pages| map(*pages).is_ok());
     let _ = window.close();
-    mapped.map_err(|_| ERR_MALFORMED)?;
-    state.attached[slot] = true;
-    Ok(0)
+    state.attached[slot] = pages.ok_or(ERR_MALFORMED)?;
+    let bytes = (state.attached[slot] * 4096) as u32;
+    out.get_mut(..4)
+        .ok_or(ERR_MALFORMED)?
+        .copy_from_slice(&bytes.to_le_bytes());
+    Ok(4)
 }
 
 /// `PROOF`: the start of the partition server's own window.
 fn proof(state: &State, out: &mut [u8]) -> Result<usize, u32> {
     let out = out.get_mut(..PROOF_BYTES).ok_or(ERR_MALFORMED)?;
-    if !state.attached[SLOT_SCRATCH as usize] {
+    if state.attached[SLOT_SCRATCH as usize] == 0 {
         return Err(ERR_BUSY);
     }
     let from = window_address(state, SLOT_SCRATCH.into()) as *const u8;
@@ -342,13 +356,12 @@ fn transfer(
         return Err(ERR_MALFORMED);
     };
     let size = disk.sector_size();
-    protocol::check(disk.sectors(), size, sector, count, offset)?;
-    if slot >= SLOTS {
-        return Err(ERR_MALFORMED);
-    }
-    if !state.attached[slot as usize] {
-        return Err(ERR_BUSY);
-    }
+    let pages = match state.attached.get(slot as usize) {
+        Some(0) => return Err(ERR_BUSY),
+        Some(pages) => *pages,
+        None => return Err(ERR_MALFORMED),
+    };
+    protocol::check(disk.sectors(), size, sector, count, pages * 4096, offset)?;
     if op == WRITE && state.read_only {
         return Err(ERR_READ_ONLY);
     }
