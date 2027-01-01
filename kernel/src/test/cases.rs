@@ -13,6 +13,8 @@ const TFS: u8 = 237;
 const TFS_DISK: u8 = 235;
 /// Programs that use more memory than there is, with a disk to swap to (tests/run.sh makes it).
 const SWAP: u8 = 177;
+/// A sector of the disk cannot be read.
+const UNREADABLE: u8 = 175;
 /// The same with a disk that fails while they run.
 const SWAP_FAILS: u8 = 176;
 /// The driver VM ends without a word and is started again (tests/driver_vm_restart.py).
@@ -65,6 +67,7 @@ pub(super) fn set(value: &str) -> u8 {
         "driver_vm_cards" => DRIVER_VM_CARDS,
         "tfs_disk" => TFS_DISK,
         "swap" => SWAP,
+        "unreadable" => UNREADABLE,
         "swap_fails" => SWAP_FAILS,
         "tfs_unlock" => TFS_UNLOCK,
         "tfs_unlock_recovery" => TFS_UNLOCK_RECOVERY,
@@ -117,6 +120,9 @@ pub(super) fn run(case: u8) {
     }
     if case == TFS_DISK {
         exit(tfs_disk_case());
+    }
+    if case == UNREADABLE {
+        exit(unreadable_case());
     }
     if case == SWAP || case == SWAP_FAILS {
         exit(swap_case(case == SWAP_FAILS));
@@ -416,6 +422,45 @@ fn swap_case(fails: bool) -> bool {
     ok &= after.written > 0 && (fails || after.read > 0) && files > 0;
     line(format_args!("result {}", if ok { "pass" } else { "fail" }));
     ok
+}
+
+/// `test=unreadable`: the first boot writes three files. In the second one the disk cannot read what the one in the middle holds
+/// (tests/run.sh). Only that file is lost: the others can be read, and more can be written.
+fn unreadable_case() -> bool {
+    let start = crate::fs::start().is_ok();
+    let run = |cmd: &str| {
+        let mut done = false;
+        let output = crate::syscall::capture_debug_write(|| done = matches!(crate::fs::run(cmd), Ok(crate::process::ExitStatus::Exited(0))));
+        (done, alloc::string::String::from_utf8_lossy(&output).into_owned())
+    };
+    // Large enough to have blocks of their own.
+    let text = |name: &str| {
+        let mut text = alloc::format!("This is {name}.");
+        for n in 0..300u32 {
+            text += &alloc::format!(" {}", n.wrapping_mul(2_654_435_761));
+        }
+        text
+    };
+    let files = ["the first one", "the one in the middle", "the last one"].map(text);
+    let holds = |n: usize| {
+        let (done, output) = run(&alloc::format!("cat /{n}.txt"));
+        // The drivers' messages are in it too.
+        for message in output.lines().filter(|l| l.contains(": WARNING ") || l.contains("refusing further requests")) {
+            line(format_args!("{message}"));
+        }
+        done && output.contains(files[n].as_str())
+    };
+    let first = run("cat /0.txt").1.contains("no such file");
+    let ok = if first {
+        (0..3).all(|n| run(&alloc::format!("write /{n}.txt {}", files[n])).0 && holds(n))
+    } else {
+        // Again after it, and it stays lost.
+        let bad = (0..3).all(|_| !holds(1) && holds(0) && holds(2));
+        bad && run("write /3.txt written afterwards").0 && run("cat /3.txt").1.contains("written afterwards")
+    };
+    line(format_args!("unreadable phase={} start={start} ok={ok}", if first { "write" } else { "read" }));
+    line(format_args!("result {}", if start && ok { "pass" } else { "fail" }));
+    start && ok
 }
 
 /// `test=tfs_disk`: boot twice on the same disk image (tests/run.sh). The

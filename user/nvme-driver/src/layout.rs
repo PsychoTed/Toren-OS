@@ -187,6 +187,9 @@ pub fn create_io_sq(id: u16, queue: u16, base: u64, cq: u16) -> Command {
     c
 }
 
+/// The type of a completion's status: media and data integrity errors.
+pub const MEDIA_ERROR: u16 = 2;
+
 /// Read or Write `blocks` logical blocks from `lba`.
 pub fn read_write(
     id: u16,

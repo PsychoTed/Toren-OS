@@ -204,6 +204,8 @@ pub const ERR_NO_VOLUME: u32 = 6;
 /// The request is not allowed in the driver's mode or state (install requests outside install
 /// mode, or before `ERASE`).
 pub const ERR_DENIED: u32 = 7;
+/// A `READ`: the disk cannot read some of these blocks. Nothing of the window is good, and the disk goes on: others can be read.
+pub const ERR_UNREADABLE: u32 = 8;
 
 /// `DESCRIBE` reply header: `u64` sectors, `u32` sector size, `u8` table (`TABLE_*`), `u8` table
 /// status (`../gpt.rs` status bits), `u16` served partition number (0: none), `u8` 1 when it is

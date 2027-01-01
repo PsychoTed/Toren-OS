@@ -14,13 +14,14 @@
 //! compromised partition server can write inside partitions but cannot rewrite the table.
 //!
 //! Fails closed: after one device error every later transfer to that disk gets `ERR_IO`, and the
-//! driver never touches it again until it is restarted.
+//! driver never touches it again until it is restarted. Only a sector that the disk says it cannot read is no such error
+//! (`ERR_UNREADABLE`, [`Disk::goes_on`]), until too many follow each other.
 
 use crate::disk_protocol::{
-    self as protocol, ATTACH, ERR_BUSY, ERR_DENIED, ERR_IO, ERR_MALFORMED, ERR_READ_ONLY, FAILURE,
-    FLAG_AUTO_FORMAT, FLAG_FAILED, FLAG_FLUSH, FLAG_READ_ONLY, FLAG_TABLE_WRITES, FLUSH, INFO,
-    INFO_BYTES, INFO_MOST, LARGE_WINDOW_PAGES, MODEL, NAME, OK, PROOF, PROOF_BYTES, READ,
-    SLOT_SCRATCH, SLOTS, TABLE_KEY, WINDOW_PAGES, WRITE, touches_table,
+    self as protocol, ATTACH, ERR_BUSY, ERR_DENIED, ERR_IO, ERR_MALFORMED, ERR_READ_ONLY,
+    ERR_UNREADABLE, FAILURE, FLAG_AUTO_FORMAT, FLAG_FAILED, FLAG_FLUSH, FLAG_READ_ONLY,
+    FLAG_TABLE_WRITES, FLUSH, INFO, INFO_BYTES, INFO_MOST, LARGE_WINDOW_PAGES, MODEL, NAME, OK,
+    PROOF, PROOF_BYTES, READ, SLOT_SCRATCH, SLOTS, TABLE_KEY, WINDOW_PAGES, WRITE, touches_table,
 };
 use crate::target::report;
 use libtoren::wire::{HEADER_SIZE, MAX_MESSAGE, u32_at, u64_at};
@@ -61,9 +62,17 @@ pub trait Disk {
         from: *const u8,
     ) -> Result<(), &'static str>;
     fn flush(&mut self) -> Result<(), &'static str>;
+    /// Asked after a read that failed: whether the disk only said that it cannot read some of the sectors, and is ready for the next
+    /// request.
+    fn goes_on(&mut self) -> bool {
+        false
+    }
     /// Stop the device for good after an error.
     fn fail(&self);
 }
+
+/// So many reads in a row that fail are not some bad sectors but a bad disk.
+const UNREADABLE_MAX: u32 = 32;
 
 /// The disks that one driver serves at most.
 pub const DISKS_MAX: usize = 8;
@@ -101,6 +110,8 @@ struct State {
     /// How many pages are mapped in each slot. 0: it has no window.
     attached: [u64; SLOTS as usize],
     failed: bool,
+    /// How many reads in a row could not be done (`ERR_UNREADABLE`).
+    unreadable: u32,
     /// Writes to the GPT metadata zones are allowed (install mode, or a virtual test disk).
     table_writes: bool,
     /// The disk is read-only, or the boot serves it as one (`Access::ReadOnly`).
@@ -146,6 +157,7 @@ pub fn serve<D: Disk>(
         disk: 0,
         attached: [0; SLOTS as usize],
         failed: false,
+        unreadable: 0,
         table_writes: false,
         read_only: true,
     }; DISKS_MAX];
@@ -393,6 +405,19 @@ fn transfer(
             disk.write_raw(sector, count, at as *const u8)
         }
     };
+    if op == READ {
+        match done {
+            Ok(()) => state.unreadable = 0,
+            Err(error) if state.unreadable < UNREADABLE_MAX && disk.goes_on() => {
+                state.unreadable += 1;
+                report(format_args!(
+                    "{name}: WARNING {error}: {count} sectors from {sector}\n"
+                ));
+                return Err(ERR_UNREADABLE);
+            }
+            Err(_) => {}
+        }
+    }
     device(disk, state, done, name)
 }
 

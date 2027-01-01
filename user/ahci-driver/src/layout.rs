@@ -42,9 +42,13 @@ pub const CMD_CR: u32 = 1 << 15;
 /// Completion and error interrupts: D2H register, PIO setup, DMA setup, set
 /// device bits; and the fatal and non-fatal error bits (3.3.5).
 pub const IS_DONE: u32 = 0xf;
+/// The disk answered a command with an error.
+pub const IS_TASK_FILE: u32 = 1 << 30;
 pub const IS_ERRORS: u32 = (1 << 30) | (1 << 29) | (1 << 28) | (1 << 27) | (1 << 26) | (1 << 24);
 
 pub const TFD_ERR: u32 = 1;
+/// The error register's bit 7: the cable spoiled the data, which says nothing about the sector.
+pub const TFD_ICRC: u32 = 1 << 15;
 pub const TFD_DRQ: u32 = 1 << 3;
 pub const TFD_BSY: u32 = 1 << 7;
 
