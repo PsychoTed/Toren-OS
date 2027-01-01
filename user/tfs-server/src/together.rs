@@ -133,7 +133,8 @@ impl<D: Background> BlockDevice for WritesTogether<D> {
             self.start_waiting()?;
         }
         // The memory stays, so this only asks for it the first time.
-        if buf.len() >= self.most || self.waiting.try_reserve_exact(self.most).is_err() {
+        let room = self.most.saturating_sub(self.waiting.len());
+        if buf.len() >= self.most || self.waiting.try_reserve_exact(room).is_err() {
             self.write_waiting()?;
             return self.device.write(block, buf);
         }

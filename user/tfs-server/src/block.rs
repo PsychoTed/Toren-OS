@@ -18,8 +18,9 @@ use tfs::dev::{BlockDevice, IoError, check_blocks, check_range};
 /// The window in this process: above the serving stack
 /// (0x3000_1000, 256 KiB), with nothing else mapped near it.
 const WINDOW_VA: u64 = 0x3800_0000;
-/// How long one request may take. The driver gives up on a device earlier than that.
-const REQUEST_TIMEOUT_NS: u64 = 30_000_000_000;
+/// How long one request may take. The partition server gives the driver 20 s for a request, and says at once to all who wait when it has given up. Before this one
+/// it may have another of this client and some of others to do. So this limit is only for a partition server that hangs.
+const REQUEST_TIMEOUT_NS: u64 = 120_000_000_000;
 
 pub struct BlockClient {
     /// The window's memory object, kept open for as long as the window is used.
@@ -29,6 +30,8 @@ pub struct BlockClient {
     flags: u32,
     /// How many pages the window has.
     pages: u64,
+    /// How many bytes of it requests can use: a driver that had no memory for all of it has mapped less.
+    usable: u64,
     /// The most bytes that one request has.
     most: u64,
     /// Set by the first failed request: the driver has stopped the device (fail closed), so
@@ -68,10 +71,11 @@ impl BlockClient {
             blocks: 0,
             flags: 0,
             pages,
+            usable: 0,
             most: WINDOW_BYTES,
             failed: false,
         };
-        let mut reply = [0u8; 20];
+        let mut reply = [0u8; 24];
         let len = client
             .call(OPEN, payload, Some(shared.handle()), &mut reply)
             .map_err(|code| match code {
@@ -82,11 +86,12 @@ impl BlockClient {
                 blockproto::ERR_DENIED => "the driver does not allow this (install mode)",
                 _ => "the driver refused OPEN",
             })?;
-        let (Some(blocks), Some(size), Some(flags), Some(most), 20) = (
+        let (Some(blocks), Some(size), Some(flags), Some(most), Some(usable), 24) = (
             u64_at(&reply, 0),
             u32_at(&reply, 8),
             u32_at(&reply, 12),
             u32_at(&reply, 16),
+            u32_at(&reply, 20),
             len,
         ) else {
             return Err("malformed OPEN reply");
@@ -96,6 +101,7 @@ impl BlockClient {
         }
         client.blocks = blocks;
         client.flags = flags;
+        client.usable = usable.into();
         if client.half() > 0 {
             client.most = (u64::from(most) / BLOCK * BLOCK).clamp(WINDOW_BYTES, client.half());
         }
@@ -110,7 +116,7 @@ impl BlockClient {
 
     /// Where the second half of the window begins, which is as long as the first. 0: the window is too small to have one.
     pub fn half(&self) -> u64 {
-        if self.pages == LARGE_WINDOW_PAGES {
+        if self.pages.saturating_mul(4096).min(self.usable) >= LARGE_WINDOW_PAGES * 4096 {
             LARGE_WINDOW_PAGES / 2 * 4096
         } else {
             0

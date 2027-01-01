@@ -15,7 +15,9 @@ static OP: AtomicU32 = AtomicU32::new(0);
 static BLOCK_AT: AtomicU64 = AtomicU64::new(0);
 static COUNT: AtomicU32 = AtomicU32::new(0);
 static OFFSET: AtomicU32 = AtomicU32::new(0);
-static RESULT: AtomicU32 = AtomicU32::new(0);
+/// `WENT_WELL`, or the code of the failure, which can be any `u32`.
+static RESULT: AtomicU64 = AtomicU64::new(WENT_WELL);
+const WENT_WELL: u64 = u64::MAX;
 static IS_DONE: AtomicBool = AtomicBool::new(true);
 /// Notifications, which live as long as the program: 0 until the thread exists.
 static GO: AtomicU32 = AtomicU32::new(0);
@@ -62,15 +64,14 @@ pub extern "C" fn main(_: u64) -> ! {
         payload[..8].copy_from_slice(&BLOCK_AT.load(Ordering::Relaxed).to_le_bytes());
         payload[8..12].copy_from_slice(&COUNT.load(Ordering::Relaxed).to_le_bytes());
         payload[12..].copy_from_slice(&OFFSET.load(Ordering::Relaxed).to_le_bytes());
-        let code = Handle::from_raw(ENDPOINT.load(Ordering::Relaxed))
+        let result = Handle::from_raw(ENDPOINT.load(Ordering::Relaxed))
             .map_err(|_| crate::blockproto::ERR_IO)
             .and_then(|endpoint| {
                 let op = OP.load(Ordering::Relaxed);
                 call(&Endpoint(endpoint), op, &payload, None, &mut [])
             })
-            .err()
-            .unwrap_or(0);
-        RESULT.store(code, Ordering::Relaxed);
+            .map_or_else(u64::from, |_| WENT_WELL);
+        RESULT.store(result, Ordering::Relaxed);
         IS_DONE.store(true, Ordering::Release);
         let _ = notification(&DONE).and_then(|done| done.signal(1));
     }
@@ -98,7 +99,7 @@ impl Hand for TwoHands {
         OFFSET.store(offset as u32, Ordering::Relaxed);
         IS_DONE.store(false, Ordering::Release);
         if notification(&GO).and_then(|go| go.signal(1)).is_err() {
-            RESULT.store(crate::blockproto::ERR_IO, Ordering::Relaxed);
+            RESULT.store(crate::blockproto::ERR_IO.into(), Ordering::Relaxed);
             IS_DONE.store(true, Ordering::Release);
         }
     }
@@ -117,8 +118,8 @@ impl Hand for TwoHands {
             u64::from(COUNT.load(Ordering::Relaxed)),
         );
         match RESULT.load(Ordering::Relaxed) {
-            0 => Ok(()),
-            code => Err(self.0.refused(code, block, count)),
+            WENT_WELL => Ok(()),
+            code => Err(self.0.refused(code as u32, block, count)),
         }
     }
 

@@ -51,8 +51,8 @@ pub const LARGE_WINDOW_PAGES: u64 = 224;
 
 /// One capability: the window (READ | WRITE | MAP); empty payload, or in install mode a `u32`
 /// `PART_*`. Reply: `u64 blocks`, `u32 block_size`,
-/// `u32 flags` (`FLAG_*`), `u32` the bytes that the disk is given at once (more is allowed, but gains nothing),
-/// for the served partition. One client at a time. `ERR_NO_VOLUME`
+/// `u32 flags` (`FLAG_*`), `u32` the bytes that the disk is given at once (more is allowed, but gains nothing)
+/// and `u32` the bytes of the window that requests can use, which can be fewer than it has, for the served partition. One client at a time. `ERR_NO_VOLUME`
 /// when the disk has no partition the driver may serve.
 pub const OPEN: u32 = 1;
 /// `u64 block`, `u32 count`, `u32 window_offset`. The driver fills the window. Reply: empty.

@@ -1097,7 +1097,7 @@ fn open(
             _ => Err(ERR_MALFORMED),
         };
         let ((first, last), read_only) = match chosen.and_then(|range| {
-            if out.len() >= 20 {
+            if out.len() >= OPENED {
                 Ok(range)
             } else {
                 Err(ERR_MALFORMED)
@@ -1120,7 +1120,7 @@ fn open(
     } else if state.open {
         let _ = window.close();
         return Err(ERR_BUSY);
-    } else if !payload.is_empty() || out.len() < 20 {
+    } else if !payload.is_empty() || out.len() < OPENED {
         let _ = window.close();
         return Err(ERR_MALFORMED);
     }
@@ -1136,11 +1136,21 @@ fn open(
     if disk.auto_format() {
         flags |= FLAG_AUTO_FORMAT;
     }
-    out[..8].copy_from_slice(&state.blocks.to_le_bytes());
+    let window = state.windows[SLOT_MAIN as usize];
+    Ok(opened(out, state.blocks, flags, disk.most(), window))
+}
+
+/// Bytes of the reply to `OPEN`.
+const OPENED: usize = 24;
+
+/// The reply to `OPEN`, into `out`, which has room for it.
+fn opened(out: &mut [u8], blocks: u64, flags: u32, most: u32, window: u64) -> usize {
+    out[..8].copy_from_slice(&blocks.to_le_bytes());
     out[8..12].copy_from_slice(&(BLOCK as u32).to_le_bytes());
     out[12..16].copy_from_slice(&flags.to_le_bytes());
-    out[16..20].copy_from_slice(&disk.most().to_le_bytes());
-    Ok(20)
+    out[16..20].copy_from_slice(&most.to_le_bytes());
+    out[20..OPENED].copy_from_slice(&(window as u32).to_le_bytes());
+    OPENED
 }
 
 /// `PART_DATA`: where the partition is that gets a new file system. Nothing but one that is for people's
@@ -1406,7 +1416,7 @@ fn manage_request(
             disk.lock_table();
             done
         }
-        (OPEN, 12) if u32_at(payload, 0) == Some(PART_DATA) && out.len() >= 20 => {
+        (OPEN, 12) if u32_at(payload, 0) == Some(PART_DATA) && out.len() >= OPENED => {
             state.managed.open = false;
             let (first, last) = data_partition(disk, state, payload, scratch, name)?;
             let_go(disk, state, (first, last), scratch, name)?;
@@ -1423,11 +1433,8 @@ fn manage_request(
             };
             let flags = if disk.can_flush() { FLAG_FLUSH } else { 0 };
             let blocks = state.managed.sectors / state.sectors_per_block;
-            out[..8].copy_from_slice(&blocks.to_le_bytes());
-            out[8..12].copy_from_slice(&(BLOCK as u32).to_le_bytes());
-            out[12..16].copy_from_slice(&flags.to_le_bytes());
-            out[16..20].copy_from_slice(&disk.most().to_le_bytes());
-            Ok(20)
+            let window = state.windows[SLOT_MANAGE as usize];
+            Ok(opened(out, blocks, flags, disk.most(), window))
         }
         _ if !state.managed.open => Err(ERR_BUSY),
         (READ | WRITE, 16) => {
@@ -1583,7 +1590,7 @@ fn slot_request(
         return Err(ERR_BUSY);
     }
     match (op, payload.len()) {
-        (OPEN, 0) if out.len() >= 20 => {
+        (OPEN, 0) if out.len() >= OPENED => {
             let window = window.take().ok_or(ERR_MALFORMED)?;
             // A client that is gone may have left it half-written: the next one begins again.
             (idle.open, idle.begun) = (false, false);
@@ -1592,11 +1599,8 @@ fn slot_request(
             idle.open = true;
             state.idle = Some(idle);
             let flags = if disk.can_flush() { FLAG_FLUSH } else { 0 };
-            out[..8].copy_from_slice(&idle.blocks.to_le_bytes());
-            out[8..12].copy_from_slice(&(BLOCK as u32).to_le_bytes());
-            out[12..16].copy_from_slice(&flags.to_le_bytes());
-            out[16..20].copy_from_slice(&disk.most().to_le_bytes());
-            Ok(20)
+            let window = state.windows[SLOT_SYSTEM as usize];
+            Ok(opened(out, idle.blocks, flags, disk.most(), window))
         }
         (READ | WRITE, 16) => {
             if op == WRITE && !idle.begun {
