@@ -3,7 +3,7 @@
 """Boot the ISO with an installed Linux app, and change what it may do on its permissions page while it runs
 (ADR-0065, "What an app may do").
 
-Needs an ISO built with `make iso USER_FEATURES=gui-control-server/test-menu-trace APP_FEATURES=powerbox/test-trace`.
+Needs an ISO built with `make iso TEXT_FIRST=1 USER_FEATURES=gui-control-server/test-menu-trace APP_FEATURES=powerbox/test-trace`.
 The app (linux/tests/programs/rights.rs) has a window and all the time tries to reach two servers, which are this script
 (own_network.py): 192.0.2.7 counts as the internet, and 10.0.2.2 is an address of a home network.
 

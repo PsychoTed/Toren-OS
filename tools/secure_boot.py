@@ -25,7 +25,7 @@ LIMINE_SHA256 = "b44200c2eea9016fbe4df96b532a2f76dcd46401ea41c381cb9e9b965052b75
 # The place for the hash in Limine (its `CONFIG_B2SUM_SIGNATURE`), then 128 hexadecimal digits.
 HASH_PLACE = b"++CONFIG_B2SUM_SIGNATURE++"
 NO_HASH = b"0" * 128
-GLOBAL_OPTIONS = {"timeout"}
+GLOBAL_OPTIONS = {"default_entry", "quiet", "timeout"}
 # The one program that Limine may start by the protocol `efi`, for which the firmware checks the signature
 # (boot/selector). It gets one here.
 START_DISK = "EFI/toren/start-disk.efi"

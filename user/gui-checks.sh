@@ -18,6 +18,8 @@ cd "$(dirname "$0")/.."
 
 GROUPS_ALL=(wallpaper desktop windows boot trace)
 ISO=build/toren-x86_64.iso
+# The checks type in the shell, so that is what an ISO starts, except in the group `boot`.
+export TEXT_FIRST=1
 
 # The checks' frame dumps go to memory: QEMU writes a dump in its main loop and answers nothing
 # meanwhile, so a disk still busy with the ISO build can stall it past a check's 3 s limit.
@@ -39,7 +41,7 @@ new_disk() { rm -f "$1" && truncate -s 64M "$1"; }
 at_resolution() { sed "s|^    path: boot():/boot/kernel\$|&\n    resolution: $1x32|" limine.conf; }
 
 # limine.conf that boots the desktop entry.
-gui_config() { { echo 'default_entry: 3'; cat limine.conf; } > build/limine-gui.conf; }
+gui_config() { { echo 'default_entry: 1'; cat limine.conf; } > build/limine-gui.conf; }
 
 # The default desktop with its wallpaper.
 group_wallpaper() {
@@ -98,6 +100,9 @@ group_boot() {
     gui_config
     make iso LIMINE_CONFIG=build/limine-gui.conf ISO=build/toren-gui.iso
     check build/toren-gui.iso --gui-boot
+    TFS_UNLOCK_TEST_POOL="$PWD/build/boot-picture-pool.raw" cargo test --locked --quiet --manifest-path user/Cargo.toml \
+        -p tfs-server write_unlock_test_pool -- --ignored
+    TMPDIR=$frames python3 tests/boot_picture.py build/toren-gui.iso build/boot-picture-pool.raw
     sed 's/keymap=us gui-desktop/keymap=se gui-desktop/' build/limine-gui.conf > build/limine-gui-se.conf
     make iso LIMINE_CONFIG=build/limine-gui-se.conf ISO=build/toren-gui.iso
     check build/toren-gui.iso --gui-boot --swedish-keymap
@@ -107,10 +112,11 @@ group_boot() {
     sed '/\/gui-control-server$/d' build/limine-gui.conf > build/limine-gui-missing.conf
     make iso LIMINE_CONFIG=build/limine-gui-missing.conf ISO=build/toren-gui.iso
     check build/toren-gui.iso --test-boot-fallback
+    TMPDIR=$frames python3 tests/boot_picture.py --no-desktop build/toren-gui.iso
     sed -i 's/gui-desktop$/gui-demo/' build/limine-gui.conf
     make iso LIMINE_CONFIG=build/limine-gui.conf ISO=build/toren-gui.iso
     check build/toren-gui.iso --test-boot-entry
-    { echo 'default_entry: 3'; sed 's/gui-desktop$/gui-demo nops2/' limine.conf; } > build/limine-gui-usb.conf
+    { echo 'default_entry: 1'; sed 's/gui-desktop$/gui-demo nops2/' limine.conf; } > build/limine-gui-usb.conf
     make iso USER_FEATURES=gui-control-server/test-trace LIMINE_CONFIG=build/limine-gui-usb.conf ISO=build/toren-gui-usb.iso
     check build/toren-gui-usb.iso --test-boot-usb
     # Keyboard, mouse and desktop with the device behind an IOMMU (ADR-0062).

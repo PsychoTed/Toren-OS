@@ -20,6 +20,7 @@ the USB disk also when a disk inside has the same system and files, with the sam
 With `--stick` it is "Set up Toren OS on this stick (text)": the same, but Toren is installed on the stick that has the
 ISO, and it is another USB disk that may not change.
 """
+import mmap
 import re
 import shutil
 import socket
@@ -216,6 +217,20 @@ def menu(iso, out):
     subprocess.run(["xorriso", "-osirrox", "on", "-indev", iso, "-extract", "/boot/limine/limine.conf", conf],
                    check=True, capture_output=True)
     return conf.read_text()
+
+
+def text_first(disk):
+    """`disk`, an installed one or a system for it, starts "Toren OS (text)" by itself from now on, and not the desktop."""
+    with open(disk, "r+b") as file, mmap.mmap(file.fileno(), 0) as data:
+        start = data.find(b"# Limine configuration\n")
+        if start < 0:
+            raise SystemExit(f"FAIL {disk}: no boot menu")
+        while start >= 0:
+            names = re.findall(rb"^/(.*)$", data[start:start + 65536], re.M)
+            new = b"default_entry: %d\n" % (names.index(b"Toren OS (text)") + 1)
+            # In the place of a comment, so that the file is as long as it was and stays where it is.
+            data[start:start + 23] = new + b"#" * (22 - len(new)) + b"\n"
+            start = data.find(b"# Limine configuration\n", start)
 
 
 def install(pc, has_apps, size="", disk=None):
@@ -425,6 +440,7 @@ def main():
             inside.check(pc)
     say("ok: the file is there after a power-off")
     # Two threads in each core, so that there is something to choose. The last -smp counts.
+    text_first(disk)
     with Machine(out, "allow", qemu, [*alone(), "-vga", "std", "-smp", "4,cores=2,threads=2"], disk) as pc:
         pc.unlock()
         allow_less(pc)
