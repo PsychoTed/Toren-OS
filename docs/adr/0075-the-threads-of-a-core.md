@@ -78,6 +78,8 @@ that service can lower the protection, as it could already do for the next start
   nothing of the group idles, and that is the cost.
 - **Nobody waits for ever.** A group that has had the core for 8 ms gives way when the turn comes to a thread of another one. That CPU asks for the core, the
   others leave it, and then it goes on. Urgent threads ([ADR-0071](0071-graphics-sound-and-other-devices.md)) ask at once.
+  So do light ones since 2027-01-01: those that have used less than 10 ms of the last 40. On a computer with two cores, a web page and the decoder of a film could have
+  both, and the programs that the page waits for got in only every 8 ms. A core gives light threads at most half of its time, as before.
 - **The branch predictors** can be shared by the core's CPUs. When the group changes, each of them gets the barrier (IBPB) before its next program, unless the user has turned it off.
 
 ## What it costs

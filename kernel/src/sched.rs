@@ -55,7 +55,8 @@
 //! the threads that are `current` on CPUs of one core are always of one group, apart from kernel threads, which go with
 //! any. A CPU that finds nothing of the group idles. So that nobody waits for ever, a group that has had the core for
 //! [`TURN_NS`] gives way when a CPU's turn comes to a thread of another one: the CPU asks for the core (`Core::wanted`), and
-//! the others leave it first. A CPU whose core has one thread never gets here.
+//! the others leave it first. A light or an urgent thread asks at once: a web page waits for the answers of other programs, which
+//! have to get in between on a computer with few cores. A CPU whose core has one thread never gets here.
 
 use crate::arch::{self, context};
 use crate::cpu::Threads;
@@ -1484,7 +1485,7 @@ fn schedule_locked() {
     };
     let next = light.or_else(|| in_order(&runnable));
     let siblings = siblings_apart(me);
-    let (first, next) = if siblings == 0 { (first, next) } else { share_core(s, c, me, siblings, current_id, first, next) };
+    let (first, next) = if siblings == 0 { (first, next) } else { share_core(s, c, me, siblings, current_id, (first, next, light.is_some())) };
     let next = match next {
         // The others go on in their order afterwards.
         _ if let Some(i) = first => i,
@@ -1572,13 +1573,14 @@ fn core_of(cpu: usize, siblings: u16) -> &'static mut Core {
     unsafe { &mut (*G.cores.get())[lowest] }
 }
 
-/// `first` (an urgent thread) and `next` (the one whose turn it is) were chosen for CPU `me` without looking at its core.
+/// `first` (an urgent thread) and `next` (a light one, or the one whose turn it is) were chosen for CPU `me` without looking at its core.
 /// Returns what may run beside the others: the same, or something that goes with them. A thread that is passed over
 /// keeps its place in the order, since only the one whose turn it is moves the cursor. Either it is the next one here when
 /// the core may change hands, or another CPU has taken it.
 #[inline(never)]
 fn share_core(
-    s: &Sched, c: &mut [Cpu; MAX_CPUS], me: usize, siblings: u16, current: u64, first: Option<usize>, next: Option<usize>,
+    s: &Sched, c: &mut [Cpu; MAX_CPUS], me: usize, siblings: u16, current: u64,
+    (first, next, is_light): (Option<usize>, Option<usize>, bool),
 ) -> (Option<usize>, Option<usize>) {
     let core = core_of(me, siblings);
     if core.wanted.is_some_and(|(cpu, _)| cpu == me) {
@@ -1602,7 +1604,7 @@ fn share_core(
         let urgent = each(siblings)
             .filter(|&i| c[i].current != NONE)
             .any(|i| s.live()[c[i].current].as_ref().is_some_and(|t| t.urgent.is_some_and(|u| u.may(now))));
-        if !urgent && (first.is_some() || now.saturating_sub(core.since) >= TURN_NS) {
+        if !urgent && (first.is_some() || is_light || now.saturating_sub(core.since) >= TURN_NS) {
             core.wanted = Some((me, group(choice)));
             each(siblings).filter(|&i| c[i].current != c[i].idle).for_each(arch::smp::kick);
         }
