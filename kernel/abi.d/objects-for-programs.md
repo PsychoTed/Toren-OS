@@ -1,0 +1,1 @@
+`mem_create` (21) with 1 as `source`: a program that Toren itself needs gets an object in the memory for ordinary programs, beside its page quota. `tfs-server` has the parts of files that programs map there (ADR-0039, ADR-0052).

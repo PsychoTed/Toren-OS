@@ -426,11 +426,12 @@ const RESERVE_FOR_PROGRAMS: u64 = ((64 + 48) << 20) / PAGE_SIZE;
 const RESERVE_FRAMES: u64 = 3;
 
 /// What is kept for the kernel and the programs of `Account::Trusted` when there are `total` pages of memory, and a
-/// frame of the screen is `frame` pages (ADR-0039, section 1). Together at most a quarter.
+/// frame of the screen is `frame` pages (ADR-0039, section 1). Together at most a quarter. What the file service holds for
+/// ordinary programs is their memory, but the page tables for it are its own (DOS-351).
 const fn reserve_of(total: u64, frame: u64) -> Reserve {
     let share = total / 50;
     let kernel = if share > RESERVE_FOR_KERNEL { share } else { RESERVE_FOR_KERNEL };
-    let trusted = RESERVE_FOR_PROGRAMS + frame.saturating_mul(RESERVE_FRAMES);
+    let trusted = RESERVE_FOR_PROGRAMS + frame.saturating_mul(RESERVE_FRAMES) + addrspace::tables_to_lend(total);
     let (needed, most) = (trusted.saturating_add(kernel), total / 4);
     if needed <= most {
         return Reserve { kernel, trusted };
@@ -447,9 +448,9 @@ const _: () = {
     let small = reserve_of(256 * MIB, FULL_HD);
     assert!(small.kernel + small.trusted == 64 * MIB && small.kernel > 10 * MIB);
     let laptop = reserve_of(1024 * MIB, FULL_HD);
-    assert!(laptop.kernel == 32 * MIB && laptop.trusted == 112 * MIB + 3 * FULL_HD);
+    assert!(laptop.kernel == 32 * MIB && laptop.trusted == 112 * MIB + 3 * FULL_HD + 3 * MIB);
     let desktop = reserve_of(8192 * MIB, UHD);
-    assert!(desktop.kernel == 8192 * MIB / 50 && desktop.trusted == 112 * MIB + 3 * UHD);
+    assert!(desktop.kernel == 8192 * MIB / 50 && desktop.trusted == 112 * MIB + 3 * UHD + 24 * MIB);
 };
 
 /// The system's reserve on this machine.

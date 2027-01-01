@@ -835,12 +835,19 @@ fn mem_map_lent([addr, len, flags, object, code, first]: [u64; 6]) -> (u64, u64)
 /// long as it exists. Value: a handle with READ, WRITE, MAP and REVOKE,
 /// transferable. With `source` it has the caller's own pages from there, which nobody can write to, and the handle has no WRITE
 /// (`AddressSpace::lend`).
+///
+/// With `FOR_APPS` as `source` a program that Toren itself needs gets zeroed pages of the memory for ordinary programs, beside its
+/// quota (`AddressSpace::create_object_for_apps`).
 fn mem_create(pages: u64, source: u64) -> (u64, u64) {
+    /// No address of pages.
+    const FOR_APPS: u64 = 1;
     use crate::cap::{Object, flags, rights};
     use crate::mm::memobj::CreateError;
     let Some(p) = crate::sched::current_process() else { return (INVALID_ARGUMENT, 0) };
-    let lent = source != 0;
-    let made = if lent {
+    let lent = source != 0 && source != FOR_APPS;
+    let made = if source == FOR_APPS {
+        p.space().create_object_for_apps(pages)
+    } else if lent {
         p.space().lend(source, pages, p.page_limit())
     } else if p.account() == crate::mm::frame::Account::Apps {
         let short = |e: &CreateError| matches!(e, CreateError::NoMemory);
