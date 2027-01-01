@@ -635,6 +635,7 @@ extern "C" fn ap_main() -> ! {
     while cpu::rdtsc() < until {
         apic::check_step();
     }
+    super::clock_speed::start(index);
     PERCPU[index].online.store(true, Ordering::Release);
     ONLINE.fetch_add(1, Ordering::AcqRel);
     crate::sched::ap_idle()

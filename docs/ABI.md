@@ -614,7 +614,7 @@ code below is stable (`user/libtoren/src/sysinfo.rs` reads them). Offsets are in
 | | 4 | memory-map region: 0 base, 8 length, 16 Limine type (0 usable, 1 reserved, 2 ACPI reclaimable, 3 ACPI NVS, 4 bad, 5 bootloader reclaimable, 6 kernel and modules, 7 framebuffer) |
 | | 5 (ABI `swap`), only with a disk to swap to | 0 room on the disk, 8 what programs have that is stowed, 16 the memory that it takes, 24 the room on the disk that it takes, 32 written to the disk and 40 read from it since the start (bytes) |
 | 2 cpu | 1 | 0 CPUs (ACPI) u32, 4 online u32, 8 family, 12 model, 16 stepping (u32), 24 vendor [12], 40 model name [48] |
-| | 2 | per CPU: 0 index u32, 4 1 if known u32, 8 hardware id u64, 16 capacity, 20 package, 24 core, 28 SMT thread, 32 L2 domain, 36 LLC domain, 40 NUMA node (u32), 48 running thread [32] ("" = none) |
+| | 2 | per CPU: 0 index u32, 4 1 if known u32, 8 hardware id u64, 16 capacity, 20 package, 24 core, 28 SMT thread, 32 L2 domain, 36 LLC domain, 40 NUMA node (u32), 48 running thread [32] ("" = none), and the speed in MHz, 0 where not known (u32, ABI `cpu-speed`): 80 in its last working time, 84 at the start, before Toren asked for the highest, 88 what was asked for |
 | 3 irq | 1 | counter name: 0 index u32, 8 name [16] |
 | | 2 | per CPU: 0 index u32, 4 count n u32, 8 n × u64 counters in index order |
 | 4 processes | 1 | 0 thread switches, 8 orphaned DMA pages |
