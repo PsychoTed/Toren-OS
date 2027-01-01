@@ -1596,6 +1596,7 @@ fn test_pinned_fairness() -> bool {
 /// The threads of a core do what is chosen (DOS-267), and the choice can be changed while everything runs: three groups that compute, one of them
 /// with as many threads as there are CPUs and one with a single thread, and kernel threads beside them. The scheduler counts what comes
 /// together, in this test and in all others. Each group gets its share, though the large one alone could keep every core.
+/// Last comes a virtual machine's thread, which `Guard` keeps apart also where web pages are not.
 /// Without cores that have two threads there is nothing to share, and only the shares are looked at.
 #[cfg(feature = "selftest")]
 fn test_core_groups() -> bool {
@@ -1603,7 +1604,7 @@ fn test_core_groups() -> bool {
     use crate::sched;
     use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
     static STOP: AtomicBool = AtomicBool::new(false);
-    static RAN: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+    static RAN: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
     static WHERE: AtomicU16 = AtomicU16::new(0);
     STOP.store(false, Ordering::SeqCst);
     let threads = sched::list().len();
@@ -1612,28 +1613,43 @@ fn test_core_groups() -> bool {
     let chosen = sched::sharing();
     // As on a computer with more cores, and then as on this one.
     let had = sched::give_pages_cores(true);
+    const GUEST: usize = 3;
+    fn compute(group: usize) {
+        match group {
+            GUEST => sched::join_as_guest(),
+            // Only the first group is one that `Guard` has to keep apart.
+            _ => sched::join_test_group(group as u32 + 1, group == 0),
+        }
+        let mut last = 0;
+        while !STOP.load(Ordering::Relaxed) {
+            // Counts ticks in which it ran, not rounds: QEMU's CPUs differ in speed.
+            let now = crate::time::ticks();
+            if now != last {
+                RAN[group].fetch_add(1, Ordering::Relaxed);
+                WHERE.fetch_or(1 << arch::cpu_index(), Ordering::Relaxed);
+                last = now;
+            }
+            core::hint::spin_loop();
+        }
+    }
     let mut ok = true;
     for (group, count) in [(0, cpus), (1, 2), (2, 1)] {
         for _ in 0..count {
-            ok &= sched::spawn("test-core-group", move || {
-                // Only the first group is one that `Guard` has to keep apart.
-                sched::join_test_group(group as u32 + 1, group == 0);
-                let mut last = 0;
-                while !STOP.load(Ordering::Relaxed) {
-                    // Counts ticks in which it ran, not rounds: QEMU's CPUs differ in speed.
-                    let now = crate::time::ticks();
-                    if now != last {
-                        RAN[group].fetch_add(1, Ordering::Relaxed);
-                        WHERE.fetch_or(1 << arch::cpu_index(), Ordering::Relaxed);
-                        last = now;
-                    }
-                    core::hint::spin_loop();
-                }
-            })
-            .is_ok();
+            ok &= sched::spawn("test-core-group", move || compute(group)).is_ok();
         }
     }
-    for (how, cores) in [(Threads::Apart, true), (Threads::One, true), (Threads::Guard, true), (Threads::Guard, false), (Threads::Shared, true), (Threads::Apart, false)] {
+    for (how, cores, guest) in [
+        (Threads::Apart, true, false),
+        (Threads::One, true, false),
+        (Threads::Guard, true, false),
+        (Threads::Guard, false, false),
+        (Threads::Shared, true, false),
+        (Threads::Apart, false, false),
+        (Threads::Guard, false, true),
+    ] {
+        if guest {
+            ok &= sched::spawn("test-core-guest", || compute(GUEST)).is_ok();
+        }
         sched::give_pages_cores(cores);
         let changed = sched::set_sharing(how);
         // One that is about to leave its CPU could still count a tick there.
@@ -1646,14 +1662,14 @@ fn test_core_groups() -> bool {
         let ran = RAN.each_ref().map(|n| n.load(Ordering::SeqCst));
         let ran_on = WHERE.load(Ordering::SeqCst);
         let [together, wrong, changes] = [0, 1, 2].map(|i| after[i] - before[i]);
-        let apart = how == Threads::Apart || how == Threads::Guard && cores;
-        let good = changed && wrong == 0 && (apart || changes <= 1) && ran.iter().all(|&n| n >= 3)
+        let apart = how == Threads::Apart || how == Threads::Guard && (cores || guest);
+        let good = changed && wrong == 0 && (apart || changes <= 1) && ran[..if guest { GUEST + 1 } else { GUEST }].iter().all(|&n| n >= 3)
             && (!apart || seconds == 0 || together > 0 && changes > 0)
             && (seconds == 0 || (how == Threads::One) == (ran_on & seconds == 0));
         // Only then: `selftest --json` has the console for itself.
         if !good || crate::test::takes_lines() {
             crate::test::line(format_args!(
-                "core_groups how={how:?} cores={cores} ticks={ran:?} cpus={ran_on:#x} together={together} changes={changes} wrong={wrong} {}",
+                "core_groups how={how:?} cores={cores} guest={guest} ticks={ran:?} cpus={ran_on:#x} together={together} changes={changes} wrong={wrong} {}",
                 if good { "ok" } else { "bad" }
             ));
         }

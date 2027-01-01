@@ -1305,7 +1305,8 @@ pub fn pages_have_cores() -> bool {
 
 /// Returns what was so before.
 pub fn give_pages_cores(give: bool) -> bool {
-    !FEW_CORES.swap(!give, Ordering::Relaxed)
+    // Under the lock: one decision of the scheduler sees one rule.
+    with(|_, _| !FEW_CORES.swap(!give, Ordering::Relaxed))
 }
 
 /// The current process has locked itself in, with this thread as its only one.
@@ -1670,7 +1671,17 @@ pub fn core_counts() -> [u64; 3] {
 /// The current thread belongs to `group` from now on, which is no process's.
 #[cfg(feature = "selftest")]
 pub fn join_test_group(group: u32, guarded: bool) {
-    let group = 1 << 60 | u64::from(group);
+    join(1 << 60 | u64::from(group), guarded);
+}
+
+/// The current thread counts as one that runs a virtual machine.
+#[cfg(feature = "selftest")]
+pub fn join_as_guest() {
+    join(ALONE | 1 << 60, true);
+}
+
+#[cfg(feature = "selftest")]
+fn join(group: Group, guarded: bool) {
     with(|s, c| {
         let t = s.at(c[arch::cpu_index()].current);
         (t.group, t.guarded) = (group, guarded);
