@@ -136,7 +136,7 @@ class Disks:
             f"SELECTOR_IMAGE={WORK / 'selector.img'}", f"SELECTOR_SPARSE={self.selector}")
         self.unsigned, self.changed = WORK / "unsigned-slot.img", WORK / "changed-slot.img"
         shutil.copyfile(self.system, self.unsigned)
-        run("mcopy", "-o", "-i", self.unsigned, "vendor/limine/BOOTX64.EFI", "::/EFI/BOOT/BOOTX64.EFI")
+        run("mcopy", "-o", "-i", self.unsigned, "vendor/limine-12.13.0/BOOTX64.EFI", "::/EFI/BOOT/BOOTX64.EFI")
         kernel = subprocess.run(["mcopy", "-i", self.system, "::/boot/kernel", "-"], check=True, stdout=subprocess.PIPE)
         shutil.copyfile(self.system, self.changed)
         changed_kernel = WORK / "changed-kernel"

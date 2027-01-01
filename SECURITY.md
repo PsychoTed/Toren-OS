@@ -35,7 +35,9 @@ SECURITY\_MODEL.md is broken.
 
 ## What we promise
 
-* To respond and acknowledge as soon as we can (it is a hobby project, so it may take days).
+* To take every report as soon as we can. Toren is a small project with very few people, so we promise no response time:
+  it may take days, and longer when somebody is away. Times will be promised when there are enough people to keep them.
+* To say so openly if a fault cannot be fixed soon, so that people can decide for themselves.
 * To fix, document in CHANGELOG.md and credit the reporter (if they wish).
 * No security marketing: issues are described as they are.
 

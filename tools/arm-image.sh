@@ -2,7 +2,7 @@
 # Makes a boot disk for the aarch64 kernel: a FAT32 file system with Limine, the kernel and the
 # user programs as boot modules (`make run-arm`, tests/aarch64.sh).
 #
-#   LIMINE_DIR=vendor/limine tools/arm-image.sh IMAGE KERNEL "BOOT LINE" [MODULE...]
+#   LIMINE_DIR=vendor/limine-12.13.0 tools/arm-image.sh IMAGE KERNEL "BOOT LINE" [MODULE...]
 #
 # RESOLUTION: the screen mode to ask for; empty takes the one that is there.
 # LIMINE_VERBOSE: if set, Limine tells on the screen what it does.
@@ -25,7 +25,7 @@ trap 'rm -f "$config"' EXIT
 rm -f "$image"
 mformat -C -i "$image" -T 262144 -h 64 -s 32 -F ::
 mmd -i "$image" ::/EFI ::/EFI/BOOT ::/boot ::/boot/limine ::/boot/user
-mcopy -i "$image" "${LIMINE_DIR:-vendor/limine}/BOOTAA64.EFI" ::/EFI/BOOT/BOOTAA64.EFI
+mcopy -i "$image" "${LIMINE_DIR:-vendor/limine-12.13.0}/BOOTAA64.EFI" ::/EFI/BOOT/BOOTAA64.EFI
 mcopy -i "$image" "$kernel" ::/boot/kernel
 mcopy -i "$image" "$config" ::/boot/limine/limine.conf
 [ $# -eq 0 ] || mcopy -i "$image" "$@" ::/boot/user/

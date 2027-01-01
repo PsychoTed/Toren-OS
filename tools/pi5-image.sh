@@ -2,10 +2,7 @@
 # Makes an SD card image for the Raspberry Pi 5 (docs/AARCH64.md, "Raspberry Pi 5").
 #
 #   make check-arm user-arm
-#   UBOOT=u-boot.bin PI_FIRMWARE=DIR LIMINE_DIR=vendor/limine tools/pi5-image.sh IMAGE "BOOT LINE"
-#
-# LIMINE_DIR holds a BOOTAA64.EFI built from Limine's source with tools/limine-el2-mmu-off.patch
-# (docs/AARCH64.md): the released one stops on a Pi 5.
+#   UBOOT=u-boot.bin PI_FIRMWARE=DIR tools/pi5-image.sh IMAGE "BOOT LINE"
 #
 # Neither of these two is in the repository, and neither is part of Toren:
 #   UBOOT        U-Boot 2026.07 or newer, built from rpi_arm64_defconfig with CONFIG_BOOTDELAY=-2,
