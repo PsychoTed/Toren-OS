@@ -15,12 +15,12 @@ use crate::{End, HostError, Pipe, Source};
 use alloc::vec::Vec;
 
 /// A group has so many at most, for hosts with little memory or few addresses.
-pub const MAX_DIRECT: usize = 256;
+pub const MAX_DIRECT: usize = 384;
 
 pub(super) struct DirectPipe<R> {
     ring: R,
-    /// The processes that read and write, and whether each has the memory. One can do both, such as a program with a thread
-    /// that waits for others.
+    /// The processes that read and write there, and whether each has the memory. One can do both, such as a program with a
+    /// thread that waits for others. The reader can have the end that writes too, and then it writes through the group.
     sides: [(u32, bool); 2],
     /// The counts of changes without what is counted in the memory, once that is the pipe.
     bases: Option<[u64; 2]>,
@@ -100,8 +100,11 @@ impl<F: HasOpenFiles, M: Memory> Group<F, M> {
         }
     }
 
-    /// `process` has written to the pipe. Offer it to both if that is worth it, and possible: one process has each end, and
-    /// two of them trust each other as much as programs of one user do.
+    /// `process` has written to the pipe. Offer it to both if that is worth it, and possible: one process reads, no third one has
+    /// an end, and the two trust each other as much as programs of one user do.
+    ///
+    /// The reader may have kept the other end, as programs do that send it to a server and wait for its answers. If it writes
+    /// too, that comes here and ends the memory, as with everything else that is not reading and writing by these two.
     pub(super) fn offer_direct(&mut self, pipe: Pipe, process: u32) {
         let own = self.processes.get(&process);
         // Otherwise it was refused.
@@ -114,24 +117,31 @@ impl<F: HasOpenFiles, M: Memory> Group<F, M> {
             return;
         }
         let holds = |end| {
-            let mut all = self.processes.iter().filter_map(move |(number, process)| {
+            self.processes.iter().filter_map(move |(number, process)| {
                 let count = process.holds.get(&Hold::End(pipe, end))?;
                 Some((*number, *count, process.confined.is_some()))
-            });
-            // The only one, if it is.
-            all.next().filter(|_| all.next().is_none())
+            })
         };
-        let (Some(reader), Some(writer)) = (holds(End::Read), holds(End::Write)) else {
+        let mut readers = holds(End::Read);
+        let (Some(reader), None) = (readers.next(), readers.next()) else {
             return;
         };
-        let is_all = self.pipes.is_held_only(pipe, [reader.1, writer.1]);
-        if writer.0 != process || reader.2 || writer.2 || !is_all {
+        let (mut writes, mut confined) = (0u32, reader.2);
+        for writer in holds(End::Write) {
+            if writer.0 != process && writer.0 != reader.0 {
+                return;
+            }
+            writes = writes.saturating_add(writer.1);
+            confined |= writer.2;
+        }
+        // Or an end is on its way to somebody.
+        if confined || !self.pipes.is_held_only(pipe, [reader.1, writes]) {
             return;
         }
         let Some(ring) = M::new_ring() else {
             return;
         };
-        let sides = [(reader.0, false), (writer.0, false)];
+        let sides = [(reader.0, false), (process, false)];
         let direct = DirectPipe {
             ring,
             sides,
@@ -140,9 +150,10 @@ impl<F: HasOpenFiles, M: Memory> Group<F, M> {
         self.direct.insert(pipe, direct);
         // Once, also if it has both.
         let other = (reader.0 != process).then_some(reader.0);
-        for process in [Some(process), other].into_iter().flatten() {
-            if let Some(process) = self.processes.get_mut(&process) {
-                process.offered.push(pipe);
+        for (process, writes) in [(Some(process), true), (other, false)] {
+            let process = process.and_then(|process| self.processes.get_mut(&process));
+            if let Some(process) = process {
+                process.offered.push((pipe, writes));
             }
         }
     }
