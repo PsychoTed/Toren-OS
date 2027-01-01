@@ -14,7 +14,7 @@ const SCREEN: Screen = Screen {
     height: 600,
     millimetres: (0, 0),
     refresh: 60_000,
-    scale: 1,
+    scale: PIXEL,
     card: Some(0xe280),
 };
 
@@ -114,7 +114,7 @@ impl Host for Log {
             assert!(picture.stride >= width * 4);
             let end = picture.offset + picture.stride * (height - 1) + width * 4;
             assert!(end <= *picture.memory, "outside the memory");
-            if content.layers.len() == 1 {
+            if content.layers.len() == 1 && picture.scale == content.scale {
                 let whole = (content.width, content.height, content.scale);
                 assert_eq!(whole, (picture.width, picture.height, picture.scale));
                 assert_eq!((layer.x, layer.y), (0, 0));
@@ -1583,11 +1583,12 @@ proptest! {
         crop in prop::option::of([0..25_600u32, 0..25_600, 1..25_600, 1..25_600]),
         size in prop::option::of([1..300u32, 1..300]),
         scale in 1..4u32,
+        screen in prop::option::of(60..600u32),
         at in [0..100u32, 0..100],
     ) {
         let pool = Rc::new(RefCell::new(Pool { memory: 40_000u32, len: 40_000 }));
         let buffer = Buffer { pool, offset: 0, stride: 400, width: 100, height: 100, opaque: true };
-        let Ok(fit) = Fit::new(&buffer, scale, crop, size) else {
+        let Ok(fit) = Fit::new(&buffer, scale, crop, size, screen) else {
             return Ok(());
         };
         let memory = 40_000;
@@ -1617,7 +1618,7 @@ proptest! {
     /// and in the end no window is left.
     #[test]
     fn any_requests(
-        requests in prop::collection::vec((1..42u32, 0..14u16, prop::collection::vec(prop_oneof![4 => 0..40u32, 1 => 0..500u32, 1 => any::<u32>()], 0..7)), 0..60),
+        requests in prop::collection::vec((1..44u32, 0..14u16, prop::collection::vec(prop_oneof![4 => 0..40u32, 1 => 0..500u32, 1 => any::<u32>()], 0..7)), 0..60),
         cut in 1..40usize,
         kind in 0..3,
     ) {
@@ -1652,6 +1653,9 @@ proptest! {
         s.send(40, 1, &[41]);
         s.client.receive(&mut s.log, &[], [40_000]).unwrap();
         s.send(41, 1, &[0, 0, 400, 0, 0]);
+        s.bind(14, "wp_fractional_scale_manager_v1", 42);
+        s.send(42, 1, &[43, SURFACE]);
+        s.client.set_scale(60 + cut as u32 * 9);
         for (object, opcode, words) in requests {
             let mut data = Vec::new();
             event(&mut data, object, opcode, |e| words.iter().for_each(|w| e.uint(*w)));
@@ -1681,6 +1685,107 @@ proptest! {
     }
 }
 
+const FRACTIONS: u32 = 50;
+const FRACTION: u32 = 51;
+/// 125 %.
+const QUARTER: u32 = PIXEL + PIXEL / 4;
+
+/// As [`with_viewport`], on a screen with one and a quarter pixels for each unit.
+fn on_a_quarter() -> Session {
+    let mut s = with_viewport();
+    s.client.set_scale(QUARTER);
+    s.bind(14, "wp_fractional_scale_manager_v1", FRACTIONS);
+    s.events();
+    s.send(FRACTIONS, 1, &[FRACTION, SURFACE]);
+    assert_eq!(s.events(), [(FRACTION, 0, vec![QUARTER])]);
+    s
+}
+
+#[test]
+fn pictures_for_a_screen_without_a_whole_scale_are_shown_as_they_are() {
+    let mut s = on_a_quarter();
+    s.send(VIEWPORT, 2, &[80, 80]);
+    s.show(SURFACE, BUFFER);
+    assert_eq!(s.lines(), ["100x100 at 0: 0,0 100x100"]);
+    // What changed, in units and in pixels.
+    s.send(SURFACE, 2, &[1, 2, 3, 4]);
+    s.send(SURFACE, 9, &[7, 8, 9, 10]);
+    s.show(SURFACE, BUFFER);
+    assert_eq!(s.lines(), ["100x100 at 0: 1,2 4x6 7,8 9x10"]);
+    // A part of it: 41 units are 51.25 pixels, which the program rounds in one way or the other.
+    for side in [51, 52] {
+        s.send(VIEWPORT, 1, &fixed([0, 0, side, side]));
+        s.send(VIEWPORT, 2, &[41, 41]);
+        s.show(SURFACE, BUFFER);
+        assert_eq!(
+            s.lines(),
+            [format!("{side}x{side} at 0: 0,0 {side}x{side}")]
+        );
+    }
+    // The mouse counts in units.
+    s.events();
+    s.client
+        .pointer(SURFACE, [2560, 256], PointerEvent::Motion, 1);
+    let entered = s.events().into_iter().find(|event| event.0 == POINTER);
+    assert_eq!(entered.unwrap().2[2..], fixed([10, 1]));
+    // Without its own shadow: 8 units are 10 pixels.
+    s.send(VIEWPORT, 1, &[-256i32 as u32; 4]);
+    s.send(VIEWPORT, 2, &[80, 80]);
+    s.send(XDG, 3, &[8, 8, 64, 64]);
+    s.show(SURFACE, BUFFER);
+    assert_eq!(s.lines(), ["80x80 at 4040: 0,0 80x80"]);
+    // The screen changes, and the program hears it.
+    s.events();
+    s.client.set_scale(2 * PIXEL);
+    assert_eq!(s.events(), [(FRACTION, 0, vec![2 * PIXEL])]);
+    // And no more when it does not want to.
+    s.send(FRACTION, 0, &[]);
+    s.events();
+    s.client.set_scale(QUARTER);
+    assert_eq!(s.events(), []);
+}
+
+#[test]
+fn a_part_for_the_screen_in_a_window_for_a_whole_scale() {
+    // As Firefox does: the window itself is GTK's, which draws two pixels for each unit, and all that is to be seen is
+    // in a part with the screen's pixels.
+    let mut s = Session::with_part();
+    s.client.set_scale(QUARTER);
+    s.bind(12, "wp_viewporter", VIEWPORTER);
+    s.send(VIEWPORTER, 1, &[VIEWPORT, PART]);
+    s.bind(14, "wp_fractional_scale_manager_v1", FRACTIONS);
+    s.send(VIEWPORT, 2, &[8, 8]);
+    s.send(SUBSURFACE, 1, &[4, 8]);
+    s.send(PART, 6, &[]);
+    s.send(SURFACE, 8, &[2]);
+    s.show(SURFACE, BUFFER);
+    // Without a word about the scale for the part: as Firefox does with its menus. 50 units are 62.5 pixels.
+    let shown = ["0: 100x100 at 0,0", "1: 10x10 at 5,10", "63x63: 0,0 63x63"];
+    assert_eq!(s.lines(), shown);
+    // Only what changed in the part.
+    s.send(SUBSURFACE, 5, &[]);
+    s.send(PART, 9, &[1, 2, 3, 4]);
+    s.show(PART, SMALL);
+    assert_eq!(s.lines()[2], "63x63: 6,12 3x4");
+    // And in the window.
+    s.send(SURFACE, 9, &[10, 20, 2, 2]);
+    s.show(SURFACE, BUFFER);
+    assert_eq!(s.lines()[2], "63x63: 6,12 2x2");
+}
+
+#[test]
+fn scales_that_make_no_sense() {
+    for (object, opcode, words, error) in [
+        (FRACTIONS, 1, &[FREE, SURFACE][..], (FRACTIONS, 0)),
+        (FRACTIONS, 1, &[FREE, BUFFER], (1, 0)),
+        (FRACTIONS, 2, &[], (FRACTIONS, 1)),
+        (FRACTION, 1, &[], (FRACTION, 1)),
+    ] {
+        let refused = on_a_quarter().refused(object, opcode, words);
+        assert_eq!(refused, error, "{object} {opcode} {words:?}");
+    }
+}
+
 #[test]
 fn another_scale_is_told_and_the_last_picture_drawn_again() {
     const OLD: u32 = 60;
@@ -1696,9 +1801,10 @@ fn another_scale_is_told_and_the_last_picture_drawn_again() {
         s.try_send(REGISTRY, 0, bind).unwrap();
     }
     s.events();
-    s.client.set_scale(1);
+    s.client.set_scale(PIXEL);
     assert_eq!(s.events(), []);
-    s.client.set_scale(2);
+    // What does not know of parts of a pixel draws for the next whole number.
+    s.client.set_scale(PIXEL + PIXEL / 4);
     // The first version has no event for it.
     assert_eq!(s.events(), [(NEW, 3, vec![2]), (NEW, 2, vec![])]);
 
@@ -1837,7 +1943,7 @@ fn without_a_graphics_card() {
     };
     s.send(1, 1, &[REGISTRY]);
     let names: Vec<u32> = s.events().iter().map(|(_, _, words)| words[0]).collect();
-    assert_eq!(names, Vec::from_iter(1..=12));
+    assert_eq!(names, Vec::from_iter((1..=12).chain([14])));
     let bind = |e: &mut Event<'_>| {
         e.uint(13);
         e.string("zwp_linux_dmabuf_v1");

@@ -3,7 +3,7 @@
 //! What a program draws on, and the arithmetic of its rectangles.
 
 use crate::positioner::Positioner;
-use crate::{Layer, Picture, Rect, Stretch};
+use crate::{Layer, PIXEL, Picture, Rect, Stretch};
 use alloc::collections::VecDeque;
 use alloc::rc::Rc;
 use alloc::string::String;
@@ -288,13 +288,15 @@ pub struct Surface<M> {
     pub next: Next<M>,
     /// Its `wp_viewport`.
     pub viewport: Option<u32>,
+    /// Its `wp_fractional_scale_v1`.
+    pub fraction: Option<u32>,
     /// Pixels of its pictures for each of the program's units, as the program says.
     pub buffer_scale: u32,
     /// The part of its pictures that it shows, in 256ths of a unit.
     pub crop: Option<[u32; 4]>,
     /// The size in which it shows that, in units.
     pub size: Option<[u32; 2]>,
-    /// Pixels for each unit, as [`Fit`] has them. All that counts in pixels here and in a window counts in those.
+    /// Parts of a pixel for each unit, as [`Fit`] has them. All that counts in pixels here and in a window counts in those.
     pub scale: u32,
     pub geometry: Option<Area>,
     /// The part of the last picture that the window shows, and how it shows the picture.
@@ -352,10 +354,11 @@ impl<M> Default for Surface<M> {
             hold: None,
             next: Next::default(),
             viewport: None,
+            fraction: None,
             buffer_scale: 1,
             crop: None,
             size: None,
-            scale: 1,
+            scale: PIXEL,
             geometry: None,
             view: None,
             frames: Vec::new(),
@@ -370,12 +373,35 @@ impl<M> Default for Surface<M> {
     }
 }
 
-/// The pixels of `area`, whose units have `scale` pixels, that are inside `view`. They count from its corner.
+/// So many units in pixels of this `scale`, to the nearest one.
+pub fn pixels(units: i32, scale: u32) -> i64 {
+    let parts = i64::from(units).saturating_mul(scale.into());
+    let half = i64::from(PIXEL / 2);
+    parts.saturating_add(half).div_euclid(i64::from(PIXEL))
+}
+
+/// So many pixels of this `scale` in units, to the nearest one.
+pub fn units(pixels: u32, scale: u32) -> i32 {
+    let parts = u64::from(pixels).saturating_mul(PIXEL.into());
+    let half = u64::from(scale >> 1);
+    let units = parts.saturating_add(half).checked_div(scale.into());
+    units.map_or(0, |n| i32::try_from(n).unwrap_or(i32::MAX))
+}
+
+/// The pixels that show some of `area`, whose units have `scale` parts of one, and that are inside `view`. They count
+/// from its corner.
 pub fn clip(area: Area, scale: u32, view: Rect) -> Option<Rect> {
     let [x, y, width, height] = area.map(|n| i64::from(n).saturating_mul(scale.into()));
+    let whole = i64::from(PIXEL);
     let cut = |start: i64, len: i64, from: u32, room: u32| {
-        let start = start.saturating_sub(from.into());
-        let end = start.saturating_add(len).clamp(0, room.into());
+        let end = start.saturating_add(len);
+        let end = end
+            .saturating_add(whole)
+            .saturating_sub(1)
+            .div_euclid(whole);
+        let start = start.div_euclid(whole);
+        let [start, end] = [start, end].map(|n| n.saturating_sub(from.into()));
+        let end = end.clamp(0, room.into());
         let start = start.clamp(0, room.into());
         (start as u32, end.saturating_sub(start).max(0) as u32)
     };
@@ -430,7 +456,7 @@ impl<M> Layer<'_, M> {
 pub struct Fit {
     pub width: u32,
     pub height: u32,
-    /// Pixels for each of the program's units.
+    /// Parts of a pixel for each of the program's units.
     pub scale: u32,
     /// The picture's pixel that is the first one here.
     corner: [u32; 2],
@@ -439,19 +465,21 @@ pub struct Fit {
 }
 
 impl Fit {
-    /// `scale` is the picture's, `crop` in 256ths of a unit, `size` in units. The error is one of `wp_viewport`.
+    /// `scale` is the picture's in whole pixels, `crop` in 256ths of a unit, `size` in units. `screen` is the
+    /// screen's scale, if the program can draw for any. The error is one of `wp_viewport`.
     pub fn new<M>(
         buffer: &Buffer<M>,
         scale: u32,
         crop: Option<[u32; 4]>,
         size: Option<[u32; 2]>,
+        screen: Option<u32>,
     ) -> Result<Fit, (u32, &'static str)> {
         let whole = [buffer.width, buffer.height];
         if crop.is_none() && size.is_none() {
             return Ok(Fit {
                 width: buffer.width,
                 height: buffer.height,
-                scale,
+                scale: scale.saturating_mul(PIXEL),
                 corner: [0, 0],
                 stretch: None,
             });
@@ -480,6 +508,24 @@ impl Fit {
         if size.iter().any(|side| *side > most) {
             return Err((0, "a size that is too large"));
         }
+        // Drawn for the screen: its pixels are the picture's. The program had to round the size, and how is its choice.
+        let is_drawn_for = |screen: u32| {
+            (0..2).all(|axis| {
+                let parts = (len[axis] >> 8).saturating_mul(PIXEL);
+                let meant = size[axis].saturating_mul(screen);
+                let is_whole = start[axis].is_multiple_of(256) && len[axis].is_multiple_of(256);
+                is_whole && parts.abs_diff(meant) < PIXEL
+            })
+        };
+        if let Some(scale) = screen.filter(|screen| is_drawn_for(*screen)) {
+            return Ok(Fit {
+                width: len[0] >> 8,
+                height: len[1] >> 8,
+                scale,
+                corner: start.map(|n| n >> 8),
+                stretch: None,
+            });
+        }
         // As many pixels as it takes to show all that the picture has.
         let needed = |axis: usize| len[axis].div_ceil(size[axis].saturating_mul(256).max(1));
         let room = |axis: usize| most.checked_div(size[axis]).unwrap_or(1);
@@ -493,7 +539,7 @@ impl Fit {
         Ok(Fit {
             width: shown[0],
             height: shown[1],
-            scale,
+            scale: scale.saturating_mul(PIXEL),
             corner: if is_same {
                 start.map(|n| n >> 8)
             } else {
@@ -520,8 +566,17 @@ impl Fit {
     /// The part that a window shows: programs that draw their own shadows say where the window itself is.
     pub fn view(&self, geometry: Option<Area>) -> Rect {
         let whole = self.whole();
-        geometry
-            .and_then(|area| clip(area, self.scale, whole))
+        let clamp = |n: i64| n.clamp(i32::MIN.into(), i32::MAX.into()) as i32;
+        let area = geometry.map(|[x, y, width, height]| {
+            let side = |start: i32, len: i32| {
+                let first = pixels(start, self.scale);
+                let end = pixels(start.saturating_add(len), self.scale);
+                (clamp(first), clamp(end.saturating_sub(first)))
+            };
+            let ((x, width), (y, height)) = (side(x, width), side(y, height));
+            [x, y, width, height]
+        });
+        area.and_then(|area| clip(area, PIXEL, whole))
             .unwrap_or(whole)
     }
 
