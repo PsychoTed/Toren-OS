@@ -87,6 +87,23 @@ Steam for Windows on the ThinkPad above, from the same disk with 5 GB, seconds a
 
 It costs one page for each tree in `tfs-server`, and in each program that asks much at most a few hundred KiB for the answers.
 
+## Amendment, 2027-01-01: what is in files
+
+A browser takes a film in a file apart by looking for each picture (`lseek`) and reading a few KiB there. Each of these pairs was up to five questions to other
+programs: two about the position, which the service for Linux programs kept because the file had come from another process, and three to `tfs-server` for 8 KiB. On the
+ThinkPad, Firefox stood still for about a second at each key frame of a 1440p film that it had already fetched. On Linux the same takes 6 to 15 ms.
+
+- **The position comes back.** When a process asks about a position and is the only one left that has the open file, the service says so, and the process keeps the
+  position itself, as it does for files that it opened. It tells the service when it gives the file to somebody else. Nobody else can get the file any other way.
+- **Small reads are read ahead.** When a program reads less than 64 KiB, near where it read in the same file just before, the library asks for 64 KiB and keeps them (two such
+  parts in a process, 128 KiB at most). They are worth something for as long as the file's count stays, like all other answers: each write raises it. If a part
+  was of no use before the file changed, nothing is read ahead for the next eight reads.
+- **Memory that programs share** (`TREE_MAP`) changes without anybody hearing of it. So the count goes up when a program gets such memory to write in, and from then on the
+  server says with each answer that it must not be kept.
+
+`linux/tests/programs/speed.rs`, 40 pieces of 8 KiB, each looked for, in QEMU without KVM: 23.7 ms before, 7.8 ms after, both for a file that the program has opened itself and for
+one from another process.
+
 ## Considered
 
 - **Keep answers for a short time**, such as a second. Simple, but wrong for that second. Programs that make a file and look for it from another process would fail now and then.

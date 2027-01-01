@@ -651,7 +651,7 @@ fn load(address: usize) -> Option<u64> {
 
 /// How often the secret is in these parts of the runtime's memory.
 fn look(stack: usize, code: usize) -> [usize; 3] {
-    let heap = stack - 0x1000_0000;
+    let heap = stack - 0x3000_0000;
     let parts = [
         heap..heap + (4 << 20),
         // The first three stacks.
@@ -720,7 +720,8 @@ fn leftovers(with_filter: bool) {
         let _ = [load(at), load(at + 20_000)];
 
         let (stack, code) = runtime();
-        println!("before: {}", look(stack, code).iter().sum::<usize>() > 0);
+        // At least what the library keeps of files that are read a little at a time. If not, this looks in the wrong place.
+        println!("before: {}", look(stack, code)[0] > 0);
         if with_filter {
             filtered_lock_in(move || read_all(3000));
         } else {

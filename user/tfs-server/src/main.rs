@@ -1153,11 +1153,17 @@ mod target {
         let Ok(memory) = buffer.finish(done) else {
             return refuse(out, protocol::ERR_GRANTS_FULL);
         };
-        let Some(count) = out.first_chunk_mut() else {
+        // Asked after the last piece was read. If a program begins to change the file later, the counts say so.
+        let can_be_kept = with_pool(|pool| {
+            let service = pool.service.as_ref();
+            service.is_some_and(|service| service.can_be_kept(node))
+        })?;
+        let Some(answer) = out.first_chunk_mut::<5>() else {
             return refuse(out, protocol::ERR_INTERNAL);
         };
-        *count = (done as u32).to_le_bytes();
-        Ok((TREE_READ_SHARED, 4, Some(memory)))
+        answer[..4].copy_from_slice(&(done as u32).to_le_bytes());
+        answer[4] = can_be_kept.into();
+        Ok((TREE_READ_SHARED, answer.len(), Some(memory)))
     }
 
     /// `TREE_WRITE_SHARED`: written piece by piece, as it is read.
