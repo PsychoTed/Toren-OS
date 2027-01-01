@@ -11,10 +11,12 @@ use super::bus::AppBus;
 use super::host::{FileService, PickKey};
 use super::link::{
     ACCESS, CHANGED, DIRECT, DOOR, LAST, LOST, MAP, MAP_REQUEST, MORE, PIECE, RECEIVE_SOCKET,
-    REFUSED, REST, SEND_SOCKET, SIGNAL, STARTED, WATCHED, map_request, message, number, read,
+    REFUSED, REST, ROOM, SEND_SOCKET, SIGNAL, STARTED, THERE, WATCHED, map_request, message,
+    number, read,
 };
 use super::lock::{Lock, new_notification};
 use super::memory::Object;
+use super::room::Room;
 use super::{PID, STACK_SIZE, USER, fail, graphics, heap, open_folders, sound, threads, windows};
 use crate::app;
 use crate::files::Disk;
@@ -62,6 +64,8 @@ struct Place {
     /// The parts of the answer that it has not fetched, and how many bytes it has.
     answer: Vec<u8>,
     fetched: usize,
+    /// For what does not fit in a message, once it asked for it.
+    room: Option<Room>,
     /// Of a confined process, once it asked for it.
     doors: Option<Doors>,
 }
@@ -86,6 +90,7 @@ impl Place {
             request: Vec::new(),
             answer: Vec::new(),
             fetched: 0,
+            room: None,
             doors: None,
         }
     }
@@ -422,19 +427,26 @@ impl Service {
             caps: Default::default(),
         };
         match op {
-            MORE | LAST => {
-                if place.request.len() + payload.len() > LONGEST {
-                    return None;
+            MORE | LAST | THERE => {
+                if op == THERE {
+                    let (len, _) = number(payload)?;
+                    place.request.clear();
+                    let room = place.room.as_ref()?;
+                    room.take(len as usize, &mut place.request)?;
+                } else {
+                    if place.request.len() + payload.len() > LONGEST {
+                        return None;
+                    }
+                    place.request.extend_from_slice(payload);
                 }
-                place.request.extend_from_slice(payload);
-                if op == LAST {
+                if op != MORE {
                     let request = core::mem::take(&mut place.request);
                     place.answer = self.group.call(process, &request).ok()?;
                     let len = u32::try_from(place.answer.len()).ok()?;
                     let (total, rest) = reply.split_first_chunk_mut()?;
                     *total = len.to_le_bytes();
                     place.fetched = 0;
-                    answer.len = total.len() + place.fetch(rest);
+                    answer.len = total.len() + place.fetch_first(rest);
                     // Before it hears that it has a file, or that another one may have it for itself.
                     self.update_doors(process);
                     self.forget_sockets();
@@ -512,6 +524,15 @@ impl Service {
                 let some = left.len().min(MAX_CAPS);
                 for (cap, door) in answer.caps.iter_mut().zip(left.drain(..some)) {
                     *cap = Some(door);
+                }
+            }
+            ROOM => {
+                // Without the capability the program goes on as before.
+                if place.room.is_none()
+                    && let Some((room, theirs)) = Room::new()
+                {
+                    place.room = Some(room);
+                    answer.caps[0] = Some(theirs);
                 }
             }
             DIRECT => {
@@ -622,7 +643,10 @@ impl Service {
         gone.retain(|number| *number != 0);
         gone.push(process);
         for process in gone {
-            let place = self.places.remove(&process);
+            let mut place = self.places.remove(&process);
+            if let Some(room) = place.as_mut().and_then(|place| place.room.take()) {
+                room.close();
+            }
             let doors = place.and_then(|place| place.doors);
             for (place, door) in doors
                 .iter()
@@ -761,6 +785,18 @@ impl Service {
 }
 
 impl Place {
+    /// The start of the answer, or nothing if all of it is in the process's memory for that.
+    fn fetch_first(&mut self, to: &mut [u8]) -> usize {
+        if self.answer.len() > to.len()
+            && let Some(room) = &mut self.room
+            && room.put(&self.answer)
+        {
+            self.answer = Vec::new();
+            return 0;
+        }
+        self.fetch(to)
+    }
+
     /// The next part of the answer. Returns how long it is.
     fn fetch(&mut self, to: &mut [u8]) -> usize {
         let rest = self.answer.get(self.fetched..).unwrap_or_default();

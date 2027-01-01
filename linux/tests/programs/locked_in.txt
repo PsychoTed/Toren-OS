@@ -65,6 +65,16 @@ open: -3
 read a: 7 "to read"
 kill: -3
 ended true 0
+-- long messages
+to it: 4000 true
+to it: 4060 true
+to it: 9000 true
+to it: 60000 true
+ended true 0
+from it: 4000 true
+from it: 4060 true
+from it: 9000 true
+from it: 60000 true
 capset: 0
 ended true 0
 -- without the right

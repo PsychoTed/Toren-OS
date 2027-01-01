@@ -461,7 +461,37 @@ fn zygote() {
         read("a", had.fds()[1]);
         show!("kill", KILL, 2, 0);
     });
+    long_messages();
     capset(0);
+}
+
+/// To one that is locked in, and back.
+fn long_messages() {
+    let sizes = [4000, 4060, 9000, 60_000];
+    let pairs = sizes.map(|size: usize| {
+        let mut pair = [0u32; 2];
+        call(SOCKETPAIR, [1, 1, 0, pair.as_mut_ptr() as usize, 0, 0]);
+        let text: Vec<u8> = (0..size).map(|i| (i % 251) as u8).collect();
+        // SAFETY: nobody else has these numbers.
+        let [mut ours, theirs] = pair.map(|fd| unsafe { File::from_raw_fd(fd as i32) });
+        ours.write_all(&text).unwrap();
+        (ours, theirs, text)
+    });
+    child("long messages", 0, || {
+        for (_, mut theirs, mut text) in pairs.iter().map(|(a, b, text)| (a, b, text.clone())) {
+            let mut got = vec![0; text.len()];
+            theirs.read_exact(&mut got).unwrap();
+            println!("to it: {} {}", got.len(), got == text);
+            text.reverse();
+            theirs.write_all(&text).unwrap();
+        }
+    });
+    for (mut ours, _, mut text) in pairs {
+        let mut got = vec![0; text.len()];
+        ours.read_exact(&mut got).unwrap();
+        text.reverse();
+        println!("from it: {} {}", got.len(), got == text);
+    }
 }
 
 fn refused() {
