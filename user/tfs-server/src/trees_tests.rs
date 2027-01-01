@@ -1185,6 +1185,27 @@ fn appends_beside_a_large_one_stay() {
     assert_eq!((count(1), count(2)), (100_000, pieces * 100));
 }
 
+/// The caller chooses how long its answer may be. One that is too short changes nothing.
+#[test]
+fn a_large_write_without_room_for_the_answer_is_refused() {
+    let shared = service();
+    let mut files = open(&shared, 0);
+    let root = files.root();
+    let file = files.create(root, b"log", Kind::File, 0o644).unwrap();
+    files.append(file, b"before").unwrap();
+    for room in [0, 3, 4, 7, 8, 11] {
+        let write = |request: &[u8], out: &mut [u8]| {
+            let (service, now) = &mut *shared.borrow_mut();
+            Ok::<_, HostError>(service.handle_tree(0, TREE_WRITE, request, out, *now))
+        };
+        let mut out = std::vec![0; room];
+        let data = [1; 20_000];
+        let answer = trees::write_pieces(file, crate::protocol::APPEND, &data, &mut out, write);
+        assert_eq!(answer, Ok((FAILURE, if room < 4 { 0 } else { 4 })));
+    }
+    assert_eq!(all(&mut files, file), b"before");
+}
+
 /// A part's memory, which the test reaches as a program does.
 #[derive(Clone)]
 struct Memory(Rc<RefCell<Vec<u8>>>);

@@ -383,6 +383,11 @@ pub fn write_pieces<E>(
     mut write: impl FnMut(&[u8], &mut [u8]) -> Result<(u32, usize), E>,
 ) -> Result<(u32, usize), E> {
     const PIECE: u64 = 1 << super::CHUNK_LOG2;
+    // The caller chooses how long its answer may be. Nothing is written that it cannot be told of.
+    if out.len() < 12 {
+        let len = put(out, 0, &ERR_MALFORMED.to_le_bytes()).unwrap_or(0);
+        return Ok((FAILURE, len));
+    }
     let mut rest = data;
     // Where the last piece ends.
     let mut end = None;
