@@ -1345,7 +1345,19 @@ def check_settings(monitor, scenario, screenshots=None):
         if screenshots:
             path = Path(screenshots).resolve() / f"{name}-pointer.png"
             qmp(monitor, "screendump", {"filename": str(path), "format": "png"})
-        pointer_move(monitor, -x, -y)
+        # Over the terminal's text it is a beam: a core one pixel wide, with the outline on both sides.
+        down = 220
+        pointer_move(monitor, 0, down)
+        deadline = time.monotonic() + 4
+        while True:
+            width, pixels = read_framebuffer(monitor)
+            line = lambda dx: {pixels[((y + down + dy) * width + x + dx) * 3:][:3] for dy in range(-5, 6)}
+            if (line(-1), line(0), line(1)) == ({edge}, {ink}, {edge}):
+                break
+            if time.monotonic() >= deadline:
+                raise ValueError(f"{name}: no beam over the terminal: {line(-1)} {line(0)} {line(1)}")
+            time.sleep(0.05)
+        pointer_move(monitor, -x, -y - down)
 
     def check_frame(pixel, width, height, name, shadow=True):
         colours = THEMES[name]

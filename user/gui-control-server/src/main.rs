@@ -243,7 +243,7 @@ mod target {
     };
     use toren_gui_proto::{
         ClientEvent, ClientMessage, CompositorEvent, Damage, Output, PickKind, PointerButton,
-        Rejection, SizeSpec, Title, WindowAction, WindowState,
+        PointerShape, Rejection, SizeSpec, Title, WindowAction, WindowState,
     };
     use toren_keymap::Layout;
     use toren_settings::AutoHide as AutoHideMode;
@@ -517,6 +517,7 @@ mod target {
             drawn_pointer: None,
             desktop,
             titles: Slots::new(),
+            shapes: Slots::new(),
             pending_titles: Slots::new(),
             title_after: Slots::new(),
             menu: launcher.map(|_| {
@@ -4637,6 +4638,8 @@ mod target {
         drawn_pointer: Option<(Point, Shape)>,
         desktop: super::desktop::Desktop,
         titles: Slots<Option<Title>>,
+        /// What each window wants the pointer to look like over its content.
+        shapes: Slots<PointerShape>,
         pending_titles: Slots<Option<Title>>,
         title_after: Slots<u64>,
         menu: Option<Menu>,
@@ -4737,6 +4740,7 @@ mod target {
         /// The layout is last, as `make_tables` says, and the desktop's tables after those that they are filled from.
         fn make_room(&mut self, windows: usize) -> Result<(), NoRoom> {
             self.titles.make_room(windows)?;
+            self.shapes.make_room(windows)?;
             self.pending_titles.make_room(windows)?;
             self.title_after.make_room(windows)?;
             self.started_from.make_room(windows)?;
@@ -5116,15 +5120,7 @@ mod target {
                 self.pointer.reset();
             }
             let at = |slot: usize| self.layout.relative(slot).map(|(x, y)| At { slot, x, y });
-            let menu_open = self.wifi.is_open()
-                || self.volume.is_open()
-                || self.popup.is_open()
-                || self.menu.as_ref().is_some_and(|menu| menu.visible);
-            let under = self
-                .layout
-                .content_under()
-                .filter(|_| !menu_open)
-                .and_then(at);
+            let under = self.content_under().and_then(at);
             let grabbed = self.pointer.grabbed().and_then(at);
             for (target, event) in route(&mut self.pointer, under, grabbed)
                 .into_iter()
@@ -5136,6 +5132,15 @@ mod target {
                     connection.client.pointer(x, y, event);
                 }
             }
+        }
+
+        /// The window whose content hears the pointer where it is.
+        fn content_under(&self) -> Option<usize> {
+            let menu_open = self.wifi.is_open()
+                || self.volume.is_open()
+                || self.popup.is_open()
+                || self.menu.as_ref().is_some_and(|menu| menu.visible);
+            self.layout.content_under().filter(|_| !menu_open)
         }
 
         /// Desktop component rects whose move needs a repaint, including
@@ -5397,8 +5402,16 @@ mod target {
         }
 
         fn pointer(&self) -> (Point, Shape) {
-            let shape = Shape::new(self.layout.resize_cursor());
-            (self.layout.cursor(), shape)
+            let cursor = self.layout.cursor();
+            let shape = match Shape::new(self.layout.resize_cursor()) {
+                // Only over its own content does a window have a say: never over the dock or a dialog of Toren.
+                Shape::Arrow if self.trial.is_none() && !self.desktop.over_dock(cursor) => {
+                    let over = self.content_under();
+                    over.map_or(Shape::Arrow, |slot| self.shapes[slot].into())
+                }
+                shape => shape,
+            };
+            (cursor, shape)
         }
     }
 
@@ -6622,6 +6635,7 @@ mod target {
                     }
                     managed.started.closed(slot);
                     managed.titles[slot] = None;
+                    managed.shapes[slot] = PointerShape::Arrow;
                     managed.pending_titles[slot] = None;
                     managed.title_after[slot] = 0;
                     managed.trusted[slot] = false;
@@ -6668,6 +6682,13 @@ mod target {
 
         fn output(&self, index: usize) -> Option<Output> {
             self.displays.get(index).map(Display::output)
+        }
+
+        fn set_pointer(&mut self, client: u64, shape: PointerShape) -> Result<(), Error> {
+            if let Some(managed) = self.managed.as_mut() {
+                managed.shapes[client as usize] = shape;
+            }
+            self.sync_pointer()
         }
 
         fn set_title(&mut self, client: u64, title: Title) -> Result<(), Error> {

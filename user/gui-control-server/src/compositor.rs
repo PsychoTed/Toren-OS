@@ -11,8 +11,8 @@ use libtoren::Error;
 use toren_gui_proto::installed::is_windows_program;
 use toren_gui_proto::{
     ClientMessage, CloseDecision, CompositorEvent, CompositorMessage, Damage, ObjectKind, Output,
-    Page, PickEnd, PickKind, PickRequest, PointerEvent, Rejection, SizeSpec, Title, WindowAction,
-    WindowState,
+    Page, PickEnd, PickKind, PickRequest, PointerEvent, PointerShape, Rejection, SizeSpec, Title,
+    WindowAction, WindowState,
     clip::Clip,
     control::{Request, Session},
     installed::Name,
@@ -360,6 +360,7 @@ pub struct Reply<T> {
     pub wait: bool,
     close_answer: Option<CloseDecision>,
     title: Option<Title>,
+    pointer: Option<PointerShape>,
     client_id: u64,
     registration: Option<(u64, Registered<T>)>,
     /// The notification to raise, and its bits.
@@ -398,6 +399,8 @@ pub trait PixelTransport<T> {
         None
     }
     fn set_title(&mut self, client: u64, title: Title) -> Result<(), Error>;
+    /// What the pointer looks like over the window's content.
+    fn set_pointer(&mut self, client: u64, shape: PointerShape) -> Result<(), Error>;
     fn validate(&self, memory: &T, area: Damage) -> Result<bool, Error>;
     /// Whether the capability is a notification this process may only raise.
     fn validate_wake(&self, notification: &T) -> bool;
@@ -822,6 +825,7 @@ impl<T> Compositor<T> {
             empty: false,
             close_answer: None,
             title: None,
+            pointer: None,
             client_id: client.id,
             message: client
                 .session
@@ -986,6 +990,10 @@ impl<T> Compositor<T> {
                 reply.title = Some(super::title::sanitize(title));
                 client.session.response(CompositorEvent::TitleSet)
             }
+            Request::SetPointer(shape) => {
+                reply.pointer = Some(shape);
+                client.session.response(CompositorEvent::StateRequested)
+            }
             Request::GetOutput { index } => client.session.response(CompositorEvent::Output {
                 index,
                 output: transport.output(index as usize),
@@ -1105,6 +1113,9 @@ impl<T> Compositor<T> {
         }
         if let Some(title) = reply.title {
             transport.set_title(client.id, title)?;
+        }
+        if let Some(shape) = reply.pointer {
+            transport.set_pointer(client.id, shape)?;
         }
         if reply.read_key {
             client.keys.delivered();
@@ -1309,6 +1320,10 @@ mod tests {
 
         fn set_title(&mut self, client: u64, title: Title) -> Result<(), Error> {
             self.3 = Some((client, title));
+            Ok(())
+        }
+
+        fn set_pointer(&mut self, _: u64, _: PointerShape) -> Result<(), Error> {
             Ok(())
         }
 

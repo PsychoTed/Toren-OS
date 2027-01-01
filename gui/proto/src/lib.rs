@@ -21,7 +21,7 @@ pub mod toolkit;
 use libtoren::wire::{DecodeError, HEADER_SIZE, Packet, header};
 
 pub const PROTOCOL: u16 = 2;
-pub const VERSION: u16 = 28;
+pub const VERSION: u16 = 29;
 /// The largest message in either direction: a pick request (three words,
 /// a name, a filter label and an extension list).
 pub const MAX_ENCODED: usize = HEADER_SIZE
@@ -215,6 +215,39 @@ pub struct Output {
     pub height: u32,
 }
 
+/// What the pointer looks like over a window's content (protocol 29). The
+/// compositor has these and draws them: an app names one and never sends a
+/// picture, nor can it hide the pointer.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum PointerShape {
+    #[default]
+    Arrow = 0,
+    /// A beam, over text that can be selected or typed in.
+    Text = 1,
+    /// A hand, over a link.
+    Hand = 2,
+    /// Something that is dragged to the left and right.
+    Horizontal = 3,
+    /// Up and down.
+    Vertical = 4,
+    /// Top left and bottom right.
+    Falling = 5,
+    /// Bottom left and top right.
+    Rising = 6,
+}
+
+impl PointerShape {
+    pub const ALL: [Self; 7] = [
+        Self::Arrow,
+        Self::Text,
+        Self::Hand,
+        Self::Horizontal,
+        Self::Vertical,
+        Self::Falling,
+        Self::Rising,
+    ];
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ClientEvent {
     Connect,
@@ -246,6 +279,9 @@ pub enum ClientEvent {
     /// Op 48 (protocol 16): move or minimize the window, only in answer to
     /// user input.
     RequestAction(WindowAction),
+    /// Op 62 (protocol 29): what the pointer looks like over this window's
+    /// content from now on. The answer is `StateRequested`.
+    SetPointer(PointerShape),
     /// Ops 35-38 (protocol 12, ADR-0037): ask for a file pick. The op is
     /// the request's kind; its texts stay in the message
     /// ([`PickTexts::of`], [`ClientMessage::encode_pick`]).
@@ -328,7 +364,7 @@ pub enum CompositorEvent {
     /// `Configure`.
     SizeRequested,
     /// Op 34: the state request was accepted; a `Configure` follows. Also
-    /// the answer to `RequestAction`, which has none.
+    /// the answer to `RequestAction` and `SetPointer`, which have none.
     StateRequested,
     /// Op 39: the pick was accepted; its results carry this serial.
     PickStarted {
@@ -435,6 +471,7 @@ impl ClientMessage {
             ClientEvent::RequestAction(action) => {
                 encode_words(output, 48, &[generation, action as u64])
             }
+            ClientEvent::SetPointer(shape) => encode_words(output, 62, &[generation, shape as u64]),
             // Without texts; `encode_pick` writes them.
             ClientEvent::Pick(request) => {
                 pick::encode_request(output, generation, request, &PickTexts::NONE)
@@ -531,6 +568,15 @@ impl ClientMessage {
                 Ok(Self {
                     generation,
                     event: ClientEvent::RequestAction(action),
+                })
+            }
+            62 => {
+                let [generation, shape] = decode_words(packet.payload)?;
+                let shape = usize::try_from(shape).ok();
+                let shape = shape.and_then(|n| PointerShape::ALL.get(n));
+                Ok(Self {
+                    generation,
+                    event: ClientEvent::SetPointer(*shape.ok_or(DecodeError::Value)?),
                 })
             }
             18 => {

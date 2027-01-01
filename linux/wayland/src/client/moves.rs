@@ -103,7 +103,7 @@ impl<H: Host> Client<H> {
         Ok(())
     }
 
-    fn known_pointer(&self, pointer: u32) -> Done {
+    pub(super) fn known_pointer(&self, pointer: u32) -> Done {
         match self.objects.get(&pointer) {
             Some(Kind::Pointer(_)) => Ok(()),
             _ => fault(DISPLAY, NO_OBJECT, "no such mouse"),

@@ -884,6 +884,12 @@ mod native {
             Ok(())
         }
 
+        /// Whether it is over the dock, which lies above the windows.
+        pub fn over_dock(&self, cursor: Point) -> bool {
+            let point = Rect(cursor.0, cursor.1, 1, 1);
+            self.shown(Id::Dock) && self.rect(Id::Dock).intersect(point).is_some()
+        }
+
         pub fn dock_pointer(&self, cursor: Point) -> (Option<Entry>, bool) {
             let rect = self.rect(Id::Dock);
             let point = Rect(cursor.0, cursor.1, 1, 1);

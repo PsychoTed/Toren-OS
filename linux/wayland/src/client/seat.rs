@@ -4,9 +4,9 @@
 //! what it looks like there is up to the host.
 
 use super::{Client, Done, Host, Kind, MAX_OUTPUT, NO_METHOD, NO_OBJECT, Window, fault};
-use crate::PIXEL;
 use crate::surface::{Place, units};
 use crate::wire::{Arguments, event};
+use crate::{PIXEL, PointerShape};
 use alloc::vec::Vec;
 
 /// A program that is so many bytes behind misses motions, which the next one makes up for.
@@ -60,6 +60,10 @@ impl Pointer {
     pub fn over_part(&self, window: Window) -> Option<u32> {
         let over = self.over.filter(|over| over.window == window);
         over.map(|over| over.surface)
+    }
+
+    pub(super) fn over_window(&self) -> Option<Window> {
+        self.over.map(|over| over.window)
     }
 
     /// The surface is gone, and the program knows.
@@ -282,6 +286,7 @@ impl<H: Host> Client<H> {
 
     pub(super) fn answer_pointer(
         &mut self,
+        host: &mut H,
         object: u32,
         opcode: u16,
         args: &mut Arguments<'_>,
@@ -291,11 +296,13 @@ impl<H: Host> Client<H> {
                 let (_, number, _) = (args.uint()?, args.uint()?, args.ints::<2>()?);
                 // The host shows its own.
                 if number == 0 {
+                    self.pointer_looks(host, PointerShape::Arrow);
                     return Ok(());
                 }
                 match self.surfaces.get_mut(&number) {
                     Some(surface) if surface.xdg.is_none() && surface.sub.is_none() => {
                         surface.is_cursor = true;
+                        self.pointer_looks(host, PointerShape::Arrow);
                     }
                     Some(_) => {
                         return fault(
