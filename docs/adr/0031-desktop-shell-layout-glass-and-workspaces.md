@@ -72,13 +72,18 @@ Fixed constraints from earlier decisions:
 
 - The button shows the Toren logo (a build-time mask in the text colour). Click, or Super alone, opens the menu.
 - The menu is a **two-level tree**, as in mockup 2: groups on the left, entries on the right. Default
-  groups: **Programs** (with sub-groups such as Accessories, Development, System), **Places** (Home,
+  groups: **Programs**, **Games** and **Tools** (Toren's own and the installed programs together, by name, each
+  with its icon; a group without programs is hidden), **Places** (Home,
   Documents, Pictures, Downloads, Music, Videos), **Settings**, then **Power** at the bottom (the existing
   trusted power view).
 - Entries are **IDs only** (ADR-0028 section 6): app IDs from manifests, and well-known place IDs such
   as `place:documents`. A place entry opens the Files app at that place; **the menu never lists files**,
   because that would give the compositor a standing read grant to the user's data. "Recent documents"
   comes later through the powerbox.
+- **Changed (John, 2026-12-31):** there was a group "Installed" and there were sub-groups by category. A few groups
+  are easier to find in than many. A right click on a program, or the Menu key, offers "Move to" another group. Where the
+  user has put a program counts, also after it is installed again, and wins over what its maker says ([ADR-0036](0036-app-manifests-and-the-apps-menu.md) section 4).
+- The menu has the same height whatever it shows. Long groups scroll in it.
 - The launcher schedules category changes on the compositor wait deadline. The
   user setting `menu.hover_delay_ms` accepts 150–250 ms and defaults to 200 ms.
   Travel inside the triangle between the last point in the active category

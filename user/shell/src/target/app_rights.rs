@@ -7,7 +7,7 @@
 //! 16 of one or two digits, the sum of the [`rights`] that are the other way round than at first, and of [`rights::SAID`]. An app without the file is as at first, and
 //! one with a file that makes no sense may do nothing.
 
-use super::apps::{Asks, asks, make_folders, own_folder, text, want_driver};
+use super::apps::{Asks, asks, make_folders, own_folder, text, want_driver, write_text};
 use super::linux::{Arguments, Failed, Programs, ask, protocol, reach};
 use super::{Shell, wine};
 use libtoren::wire::MAX_MESSAGE;
@@ -76,13 +76,7 @@ fn save(tfs: Handle, own: &str, asks: u8, has: u8) -> Result<(), Failed> {
     }
     make_folders(tfs, format_args!("{own}"))?;
     let path = text(format_args!("{own}/{FILE}"))?;
-    let len = u16::try_from(path.as_str().len()).map_err(|_| Error::InvalidArgument)?;
-    let mut head = [0; 10];
-    head[8..].copy_from_slice(&len.to_le_bytes());
-    let rest = text(format_args!("{}{changed:x}", path.as_str()))?;
-    let mut buf = [0; MAX_MESSAGE];
-    let parts = [&head[..], rest.as_str().as_bytes()];
-    ask(tfs, &mut buf, protocol::WRITE, parts).map(drop)
+    write_text(tfs, path.as_str(), format_args!("{changed:x}"))
 }
 
 /// One of Toren's own apps, by the name of its program. Every other id has a point in it.
@@ -92,7 +86,7 @@ fn is_torens(id: &str) -> bool {
 }
 
 /// Where the choices for the app or the Windows program `id` are.
-fn folder(id: &str) -> Result<Arguments, Failed> {
+pub(super) fn folder(id: &str) -> Result<Arguments, Failed> {
     if is_torens(id) {
         return text(format_args!("{DATA}/{id}"));
     }

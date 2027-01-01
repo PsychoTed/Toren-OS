@@ -72,12 +72,21 @@ keymap grants adds no authority. A boot module that is not an app gets nothing i
 
 ### 4. The Apps menu is generated
 
-The compositor's build script generates its app table (terminal first) and the Programs rows of
-the Apps menu from the manifests: apps without a category first, then each category that has an
-app, in the order above, under its translated heading (`menu-heading-<lowercase>`, e.g. Utility =
-"Accessories"). Files is a placeholder under Utility until a Files app exists; the built-in
-Terminal closes System. Empty categories are not shown. The compositor has no heap and no parser
-at run time.
+The compositor's build script generates its app table (terminal first) from the manifests. It has no heap and no
+manifest parser at run time.
+
+A program's category says in which group of the menu it begins: `Game` in Games; `Development`, `Settings` and `System`
+in Tools; every other one, and none, in Programs (`Kind::of` in `gui/proto/src/installed.rs`). The same rule reads `Categories` in the
+desktop file of an installed Linux app. A Windows program says nothing, so it begins in Programs. Until 2026-12-31 each
+category had a heading of its own, and installed programs had a group of their own.
+
+- **The category is a hint about where to look, never a right.** Whoever makes a program can write anything there.
+- The user can move a program to another group, also one of Toren's own. The choice is one digit in the file `group`
+  beside the app's data (`/user/apps/<id>/group`, `/user/apps/linux/<id>/group`, `/user/apps/windows/<program>/group`),
+  where the app itself does not reach. The worker for installed apps reads and writes it, and `tfs-server` lets it do no more than
+  that. All programs on one `C:` move together.
+- Since a stranger's program now stands beside Toren's own, one with the same name as one of them shows as "Name (Linux)" or
+  "Name (Windows)". Another name that only looks alike is not caught; the picture and the name come from the app.
 
 ## Alternatives considered
 
@@ -94,7 +103,6 @@ at run time.
 - Adding an app touches only `apps/`: the crate, its `app.conf`, its `i18n/` and the workspace
   member. `tools/check-apps.py` fails CI if the kernel or compositor names an app.
 - The compositor is rebuilt when an app is added (it is in the same image anyway).
-- The menu grows with the apps; scrolling and pinning (`[component.apps_menu]`, ADR-0031) come
-  later.
+- The menu keeps its height when apps are added, and a long group scrolls.
 - `session --desktop <compositor> <client>` from the shell has no manifest: every client but the
   terminal gets the full manifest set (settings-read, keymap). It is a developer path.

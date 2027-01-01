@@ -655,8 +655,8 @@ def check_window_management(monitor, launch=False, check_files=False, swedish=Fa
     pixels_are([(78, moved, background), (dock, -31, panel)])
     if launch:
         # A second launch from the start menu reuses the closed client's
-        # slot: Terminal is the last row of the Programs group, in the
-        # right pane of the tree (ADR-0031 section 2).
+        # slot: Terminal is in the Programs group, in the right pane of
+        # the tree (ADR-0031 section 2).
         rows = program_rows()
         move(apps + 8 - close_x, 16 - dragged)
         click()
@@ -933,9 +933,9 @@ def check_autohide(monitor, pixels_are, type_keys, move_to, frame):
     middle = (width // 2, height // 2)
 
     def toggle():
-        # Apps menu: Settings is the third group, the toggle its third entry
+        # Apps menu: Settings comes after Places, the toggle is its third entry
         # (App permissions follows it).
-        type_keys(["meta_l", "left", "down", "down", "right", "down", "down", "ret", "esc"])
+        type_keys(["meta_l", "left"] + ["down"] * (PROGRAM_GROUPS + 1) + ["right", "down", "down", "ret", "esc"])
 
     move_to(*middle)
     toggle()
@@ -1086,30 +1086,31 @@ APPS_BUTTON = bytes.fromhex("304258")
 MENU_GROUPS_WIDTH = 128
 
 
+# Its rows where the output has room for them (launcher::ROWS).
+MENU_ROWS = 12
+# The groups before Places, all of which Toren has programs for: Programs, Games and Tools.
+PROGRAM_GROUPS = 3
+
+
 def program_rows():
-    """The Programs rows of the Apps menu, as the compositor's build script
-    generates them from apps/*/app.conf (ADR-0036): apps without a category
-    first, then each non-empty freedesktop main category under its heading
-    (Files is a placeholder under Utility; Terminal closes System)."""
-    categories = ["AudioVideo", "Development", "Education", "Game", "Graphics", "Network", "Office", "Science", "Settings", "Utility", "System"]
-    apps = {}
-    for conf in sorted((Path(__file__).resolve().parent.parent / "apps").glob("*/app.conf")):
+    """The Programs group of the Apps menu in English (user/gui-control-server/src/programs.rs): Toren's own programs by name,
+    from apps/*/app.conf (ADR-0036), without those whose category puts them in Games or Tools."""
+    rows = [("terminal", "terminal")]
+    for conf in (Path(__file__).resolve().parent.parent / "apps").glob("*/app.conf"):
         keys = dict(
             (k.strip(), v.strip())
             for k, _, v in (l.partition("=") for l in conf.read_text().splitlines())
             if k.strip() and not k.strip().startswith("#")
         )
         # The window that installs Toren is in the menu of the boot that installs only.
-        if keys["id"] != "install-toren":
-            apps.setdefault(keys.get("category"), []).append(keys["id"])
-    rows = list(apps.get(None, []))
-    for category in categories:
-        entries = (["files"] if category == "Utility" and "files" not in sum(apps.values(), []) else [])
-        entries += apps.get(category, [])
-        entries += ["terminal"] if category == "System" else []
-        if entries:
-            rows += ["heading"] + entries
-    return rows
+        if keys["id"] == "install-toren" or keys.get("category") in ("Game", "Development", "Settings", "System"):
+            continue
+        texts = (conf.parent / "i18n/en.ftl").read_text().splitlines()
+        name = next(v.strip() for k, _, v in (l.partition("=") for l in texts) if k.strip() == keys["label"])
+        rows.append((name.lower(), keys["id"]))
+    return [app for _, app in sorted(rows)]
+
+
 DESKTOP_PANEL = bytes.fromhex("1c2430")
 DESKTOP_BACKGROUND = bytes.fromhex("10141c")
 
@@ -1219,8 +1220,8 @@ def check_apps_button_layout(monitor, scenario):
 
 def floating_menu_rows(top, height):
     """Where the menu opens for a button at `top`, as launcher::Menu::menu_rect decides: above it, or below it when
-    the installed apps' rows (ADR-0036) have no room there. (whether it is below, its first line, its height)"""
-    rows = 24 * len(program_rows())
+    its rows have no room there. (whether it is below, its first line, its height)"""
+    rows = 24 * MENU_ROWS
     above, below = top - 4, top + 24 + 4
     room = height - below
     if rows + 8 > above and (room >= rows or room > above):
@@ -1812,14 +1813,15 @@ def check_glass(monitor, folder):
         check_edge(capture(name + "-click")[1], 2)
         # Hover Places, then cross Settings diagonally towards Pictures.
         # Nothing should launch. The active group stays on Places.
-        pointer_move(monitor, 32, 72)
-        wait_for_frame(monitor, "hover Places", lambda w, h, pixel: pixel(12, 72) == accent)
+        places = 36 + PROGRAM_GROUPS * 24 + 12
+        pointer_move(monitor, 32, places)
+        wait_for_frame(monitor, "hover Places", lambda w, h, pixel: pixel(12, places) == accent)
         pointer_move(monitor, 80, 24)
         pointer_move(monitor, 60, 0)
         wait_for_frame(monitor, "diagonal entry focus", lambda w, h, pixel:
-                       pixel(12, 72) == accent and pixel(12 + MENU_GROUPS_WIDTH, 96) == accent)
+                       pixel(12, places) == accent and pixel(12 + MENU_GROUPS_WIDTH, places + 24) == accent)
         capture(name + "-places")
-        pointer_move(monitor, -172, -96)
+        pointer_move(monitor, -172, -places - 24)
         inject_key(monitor, "esc")
         wait_for_frame(monitor, "start outline cleared", lambda w, h, pixel: pixel(8, 20) != accent)
         _, opened = menu(name + "-menu")

@@ -4,7 +4,7 @@
 //!
 //! | Op | Request | Answer |
 //! |---|---|---|
-//! | 1 `APP` | the user's language in two letters (`sv`) and `u32` where to look: 0 for the first app | `u32` where to look for the next one, `u8` 1 if it opens files that the user chooses, else 0, `u8` the [`rights`] that it asks for and `u8` those that it has, with [`rights::SAID`], `u8` the id's length, the id and the name, in that language if the app has one; empty if there are no more |
+//! | 1 `APP` | the user's language in two letters (`sv`) and `u32` where to look: 0 for the first app | `u32` where to look for the next one, `u8` 1 if it opens files that the user chooses, else 0, `u8` the [`rights`] that it asks for and `u8` those that it has, with [`rights::SAID`], `u8` the [`Kind`] of the group it is in: what the user has chosen, or else what its maker says, `u8` the id's length, the id and the name, in that language if the app has one; empty if there are no more |
 //! | 2 `START` | the user's language in two letters (`sv`), `u8` the length of the keyboard layout's name, the name (`se`), the app's id, and before the language the theme's colours and after it `u8` what a Windows program runs in ([`Engine`], or 0 for what it says of itself), with an endpoint for its windows ([`crate::windows`], send) | `u8` an [`Outcome`], and with [`Outcome::NoProton`] the id to start it with |
 //! | 4 `START_FILE` | the theme's colours, the user's language in two letters and the name of the keyboard layout, with the endpoint for its windows and then the file that the user chose, to read (`READ_AT` of the file service) | as `START` |
 //! | 5 `OPEN` | as `START_FILE`, for a Windows program, and after the layout, with its length before it, the name of the file | as `START`, and then the id of the Windows program ([`own_id`]) |
@@ -14,6 +14,7 @@
 //! | 9 `FORGET` | the ending: the user has chosen one of Toren's own apps | as `OPENER`, empty |
 //! | 10 `RIGHTS` | `u8` 0 to look, or 1 and `u8` the [`rights`] that the app has from now on, also if it is open, of those that it asks for (and [`rights::SAID`]), and its id. One of Toren's own apps, whose id has no point, asks for the internet and sound here, and the desktop knows whether it really does (`RUNS` is for those that are open). For a Windows program they are those of all that is on its `C:` | `u8` 1 if that was done, else 0, `u8` the rights that it asks for and `u8` those that it has, with [`rights::SAID`] |
 //! | 11 `RUNS` | about one of Toren's own apps that is open: `u64` the badge that the network service knows it by and `u64` the sound service's, each 0 if it has none, and `u8` the [`rights`] that it has from now on | as `RIGHTS`, where only whether it was done says anything |
+//! | 12 `GROUP` | `u8` a [`Kind`] and an app's id ([`own_id`]), also one of Toren's own: the user wants it in that group of the menu from now on. 0: which group did the user choose? | `u8` the [`Kind`] that the user has chosen for it, 0 for none, also if it could not be saved |
 //! | 3 `ICON` | the app's id | nothing, with a memory object to read if it has an icon that can be shown: `u32` width, `u32` height, eight bytes of nothing, and four bytes (red, green, blue, opacity) for each pixel |
 //!
 //! The icon has [`EDGE`] pixels on each side. It is a stranger's picture, decoded by a process that gets nothing but the file.
@@ -23,7 +24,7 @@
 use libtoren::wire::{DecodeError, HEADER_SIZE, Packet, header};
 
 pub const PROTOCOL: u16 = 14;
-pub const VERSION: u16 = 13;
+pub const VERSION: u16 = 14;
 /// As long as a file's name can be.
 pub const ID: usize = 255;
 /// More than fits in a row of the menu.
@@ -59,6 +60,50 @@ const OPENER: u32 = 8;
 const FORGET: u32 = 9;
 const RIGHTS: u32 = 10;
 const RUNS: u32 = 11;
+const GROUP: u32 = 12;
+
+/// The groups that the menu has its programs in. Where a program is says nothing about what it may do: its maker chooses what it is,
+/// and the user can move it.
+#[derive(Clone, Copy, Debug, Default, Eq, Ord, PartialEq, PartialOrd)]
+#[repr(u8)]
+pub enum Kind {
+    #[default]
+    Program = 1,
+    Game = 2,
+    Tool = 3,
+}
+
+impl Kind {
+    pub const ALL: [Self; 3] = [Self::Program, Self::Game, Self::Tool];
+
+    /// What a program is that has these categories of freedesktop.org's Desktop Menu Specification.
+    pub fn of<'a>(categories: impl IntoIterator<Item = &'a str>) -> Self {
+        categories.into_iter().fold(Self::Program, |kind, own| {
+            match own {
+                // Also one that is made with a tool for something else.
+                "Game" => Self::Game,
+                "System" | "Settings" | "Development" if kind != Self::Game => Self::Tool,
+                _ => kind,
+            }
+        })
+    }
+
+    pub fn from_number(number: u8) -> Option<Self> {
+        Self::ALL.into_iter().find(|kind| *kind as u8 == number)
+    }
+
+    fn encode(kind: Option<Self>) -> u8 {
+        kind.map_or(0, |kind| kind as u8)
+    }
+
+    /// 0: none.
+    fn decode(number: u8) -> Result<Option<Self>, DecodeError> {
+        match Self::from_number(number) {
+            None if number != 0 => Err(DecodeError::Value),
+            kind => Ok(kind),
+        }
+    }
+}
 
 /// What the user can let an app do or not, as bits (ADR-0065, "What an app may do").
 pub mod rights {
@@ -240,6 +285,11 @@ pub enum Request<'a> {
     Runs {
         badges: [u64; 2],
         has: u8,
+    },
+    /// In which group of the menu the user wants this app. `kind`: from now on in this one.
+    Group {
+        id: &'a str,
+        kind: Option<Kind>,
     },
     /// A program that is not installed (ADR-0045 section 8).
     StartFile {
@@ -473,6 +523,7 @@ impl<'a> Request<'a> {
             | Request::Rights { .. }
             | Request::Runs { .. }
             | Request::Opener { .. }
+            | Request::Group { .. }
             | Request::Forget { .. } => 0,
             Request::Start { .. } => 1,
             Request::StartFile { .. } | Request::Open { .. } | Request::OpenWith { .. } => 2,
@@ -530,6 +581,13 @@ impl<'a> Request<'a> {
                 let len = header(out, PROTOCOL, VERSION, RIGHTS, 0, 2 + id.len())?;
                 let (first, rest) = out[HEADER_SIZE..len].split_at_mut(2);
                 first.copy_from_slice(&[has.is_some().into(), has.unwrap_or(0)]);
+                rest.copy_from_slice(id.as_bytes());
+                Ok(len)
+            }
+            Request::Group { id, kind } => {
+                let len = header(out, PROTOCOL, VERSION, GROUP, 0, 1 + id.len())?;
+                let (first, rest) = out[HEADER_SIZE..len].split_at_mut(1);
+                first[0] = Kind::encode(kind);
                 rest.copy_from_slice(id.as_bytes());
                 Ok(len)
             }
@@ -619,6 +677,13 @@ impl<'a> Request<'a> {
                 let badges = [net, sound].map(|badge| u64::from_le_bytes(*badge));
                 Ok(Request::Runs { badges, has })
             }
+            (GROUP, rest) => {
+                let (kind, id) = rest.split_first().ok_or(DecodeError::Length)?;
+                let id = core::str::from_utf8(id).map_err(|_| DecodeError::Value)?;
+                check_id(id)?;
+                let kind = Kind::decode(*kind)?;
+                Ok(Request::Group { id, kind })
+            }
             (op @ (ICON | REMOVE), id) => {
                 let id = core::str::from_utf8(id).map_err(|_| DecodeError::Value)?;
                 check_id(id)?;
@@ -666,6 +731,8 @@ pub struct App<'a> {
     /// The [`rights`] that it asks for, and what it has of that.
     pub asks: u8,
     pub has: u8,
+    /// The group that it is in: what the user has chosen, or else what its maker says that it is.
+    pub kind: Kind,
 }
 
 /// `None`: there are no more.
@@ -673,7 +740,16 @@ pub fn encode_app(app: Option<App<'_>>, out: &mut [u8]) -> Result<usize, DecodeE
     match app {
         Some(app) => {
             let [a, b, c, d] = app.next.to_le_bytes();
-            let before = [a, b, c, d, app.opens.into(), app.asks, app.has];
+            let before = [
+                a,
+                b,
+                c,
+                d,
+                app.opens.into(),
+                app.asks,
+                app.has,
+                app.kind as u8,
+            ];
             encode_two(APP, &before, (app.id, app.name.as_str()), out)
         }
         None => header(out, PROTOCOL, VERSION, APP, 0, 0),
@@ -691,7 +767,8 @@ pub fn decode_app(bytes: &[u8]) -> Result<Option<App<'_>>, DecodeError> {
                 [] => return Err(DecodeError::Length),
                 _ => return Err(DecodeError::Value),
             };
-            let (&[asks, has], rest) = rest.split_first_chunk().ok_or(DecodeError::Length)?;
+            let (&[asks, has, kind], rest) = rest.split_first_chunk().ok_or(DecodeError::Length)?;
+            let kind = Kind::from_number(kind).ok_or(DecodeError::Value)?;
             if asks & !rights::ALL != 0 || has & !(asks | rights::SAID) != 0 {
                 return Err(DecodeError::Value);
             }
@@ -705,8 +782,24 @@ pub fn decode_app(bytes: &[u8]) -> Result<Option<App<'_>>, DecodeError> {
                 opens,
                 asks,
                 has,
+                kind,
             }))
         }
+        _ => Err(DecodeError::Operation),
+    }
+}
+
+/// The answer to `GROUP`. `None`: the user has chosen none.
+pub fn encode_group(kind: Option<Kind>, out: &mut [u8]) -> Result<usize, DecodeError> {
+    let len = header(out, PROTOCOL, VERSION, GROUP, 0, 1)?;
+    out[HEADER_SIZE] = Kind::encode(kind);
+    Ok(len)
+}
+
+pub fn decode_group(bytes: &[u8]) -> Result<Option<Kind>, DecodeError> {
+    match payload(bytes)? {
+        (GROUP, &[kind]) => Kind::decode(kind),
+        (GROUP, _) => Err(DecodeError::Length),
         _ => Err(DecodeError::Operation),
     }
 }
@@ -944,6 +1037,45 @@ mod tests {
     }
 
     #[test]
+    fn what_the_maker_says_chooses_the_group() {
+        for (categories, kind) in [
+            ("", Kind::Program),
+            ("Office;Viewer;", Kind::Program),
+            ("Game;ActionGame;", Kind::Game),
+            ("System;Emulator;Game;", Kind::Game),
+            ("Game;Development;", Kind::Game),
+            ("GNOME;GTK;System;", Kind::Tool),
+            ("Development;IDE;Utility", Kind::Tool),
+            ("game", Kind::Program),
+        ] {
+            assert_eq!(Kind::of(categories.split(';')), kind, "{categories}");
+        }
+    }
+
+    #[test]
+    fn groups_there_and_back() {
+        let mut bytes = [0; MAX_ENCODED];
+        let long = "a".repeat(ID);
+        for kind in Kind::ALL.into_iter().map(Some).chain([None]) {
+            for id in ["files", KMINES, &long] {
+                let request = Request::Group { id, kind };
+                let len = request.encode(&mut bytes).unwrap();
+                assert_eq!(Request::decode(&bytes[..len]), Ok(request));
+                assert!(Request::decode(&bytes[..HEADER_SIZE]).is_err());
+                bytes[HEADER_SIZE] = 4;
+                assert_eq!(Request::decode(&bytes[..len]), Err(DecodeError::Value));
+            }
+            let len = encode_group(kind, &mut bytes).unwrap();
+            assert_eq!(decode_group(&bytes[..len]), Ok(kind));
+            bytes[HEADER_SIZE] = 4;
+            assert_eq!(decode_group(&bytes[..len]), Err(DecodeError::Value));
+        }
+        let none = Request::Group { id: "", kind: None };
+        let len = none.encode(&mut bytes).unwrap();
+        assert_eq!(Request::decode(&bytes[..len]), Err(DecodeError::Value));
+    }
+
+    #[test]
     fn answers_there_and_back() {
         let mut bytes = [0; MAX_ENCODED];
         let name = Name::clean("KMines").unwrap();
@@ -954,6 +1086,7 @@ mod tests {
             opens: true,
             asks: rights::INTERNET | rights::HOME,
             has: rights::HOME | rights::SAID_HOME,
+            kind: Kind::Game,
         };
         for app in [
             App {
