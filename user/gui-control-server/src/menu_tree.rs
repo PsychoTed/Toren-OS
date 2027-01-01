@@ -289,6 +289,14 @@ impl Tree {
         self.visible().filter(before).count()
     }
 
+    /// All programs, in the order of the menu.
+    pub fn programs(&self) -> impl Iterator<Item = Program> + '_ {
+        let kinds = self.groups.iter().filter_map(|group| group.programs);
+        kinds.flat_map(move |kind| {
+            (0..self.programs.count(kind)).filter_map(move |row| self.programs.at(kind, row))
+        })
+    }
+
     /// The programs that there are now, and the one among them that was selected, if it is still there.
     pub fn set_programs(&mut self, arrange: impl FnOnce(&mut Programs), selected: Option<Program>) {
         arrange(&mut self.programs);

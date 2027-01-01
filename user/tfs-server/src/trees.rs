@@ -50,6 +50,10 @@ const MAX_SOCKETS: usize = 4096;
 /// The file in [`UNLINKED_ROOT`] with the numbers of the sockets, 8 bytes each. Programs leave their
 /// sockets behind when they are ended, and the next ones look whether it is a socket that is in the way.
 const SOCKETS: &[u8] = b"sockets";
+
+/// So many are for a request without room, even if the last one had none after that either.
+const SOME_ROOM: u64 = (256 << 10) / BLOCK_SIZE as u64;
+
 /// How long a change waits, and how many bytes of them, which is memory of this server.
 #[derive(Clone, Copy)]
 struct Limit {
@@ -134,6 +138,8 @@ pub struct Trees {
     /// Whether [`SOCKETS`] is out of date.
     sockets_changed: bool,
     waiting: Option<Waiting>,
+    /// So many blocks, free or waiting to be, were not enough for the last request that found no room.
+    too_few: Option<u64>,
     pub(super) mapped: Mapped,
     pub(super) kept: Kept,
     pub(super) lists: Lists,
@@ -723,26 +729,48 @@ impl<D: BlockDevice> Service<D> {
 
     /// Carry out a request that changes nothing when it fails. If there is no room for it, but some was given back that is not
     /// free yet, that is made free first. Others wait for this, and so only as much as is needed, and only on a full disk.
+    ///
+    /// A change gives back about what it takes, also one that needs no more room, such as a new name. So a program that goes on
+    /// making those on a full disk does not cause the saves each time that something else fails ([`Service::may_help`]).
     pub(super) fn with_room(
         &mut self,
         out: &mut [u8],
         mut request: impl FnMut(&mut Self, &mut [u8]) -> (u32, usize),
     ) -> (u32, usize) {
+        let mut may_help = None;
         loop {
             let (op, len) = request(self, out);
-            let is_full = op == FAILURE && out.get(..len) == Some(&ERR_NO_SPACE.to_le_bytes());
-            if !is_full || !self.make_some_room() {
+            if op != FAILURE || out.get(..len) != Some(&ERR_NO_SPACE.to_le_bytes()) {
+                return (op, len);
+            }
+            let may_help = *may_help.get_or_insert_with(|| self.may_help());
+            if !may_help || !self.make_some_room() {
+                self.trees.too_few = self.room().map(|(free, waits)| free + waits);
                 return (op, len);
             }
         }
     }
 
+    /// The blocks that are free, and those that were given back and are not yet.
+    fn room(&mut self) -> Option<(u64, u64)> {
+        let space = self.fs().ok()?.0.tree().space();
+        Some((space.free_blocks(), space.pending_blocks()))
+    }
+
+    /// Whether a request that found no room may have it once what waits is free: there is more than when the last one found none,
+    /// or much waits.
+    fn may_help(&mut self) -> bool {
+        // What others have just removed counts too.
+        let (Ok(()), Some((free, waits))) = (self.save(), self.room()) else {
+            return false;
+        };
+        let is_more = self.trees.too_few.is_none_or(|few| free + waits > few);
+        is_more || waits >= SOME_ROOM || !self.trees.removing.is_empty()
+    }
+
     /// Whether there is more room than before.
     fn make_some_room(&mut self) -> bool {
-        let free = |service: &mut Self| {
-            let fs = service.fs();
-            fs.map_or(0, |(fs, _)| fs.tree().space().free_blocks())
-        };
+        let free = |service: &mut Self| service.room().map_or(0, |(free, _)| free);
         let before = free(self);
         loop {
             let more = self.make_room() == Ok(true);

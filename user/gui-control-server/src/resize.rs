@@ -54,6 +54,12 @@ impl Resize {
         }
     }
 
+    /// The same in this state from the start.
+    pub fn in_state(mut self, state: WindowState) -> Self {
+        self.active.state = state;
+        self
+    }
+
     pub fn configure(&mut self, serial: u64, area: Damage, state: WindowState) {
         self.pending = Some(Pending {
             serial,

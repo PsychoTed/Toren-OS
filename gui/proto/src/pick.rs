@@ -44,6 +44,15 @@ pub fn valid_path(path: &str) -> bool {
     path.len() <= MAX_PICK_PATH_BYTES && path.split('/').all(valid_name)
 }
 
+/// A valid name of what was chosen ([`CompositorEvent::FileChosen`](crate::CompositorEvent::FileChosen)): one name, and for
+/// a folder a path, since the home's is where the file manager starts.
+pub(crate) fn valid_chosen(kind: ObjectKind, name: &str) -> bool {
+    match kind {
+        ObjectKind::File | ObjectKind::Shortcut => valid_name(name),
+        ObjectKind::Folder => name.len() <= MAX_PICK_NAME_BYTES && valid_path(name),
+    }
+}
+
 /// A valid extension list: empty, or 1-8 extensions of 1-16 of `a-z`,
 /// `0-9`, separated by single spaces (`"txt md"`).
 pub fn valid_filter(filter: &str) -> bool {
@@ -109,6 +118,14 @@ pub enum PickKind {
     /// of the powerbox. Only for Toren's Settings app, which gets nothing of
     /// it. The answer is `StateRequested` or a rejection.
     ShowRights = 58,
+    /// Op 59 (protocol 27): start the program with this id, as if the user had chosen it in the menu. Only for the file
+    /// manager, which has it from a shortcut ([`crate::shortcut`]). The answer is `StateRequested` or a rejection, and the
+    /// desktop tells the user if there is no such program.
+    StartProgram = 59,
+    /// Op 60 (protocol 27): have the user choose a program in the menu for a new shortcut. Only for the file manager. The
+    /// answer is `StateRequested` or a rejection, and the shortcut comes to the desktop's own window as a `FileChosen` with
+    /// [`ObjectKind::Shortcut`], as one does that the user makes in the menu.
+    ChooseProgram = 60,
 }
 
 impl PickKind {
@@ -126,6 +143,8 @@ impl PickKind {
             56 => Self::OpenWith,
             57 => Self::ShowFolder,
             58 => Self::ShowRights,
+            59 => Self::StartProgram,
+            60 => Self::ChooseProgram,
             _ => return None,
         })
     }
@@ -141,6 +160,8 @@ impl PickKind {
                 | Self::OpenWith
                 | Self::ShowFolder
                 | Self::ShowRights
+                | Self::StartProgram
+                | Self::ChooseProgram
                 | Self::System
         )
     }
@@ -150,7 +171,12 @@ impl PickKind {
         self.shows_dialog()
             || matches!(
                 self,
-                Self::OpenInApp | Self::OpenWith | Self::ShowFolder | Self::ShowRights
+                Self::OpenInApp
+                    | Self::OpenWith
+                    | Self::ShowFolder
+                    | Self::ShowRights
+                    | Self::StartProgram
+                    | Self::ChooseProgram
             )
     }
 }
@@ -254,6 +280,22 @@ impl PickRequest {
         }
     }
 
+    pub const fn start_program() -> Self {
+        Self {
+            kind: PickKind::StartProgram,
+            write: false,
+            multiple: false,
+        }
+    }
+
+    pub const fn choose_program() -> Self {
+        Self {
+            kind: PickKind::ChooseProgram,
+            write: false,
+            multiple: false,
+        }
+    }
+
     pub const fn open_in_app() -> Self {
         Self {
             kind: PickKind::OpenInApp,
@@ -282,12 +324,20 @@ impl PickRequest {
             PickKind::AppData => self.write && !self.multiple && no_name && no_filter,
             // The name is the compositor's word to the powerbox: a place.
             PickKind::Home => {
-                self.write && !self.multiple && (no_name || valid_name(texts.name)) && no_filter
+                // Where the file manager starts, which goes back with the folder.
+                let place = no_name || valid_chosen(ObjectKind::Folder, texts.name);
+                self.write && !self.multiple && place && no_filter
             }
+            // A name in Downloads, or the file manager's path below the home.
             PickKind::ShowFolder => {
-                !self.write && !self.multiple && valid_name(texts.name) && no_filter
+                !self.write && !self.multiple && valid_path(texts.name) && no_filter
             }
-            PickKind::ShowRights => !self.write && !self.multiple && no_name && no_filter,
+            PickKind::ShowRights | PickKind::ChooseProgram => {
+                !self.write && !self.multiple && no_name && no_filter
+            }
+            PickKind::StartProgram => {
+                !self.write && !self.multiple && crate::shortcut::valid_id(texts.name) && no_filter
+            }
             // The label is the compositor's word to the powerbox: the ID of
             // the app that asked.
             PickKind::OpenInApp | PickKind::OpenWith | PickKind::StartFile => {
@@ -412,7 +462,7 @@ pub(crate) fn encode_chosen(
     kind: ObjectKind,
     name: &str,
 ) -> Result<usize, DecodeError> {
-    if serial == 0 || !valid_name(name) {
+    if serial == 0 || !valid_chosen(kind, name) {
         return Err(DecodeError::Value);
     }
     let len = libtoren::wire::header(
@@ -435,13 +485,14 @@ pub(crate) fn decode_chosen(payload: &[u8]) -> Result<(u64, u64, ObjectKind, &st
     let kind = match shape as u32 {
         0 => ObjectKind::File,
         1 => ObjectKind::Folder,
+        2 => ObjectKind::Shortcut,
         _ => return Err(DecodeError::Value),
     };
     if (shape >> 32) as usize != text.len() {
         return Err(DecodeError::Length);
     }
     let name = core::str::from_utf8(text).map_err(|_| DecodeError::Value)?;
-    if serial == 0 || !valid_name(name) {
+    if serial == 0 || !valid_chosen(kind, name) {
         return Err(DecodeError::Value);
     }
     Ok((generation, serial, kind, name))
@@ -480,6 +531,9 @@ fn words_of<const N: usize>(bytes: &[u8]) -> Result<[u64; N], DecodeError> {
 pub enum ObjectKind {
     File = 0,
     Folder = 1,
+    /// A memory object with a shortcut ([`crate::shortcut`]), whose name is the program's. Only for the desktop's own window
+    /// (protocol 27). No `PickEnded` follows.
+    Shortcut = 2,
 }
 
 /// Why a pick ended.

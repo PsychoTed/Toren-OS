@@ -11,11 +11,11 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::time::Duration;
 use std::sync::{Arc, Mutex};
-use toren_gui::Size;
 use toren_gui::app::{
     Button, EntryKind, Environment, FileError, Home, HomeAccess, HomeEntry, Layout, Palette,
     PickError, Pointer, Rect, SemanticRole, SystemLock, SystemSaved, TrashEntry, Ui,
 };
+use toren_gui::{Size, WindowState};
 
 /// Bytes one call copies in [`Disk`].
 const PART: usize = 4;
@@ -161,6 +161,19 @@ impl HomeAccess for Disk {
 
     fn make_folder(&self, path: &[u8]) -> Result<(), FileError> {
         self.change()?.make(path, None)
+    }
+
+    fn make_file(&self, path: &[u8], bytes: &[u8]) -> Result<(), FileError> {
+        self.change()?.make(path, Some(bytes.to_vec()))
+    }
+
+    fn read_file(&self, path: &[u8], max: usize) -> Result<Vec<u8>, FileError> {
+        match self.0.lock().unwrap().files.get(path) {
+            Some(Some(bytes)) if bytes.len() > max => Err(FileError::TooLarge),
+            Some(Some(bytes)) => Ok(bytes.clone()),
+            Some(None) => Err(FileError::WrongKind),
+            None => Err(FileError::NotFound),
+        }
     }
 
     fn remove(&self, path: &[u8]) -> Result<(), FileError> {
@@ -589,12 +602,12 @@ fn places_back_forward_and_up_move_between_folders() {
         window.click_at(b.x as i32 + 60, b.y as i32 + b.height as i32 * index + 5);
     };
     // Pictures does not exist before somebody opens it.
-    sidebar(&mut window, 2);
+    sidebar(&mut window, 3);
     assert_eq!(window.folder(), "Pictures");
     assert!(disk.paths().contains(&"Pictures".to_string()));
     let nodes = window.ui.semantics();
     assert!(nodes.iter().any(|n| n.name == "This folder is empty."));
-    sidebar(&mut window, 1);
+    sidebar(&mut window, 2);
     window.select("work");
     window.tap(ENTER);
     assert_eq!(window.folder(), "Documents/work");
@@ -626,7 +639,7 @@ fn places_back_forward_and_up_move_between_folders() {
     window.click("Documents");
     assert_eq!(window.folder(), "Documents");
     // Network is there, with nothing in it yet.
-    sidebar(&mut window, 9);
+    sidebar(&mut window, 10);
     let nodes = window.ui.semantics();
     assert!(nodes.iter().any(|n| n.name == "Toren has no network yet"));
     assert!(!window.ui.app().ready());
@@ -1407,7 +1420,7 @@ fn a_secondary_click_opens_the_commands() {
     );
     window.choose("Cut");
     window.secondary(None);
-    assert_eq!(window.items(), ["New folder", "Paste"]);
+    assert_eq!(window.items(), ["New folder", "New text document", "Paste"]);
     window.choose("New folder");
     assert!(window.ui.app().ask.is_some());
     window.tap(ESC);
@@ -1431,6 +1444,7 @@ fn a_secondary_click_opens_the_commands() {
             "Copy",
             "Delete",
             "New folder",
+            "New text document",
             "Paste",
             "Refresh"
         ]
@@ -1657,4 +1671,229 @@ fn it_is_readable_in_every_language() {
             assert!(list.clone().count() == 2 && list.clone().all(|n| n.bounds.height > 100));
         }
     }
+}
+
+/// Files as the desktop itself, with this many pixels.
+fn desktop(disk: &Disk, width: usize, height: usize) -> Window {
+    let mut window = asked("en");
+    window.ui.set_window_state(WindowState::Desktop);
+    window.ui.resize(Size { width, height });
+    let home = Home::new(disk.clone()).at("desktop");
+    window.ui.set_home_opened(Ok(home));
+    window
+}
+
+impl Window {
+    /// Click the icon, long enough after the last click or as its second half.
+    fn icon(&mut self, name: &str, button: Button, again: bool) {
+        if !again {
+            self.now += Duration::from_secs(1);
+            self.ui.tick(self.now);
+        }
+        let (x, y) = self.place_of(SemanticRole::Button, name);
+        self.ui.pointer(x, y, Pointer::Press(button));
+        self.ui.pointer(x, y, Pointer::Release(button));
+    }
+
+    fn background(&mut self, button: Button) {
+        self.ui.pointer(700, 400, Pointer::Press(button));
+        self.ui.pointer(700, 400, Pointer::Release(button));
+    }
+}
+
+fn on_the_desktop() -> Disk {
+    Disk::with(&[
+        "Desktop/",
+        "Desktop/Letters/",
+        "Desktop/a.txt",
+        "Documents/",
+    ])
+}
+
+#[test]
+fn the_desktop_shows_its_folder_over_the_background() {
+    let disk = on_the_desktop();
+    let mut window = desktop(&disk, 800, 600);
+    assert_eq!(window.folder(), "Desktop");
+    let nodes = window.ui.semantics();
+    let named = |name: &str| nodes.iter().any(|n| n.name == name);
+    assert!(named("Letters") && named("a.txt") && !named("Home") && !named("Close"));
+    let mut pixels = vec![[9; 4]; 800 * 600];
+    window.ui.paint(&mut pixels);
+    // Nothing where there is no icon, and never a colour brighter than what it covers.
+    assert_eq!(pixels[400 * 800 + 700], [0; 4]);
+    assert!(pixels.iter().all(|p| p[..3].iter().all(|c| *c <= p[3])));
+    assert!(pixels.iter().any(|p| p[3] == 255) && pixels.iter().any(|p| (1..255).contains(&p[3])));
+}
+
+#[test]
+fn icons_open_with_two_clicks_and_folders_in_a_window() {
+    let disk = on_the_desktop();
+    let mut window = desktop(&disk, 800, 600);
+    window.icon("a.txt", Button::Primary, false);
+    assert_eq!(window.selected().as_deref(), Some("a.txt"));
+    assert!(window.ui.take_pick().is_none());
+    window.icon("a.txt", Button::Primary, true);
+    let pick = window.ui.take_pick().unwrap();
+    assert!(pick.in_app && pick.name == "Desktop/a.txt");
+    window.ui.set_opened_in_app(Ok(()));
+    window.icon("Letters", Button::Primary, false);
+    window.icon("Letters", Button::Primary, true);
+    let pick = window.ui.take_pick().unwrap();
+    assert!(pick.show && !pick.in_app && pick.name == "Desktop/Letters");
+    window.ui.set_opened_in_app(Ok(()));
+    // One click on each is not a double click, and the keys do the same.
+    window.icon("a.txt", Button::Primary, false);
+    window.icon("Letters", Button::Primary, true);
+    assert!(window.ui.take_pick().is_none());
+    window.tap(DOWN);
+    assert_eq!(window.selected().as_deref(), Some("a.txt"));
+    window.tap(ENTER);
+    assert!(window.ui.take_pick().unwrap().in_app);
+    window.ui.set_opened_in_app(Ok(()));
+    // It never leaves its folder.
+    for code in [BACKSPACE, F5] {
+        window.tap(code);
+    }
+    window.chord(ALT, UP);
+    assert_eq!(window.folder(), "Desktop");
+}
+
+#[test]
+fn the_desktop_has_the_menus_of_a_folder() {
+    let disk = on_the_desktop();
+    let mut window = desktop(&disk, 800, 600);
+    window.icon("a.txt", Button::Secondary, false);
+    assert_eq!(window.items()[..2], ["Open", "Open with…"]);
+    window.choose("Cut");
+    window.background(Button::Secondary);
+    assert_eq!(window.selected(), None);
+    let place = [
+        "New folder",
+        "New text document",
+        "Paste",
+        "New shortcut",
+        "Show in Files",
+    ];
+    assert_eq!(window.items(), place);
+    window.choose("New text document");
+    window.type_text("b c");
+    assert_eq!(window.status(), "Name of the new text document: b c|");
+    window.tap(ENTER);
+    assert_eq!(window.selected().as_deref(), Some("b c.txt"));
+    assert!(disk.paths().contains(&"Desktop/b c.txt".to_string()));
+    // The name is taken, and nothing is replaced.
+    window.background(Button::Secondary);
+    window.choose("New text document");
+    window.type_text("a.");
+    window.tap(BACKSPACE);
+    window.tap(ENTER);
+    assert!(window.status().contains("already taken"));
+    window.tap(ESC);
+    window.background(Button::Secondary);
+    window.choose("Show in Files");
+    assert_eq!(window.ui.take_pick().unwrap().name, "Desktop");
+}
+
+#[test]
+fn the_desktop_sees_what_others_put_there_and_shows_the_rest_in_files() {
+    let disk = on_the_desktop();
+    // Room for three icons below each other, and one column.
+    let mut window = desktop(&disk, 130, 310);
+    for name in ["b.txt", "c.txt"] {
+        let path = format!("Desktop/{name}");
+        disk.0.lock().unwrap().make(path.as_bytes(), None).unwrap();
+    }
+    window.now += Duration::from_secs(4);
+    window.ui.tick(window.now);
+    assert_eq!(window.names().len(), 4);
+    window.icon("2 more…", Button::Primary, false);
+    window.icon("2 more…", Button::Primary, true);
+    assert_eq!(window.ui.take_pick().unwrap().name, "Desktop");
+    window.ui.set_opened_in_app(Ok(()));
+    // Without its folder it is empty, and makes it again.
+    disk.0
+        .lock()
+        .unwrap()
+        .files
+        .retain(|path, _| !path.starts_with(b"Desktop"));
+    window.tap(F5);
+    assert_eq!(
+        (window.folder().as_str(), window.names().len()),
+        ("Desktop", 0)
+    );
+    assert!(disk.paths().contains(&"Desktop".to_string()));
+}
+
+fn shortcut_to(id: &str) -> Vec<u8> {
+    let mut bytes = vec![0; toren_gui_proto::shortcut::MOST];
+    let red = Some(|_| [255, 0, 0, 255]);
+    let length = toren_gui_proto::shortcut::encode(id, red, &mut bytes).unwrap();
+    bytes.truncate(length);
+    bytes
+}
+
+#[test]
+fn a_shortcut_starts_its_program_and_shows_its_picture() {
+    let disk = on_the_desktop();
+    let mut window = desktop(&disk, 800, 600);
+    window.background(Button::Secondary);
+    window.choose("New shortcut");
+    assert!(window.ui.take_pick().unwrap().choose_program);
+    window.ui.set_opened_in_app(Ok(()));
+    for _ in 0..2 {
+        let bytes = shortcut_to("org.example.Mines");
+        window.ui.set_shortcut("Mines".into(), bytes);
+    }
+    assert!(disk.paths().contains(&"Desktop/Mines (2).shortcut".into()));
+    assert_eq!(window.selected().as_deref(), Some("Mines (2).shortcut"));
+    let mut pixels = vec![[0; 4]; 800 * 600];
+    window.ui.paint(&mut pixels);
+    let red = |p: &&[u8; 4]| p[3] == 255 && p[..3].iter().filter(|c| **c == 255).count() == 1;
+    assert!(pixels.iter().filter(red).count() > 2 * 1500);
+    // It is not a file to open in an app.
+    window.icon("Mines", Button::Secondary, false);
+    assert_eq!(window.items()[..2], ["Open", "(Open with…)"]);
+    window.choose("Open");
+    let pick = window.ui.take_pick().unwrap();
+    assert!(pick.program && pick.name == "org.example.Mines");
+    window.ui.set_opened_in_app(Ok(()));
+    // The name goes without its end, which stays.
+    window.icon("Mines", Button::Secondary, false);
+    window.choose("Rename");
+    assert!(window.status().ends_with("Mines|"));
+    window.type_text("2");
+    window.tap(ENTER);
+    assert!(disk.paths().contains(&"Desktop/Mines2.shortcut".into()));
+}
+
+#[test]
+fn what_is_no_shortcut_starts_nothing() {
+    let disk = on_the_desktop();
+    let long = vec![0; 1 << 20];
+    for (name, bytes) in [("a", &b"hello"[..]), ("b", &[]), ("c", &long)] {
+        let path = format!("Desktop/{name}.shortcut");
+        let mut state = disk.0.lock().unwrap();
+        state.make(path.as_bytes(), Some(bytes.to_vec())).unwrap();
+    }
+    let mut window = desktop(&disk, 800, 600);
+    for name in ["a", "b", "c"] {
+        window.icon(name, Button::Primary, false);
+        window.icon(name, Button::Primary, true);
+        assert!(window.ui.take_pick().is_none());
+        assert!(window.status().contains("could not be opened"));
+    }
+    // In a window the whole name shows, and nothing is put there.
+    let mut window = open_at(&disk, "home:Desktop");
+    assert!(window.names().contains(&"a.shortcut".into()));
+    window.ui.set_shortcut("Mines".into(), shortcut_to("files"));
+    assert!(!disk.paths().contains(&"Desktop/Mines.shortcut".into()));
+}
+
+#[test]
+fn a_folder_of_the_desktop_opens_in_a_window_by_its_path() {
+    let window = open_at(&on_the_desktop(), "home:Desktop/Letters");
+    assert_eq!(window.folder(), "Desktop/Letters");
+    let gone = open_at(&on_the_desktop(), "home:Desktop/Gone");
+    assert_eq!(gone.folder(), "");
 }

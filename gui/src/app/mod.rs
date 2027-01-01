@@ -234,6 +234,15 @@ pub enum Task {
     /// Open the file at this path in an app that the user chooses, which the system asks for and remembers for files of that
     /// type. Otherwise as [`Task::OpenInApp`], also the answer.
     OpenWith(String),
+    /// Open another window of the file manager at the folder with this path below the home. Otherwise as [`Task::OpenInApp`],
+    /// also the answer.
+    ShowFolder(String),
+    /// Start the program with this id, which a shortcut has. The system says itself if there is none. Otherwise as
+    /// [`Task::OpenInApp`], also the answer.
+    StartProgram(String),
+    /// Have the user choose a program for a new shortcut, which comes to [`App::shortcut`] of the desktop. Otherwise as
+    /// [`Task::OpenInApp`], also the answer.
+    ChooseProgram,
     /// Open the system's window with what every app may do. Only for the Settings app, after a press. The answer is as for
     /// [`Task::OpenInApp`].
     ShowRights,
@@ -379,6 +388,14 @@ pub trait App {
         WindowSpec::DEFAULT
     }
 
+    /// The window is the desktop itself, with room for this many logical pixels: it lies below all others,
+    /// has no frame, and shows the background where the app draws nothing. Only the system chooses the app
+    /// for that. Called before the first view that is shown, and when the room changes. The default does
+    /// nothing.
+    fn desktop(&self, _size: Size) -> Option<Self::Message> {
+        None
+    }
+
     /// The window gained or lost keyboard focus, or was minimized or
     /// restored. A game pauses here; an editor may save. The default does
     /// nothing.
@@ -495,6 +512,12 @@ pub trait App {
     /// answer to [`Task::StartFile`]: the user is asked, or why not, and to
     /// [`Task::ShowRights`].
     fn opened_in_app(&self, _result: Result<(), PickError>) -> Option<Self::Message> {
+        None
+    }
+
+    /// The user wants a shortcut to a program on the desktop: the program's name and the bytes of the file to make. Only the
+    /// desktop itself gets any.
+    fn shortcut(&self, _name: String, _bytes: Vec<u8>) -> Option<Self::Message> {
         None
     }
 
@@ -712,7 +735,7 @@ pub struct Ui<A: App> {
     /// The list whose scroll bar is being dragged, and how far below the
     /// handle's top it was taken (logical pixels).
     scrolling: Option<(WidgetKey, i32)>,
-    /// The list row pressed last, and when: the first half of a double click.
+    /// The list row pressed last, or the canvas region clicked last, and when: the first half of a double click.
     clicked: Option<(WidgetKey, usize, Duration)>,
     /// The open popup menu.
     menu: Option<menu::Open>,
@@ -881,6 +904,7 @@ impl<A: App> Ui<A> {
             self.close_menu();
             self.rebuild();
             self.refocus();
+            self.tell_desktop();
         }
     }
 
@@ -917,6 +941,7 @@ impl<A: App> Ui<A> {
             self.close_menu();
             self.rebuild();
             self.refocus();
+            self.tell_desktop();
         }
     }
 
@@ -966,6 +991,25 @@ impl<A: App> Ui<A> {
             if self.header.is_some() {
                 self.rebuild();
             }
+            self.tell_desktop();
+        }
+    }
+
+    /// The window is the desktop, where the background shows.
+    pub fn is_desktop(&self) -> bool {
+        self.state == WindowState::Desktop
+    }
+
+    fn tell_desktop(&mut self) {
+        let Rect { width, height, .. } = self.logical();
+        let size = Size {
+            width: width as usize,
+            height: height as usize,
+        };
+        if self.is_desktop()
+            && let Some(message) = self.app.desktop(size)
+        {
+            self.send(message);
         }
     }
 
@@ -1019,7 +1063,7 @@ impl<A: App> Ui<A> {
         self.title = self.app.title().resolve(&self.localizer);
         let mut area = self.logical();
         let mut bar = None;
-        if let Some(texts) = &self.header {
+        if let Some(texts) = self.header.as_ref().filter(|_| !self.is_desktop()) {
             let look = header::Look {
                 palette: &self.palette,
                 texts,
@@ -1039,6 +1083,11 @@ impl<A: App> Ui<A> {
             before.append(&mut self.placed);
             before.extend(after);
             self.placed = before;
+        }
+        if self.is_desktop() {
+            for placed in &mut self.placed {
+                placed.clear = true;
+            }
         }
         self.texts = self
             .placed
@@ -1120,6 +1169,20 @@ impl<A: App> Ui<A> {
                 name,
                 ..WantedPick::NONE
             }),
+            Task::ShowFolder(name) => self.ask(WantedPick {
+                show: true,
+                name,
+                ..WantedPick::NONE
+            }),
+            Task::StartProgram(name) => self.ask(WantedPick {
+                program: true,
+                name,
+                ..WantedPick::NONE
+            }),
+            Task::ChooseProgram => self.ask(WantedPick {
+                choose_program: true,
+                ..WantedPick::NONE
+            }),
             Task::ShowRights => self.ask(WantedPick {
                 rights: true,
                 ..WantedPick::NONE
@@ -1163,7 +1226,7 @@ impl<A: App> Ui<A> {
                 self.pick = Pick::Open {
                     home: wanted.home,
                     system: wanted.system,
-                    in_app: wanted.in_app || wanted.start || wanted.choose || wanted.rights,
+                    in_app: wanted.is_order(),
                 };
                 Some(wanted)
             }
@@ -1205,6 +1268,13 @@ impl<A: App> Ui<A> {
     /// manifest): [`App::file_picked`] hears it, though it did not ask.
     pub fn set_file_opened(&mut self, result: Result<PickedFile, PickError>) {
         if let Some(message) = self.app.file_picked(result) {
+            self.send(message);
+        }
+    }
+
+    /// The user wants a shortcut to a program ([`App::shortcut`]).
+    pub fn set_shortcut(&mut self, name: String, bytes: Vec<u8>) {
+        if let Some(message) = self.app.shortcut(name, bytes) {
             self.send(message);
         }
     }
@@ -1314,6 +1384,12 @@ impl<A: App> Ui<A> {
             .and_then(|c| c.find(id))
             .and_then(|r| r.message(button))
             .cloned()
+    }
+
+    /// What a region of the focused canvas does on a double click.
+    fn activation(&self, id: u32) -> Option<A::Message> {
+        let region = self.focused_canvas()?.find(id)?;
+        region.on_activate.clone().filter(|_| !region.disabled)
     }
 
     fn message_of(&self, key: &WidgetKey, button: Button) -> Option<A::Message> {
@@ -1452,7 +1528,10 @@ impl<A: App> Ui<A> {
             self.press_window_button(window);
             return true;
         }
-        let message = self.focused_message(button);
+        let activate = (button == Button::Primary)
+            .then(|| self.activation(self.region?))
+            .flatten();
+        let message = activate.or_else(|| self.focused_message(button));
         let used = message.is_some() || self.has_menu(&key, button);
         if let Some(message) = message {
             self.send(message);
@@ -1866,6 +1945,7 @@ impl<A: App> Ui<A> {
         if event == Pointer::Press(Button::Primary)
             && hit.is_none()
             && self.header.is_some()
+            && !self.is_desktop()
             && self.armed.is_none()
             && (0..HEADER_HEIGHT as i32).contains(&ly)
         {
@@ -2072,10 +2152,24 @@ impl<A: App> Ui<A> {
             && let Some(window) = WindowButton::of(key)
         {
             self.press_window_button(window);
-        } else if let Some((id, button)) = click
-            && let Some(message) = self.region_message(id, button)
-        {
-            self.send(message);
+        } else if let Some((id, button)) = click {
+            let before = self.clicked.take();
+            let now = self.timers.now();
+            if let Some(message) = self.region_message(id, button) {
+                self.send(message);
+            }
+            let double = before.is_some_and(|(canvas, at, when)| {
+                canvas == *key
+                    && at == id as usize
+                    && now.is_some_and(|now| now.saturating_sub(when) <= DOUBLE_CLICK)
+            });
+            if button == Button::Primary {
+                match self.activation(id) {
+                    Some(message) if double => self.send(message),
+                    Some(_) => self.clicked = now.map(|now| (key.clone(), id as usize, now)),
+                    None => {}
+                }
+            }
         }
         if let Some(button) = menu {
             let logical = |physical: i32| (i64::from(physical) * 100 / i64::from(scale)) as i32;
@@ -2136,6 +2230,7 @@ impl<A: App> Ui<A> {
             palette: &self.palette,
             localizer: &self.localizer,
             window,
+            see_through: self.is_desktop(),
         };
         let mut pieces = alloc::vec![scene::background(&look)];
         for (placed, text) in self.placed.iter().zip(&self.texts) {
@@ -2163,12 +2258,17 @@ impl<A: App> Ui<A> {
     /// not known: those are known afterwards.
     fn draw(&mut self, canvas: &mut paint::Canvas<'_>, pieces: &mut [scene::Piece]) {
         let clip = canvas.clip();
-        canvas.fill(clip, self.palette.background);
+        let see_through = self.is_desktop();
+        match see_through {
+            true => canvas.clear(clip),
+            false => canvas.fill(clip, self.palette.background),
+        }
         let mut at = 1;
         for (placed, text) in self.placed.iter().zip(&self.texts) {
             let focused = self.focus.as_ref() == Some(&placed.key);
             if let Some(drawing) = placed.canvas() {
-                let count = 1 + drawing.shapes.len() + usize::from(focused);
+                let ring = focused && (self.region.is_some() || !see_through);
+                let count = 1 + drawing.shapes.len() + usize::from(ring);
                 paint::canvas(
                     self.scale,
                     canvas,
@@ -2176,6 +2276,7 @@ impl<A: App> Ui<A> {
                     &self.palette,
                     placed,
                     focused.then_some(self.region),
+                    see_through,
                     &mut pieces[at..at + count],
                 );
                 at += count;

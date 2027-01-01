@@ -11,6 +11,8 @@
 extern crate alloc;
 
 #[cfg(any(target_os = "none", test))]
+mod desk;
+#[cfg(any(target_os = "none", test))]
 mod files;
 #[cfg(any(target_os = "none", test))]
 mod format;

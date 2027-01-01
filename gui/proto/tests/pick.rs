@@ -59,6 +59,11 @@ fn every_pick_kind_roundtrips_with_its_own_op() {
         (PickRequest::open_folder(true), PickTexts::NONE),
         (PickRequest::recent_files(), PickTexts::NONE),
         (PickRequest::show_rights(), PickTexts::NONE),
+        (PickRequest::choose_program(), PickTexts::NONE),
+        (
+            PickRequest::start_program(),
+            texts("windows.a/Start/My game", "", ""),
+        ),
         (PickRequest::app_data(), PickTexts::NONE),
         (PickRequest::open_in_app(), texts("Photos/a.png", "", "")),
         (PickRequest::open_in_app(), texts(&path, "files", "")),
@@ -71,6 +76,9 @@ fn every_pick_kind_roundtrips_with_its_own_op() {
         (PickRequest::system(), PickTexts::NONE),
         (PickRequest::home(), PickTexts::NONE),
         (PickRequest::home(), texts("documents", "", "")),
+        (PickRequest::home(), texts("home:Desktop/a", "", "")),
+        (PickRequest::show_folder(), texts("Firefox", "", "")),
+        (PickRequest::show_folder(), texts("Desktop/a", "", "")),
     ];
     for (request, texts) in cases {
         let bytes = roundtrip_client(request, &texts);
@@ -128,7 +136,14 @@ fn combinations_the_constructors_never_build_are_rejected() {
             },
             PickTexts::NONE,
         ),
-        (PickRequest::home(), texts("a/b", "", "")),
+        (PickRequest::home(), texts("a//b", "", "")),
+        (PickRequest::home(), texts("home/../b", "", "")),
+        (PickRequest::choose_program(), texts("a", "", "")),
+        (PickRequest::start_program(), texts("", "", "")),
+        (PickRequest::start_program(), texts("a\nb", "", "")),
+        (PickRequest::show_folder(), texts("/a", "", "")),
+        (PickRequest::show_folder(), texts("a/..", "", "")),
+        (PickRequest::show_folder(), texts("", "", "")),
         // The system is only looked at.
         (
             PickRequest {
@@ -239,6 +254,7 @@ fn pick_events_roundtrip() {
     for (serial, kind, name) in [
         (3, ObjectKind::File, "notes.txt"),
         (u64::MAX, ObjectKind::Folder, long.as_str()),
+        (4, ObjectKind::Shortcut, "Mines"),
     ] {
         let message = CompositorMessage {
             generation: 9,
@@ -279,12 +295,25 @@ fn invalid_pick_events_are_rejected() {
             kind: ObjectKind::Folder,
         },
     };
-    for (serial, name) in [(1, ".."), (1, ""), (1, "a/b"), (0, "a")] {
+    for (serial, name) in [(1, ".."), (1, ""), (1, "a//b"), (1, "a/.."), (0, "a")] {
         assert_eq!(
             chosen(serial).encode_chosen(&mut bytes, name),
             Err(DecodeError::Value)
         );
     }
+    // Only a folder can have a path.
+    let file = CompositorMessage {
+        generation: 1,
+        event: CompositorEvent::FileChosen {
+            serial: 1,
+            kind: ObjectKind::File,
+        },
+    };
+    assert_eq!(
+        file.encode_chosen(&mut bytes, "a/b"),
+        Err(DecodeError::Value)
+    );
+    assert!(chosen(1).encode_chosen(&mut bytes, "a/b").is_ok());
     // Only FileChosen has a name.
     let started = CompositorMessage {
         generation: 1,
@@ -297,7 +326,7 @@ fn invalid_pick_events_are_rejected() {
     let len = chosen(1).encode_chosen(&mut bytes, "Docs").unwrap();
     let shape = HEADER_SIZE + 16;
     let mut bad = bytes[..len].to_vec();
-    bad[shape] = 2; // unknown kind
+    bad[shape] = 3; // unknown kind
     assert_eq!(CompositorMessage::decode(&bad), Err(DecodeError::Value));
     let mut bad = bytes[..len].to_vec();
     bad[shape + 4] = 3; // length disagrees with the text

@@ -10,6 +10,10 @@ refresh = Actualiser
 menu = Menu
 
 new-folder = Nouveau dossier
+new-document = Nouveau document texte
+new-shortcut = Nouveau raccourci
+open = Ouvrir
+show-in-files = Afficher dans Fichiers
 open-with = Ouvrir avec…
 start-file = Lancer enfermé…
 start-windows = Lancer…
@@ -32,6 +36,7 @@ keys-new-folder = Ctrl+Maj+N
 
 places = Emplacements
 place-home = Dossier personnel
+place-desktop = Bureau
 place-documents = Documents
 place-pictures = Images
 place-downloads = Téléchargements
@@ -54,6 +59,7 @@ kind-folder = Dossier
 kind-file = Fichier
 kind-typed = Fichier { $type }
 kind-link = Lien
+kind-shortcut = Raccourci
 size-bytes = { $n } o
 size-kb = { $n } Ko
 size-mb = { $n } Mo
@@ -65,6 +71,7 @@ items = { $n ->
 }
 empty = Ce dossier est vide.
 new-folder-name = Nom du nouveau dossier : { $name }|
+new-document-name = Nom du nouveau document texte : { $name }|
 rename-to = Nouveau nom : { $name }|
 remove-file = Supprimer définitivement « { $name } » ?
 remove-folder = Supprimer définitivement « { $name } » et tout son contenu ?
@@ -79,6 +86,7 @@ links-skipped = Copié, mais sans { $n ->
 }.
 no-app = Aucune appli ne peut encore ouvrir « { $name } ».
 not-opened = Impossible d’ouvrir « { $name } ».
+no-choice = Le choix d’un programme ne peut pas s’ouvrir maintenant.
 link-closed = C’est un lien créé par un programme Linux. Fichiers ne suit pas les liens.
 
 error-not-found = Il n’est plus là.
@@ -160,3 +168,7 @@ apps-unlock = Ouvrir les données…
 apps-open = Déverrouillé encore { $n } min. Modifier ici peut casser une application.
 apps-copy-first = Copiez d’abord « { $name } » dans un de vos dossiers, puis ouvrez-le.
 apps-empty = Aucune application n’a encore rien enregistré.
+
+# The desktop itself, which Files draws (ADR-0081).
+desktop-contents = Le bureau
+more-entries = { $n } de plus…

@@ -8,6 +8,7 @@
 4. In the right pane the pointer's right button asks the same.
 5. The same question pins both to the dock, where they are after a new start too. There a click starts a program, and the right button
    has a menu that unpins it, and that closes its window.
+6. "Put on the desktop" makes a shortcut to the installed app, and two clicks there start it (ADR-0082).
 
 It needs an ISO with the compositor's feature test-menu-trace.
 
@@ -166,6 +167,21 @@ def check(iso, disk, folder, app):
         choose(toren, places["calculator"], 2, picture)
         dock(toren, "app calculator")
         print("dock: a click starts a pinned program, and the menu closes its window")
+        toren.select_program(app)
+        toren.press_in_menu("compose", "down", "down")
+        toren.app, toren.content = "desktop", (0, 40)
+        toren.press_in_menu("ret")
+        nodes = toren.wait(lambda nodes: any(n.role == "Button" for n in nodes))
+        picture("shortcut")
+        icon = next(n for n in nodes if n.role == "Button")
+        mark = len(toren.transcript)
+        toren.home()
+        toren.point(*icon.center())
+        for down in (True, False, True, False):
+            toren.button(down)
+        toren.wait_serial(b"rights: ", 60, after=mark)
+        picture("started")
+        print("desktop: a shortcut from the menu starts the installed program")
 
 
 def main():

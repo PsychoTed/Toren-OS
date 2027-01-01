@@ -1239,14 +1239,16 @@ fn map(
         &start.to_le_bytes(),
         &[access.into()],
     ];
-    let mut made = None;
+    let mut made = Vec::new();
     let service = &mut shared.borrow_mut().0;
+    let had = service.trees.mapped.find(node, start).is_some();
     service.map_part(id, &request.concat(), || {
         let memory = Memory(Rc::new(RefCell::new(vec![0; MAPPED_BYTES])));
-        made = Some(memory.clone());
+        made.push(memory.clone());
         Some(Box::new(memory))
     })?;
-    Ok(made)
+    // The second is for what the file held.
+    Ok(made.into_iter().next().filter(|_| !had))
 }
 
 /// `WRITE`, as other programs do.
@@ -1268,6 +1270,41 @@ fn all(files: &mut Disk<Client>, file: Node) -> Vec<u8> {
     let len = files.read_file(file, 0, &mut data).unwrap();
     data.truncate(len);
     data
+}
+
+/// There is memory for the part, and none for what the file held (DOS-351).
+#[test]
+fn a_part_without_a_copy_is_saved() {
+    let shared = service();
+    let mut files = open(&shared, 0);
+    let root = files.root();
+    let file = files.create(root, b"f", Kind::File, 0o644).unwrap();
+    files.write_file(file, 0, &[1; 3 * 4096]).unwrap();
+    files.hold(file);
+    let request = [&file.to_le_bytes()[..], &0u64.to_le_bytes(), &[1]].concat();
+    let mut asked = 0;
+    let mut made = None;
+    let mut service = shared.borrow_mut();
+    let service = &mut service.0;
+    let mapped = service.map_part(0, &request, || {
+        asked += 1;
+        if asked > 1 {
+            return None;
+        }
+        let memory = Memory(Rc::new(RefCell::new(vec![0; MAPPED_BYTES])));
+        made = Some(memory.clone());
+        Some(Box::new(memory))
+    });
+    assert!(mapped.is_ok_and(|(_, writable)| writable) && asked == 2);
+    let memory = made.unwrap();
+    for (at, value) in [(5000, 7), (100, 8), (5000, 9)] {
+        memory.write(at, &[value]);
+        service.collect().unwrap();
+        let (fs, vol) = service.fs().unwrap();
+        let mut held = [0];
+        fs.read_into(vol, file, at as u64, &mut held).unwrap();
+        assert_eq!(held, [value]);
+    }
 }
 
 #[test]
@@ -2802,6 +2839,43 @@ fn a_full_disk_has_room_right_after_a_removal() {
     let mut out = [0; 64];
     let (op, _) = service.handle(Access::General, WRITE, &payload, &mut out, 9);
     assert_eq!(op, WRITE, "{out:?}");
+}
+
+/// A program that makes small changes on a full disk, and each time fails to add something, does not make the disk save again
+/// and again for that.
+#[test]
+fn requests_that_fail_do_not_save_each_time() {
+    let shared = service();
+    let mut files = open(&shared, 0);
+    let root = files.root();
+    let mut rng = tfs::dev::sim::SimRng::new(5);
+    let mut add = |files: &mut Disk<Client>, file, len| {
+        // Nothing that packs well.
+        let data: Vec<u8> = (0..len).map(|_| rng.below(256) as u8).collect();
+        files.append(file, &data).is_ok()
+    };
+    let [small, large] =
+        [b"small", b"large"].map(|name| files.create(root, name, Kind::File, 0o644).unwrap());
+    assert!(add(&mut files, small, 100 << 10));
+    while add(&mut files, large, 32 << 10) || add(&mut files, large, 1 << 10) {}
+    let txg = || {
+        let service = &mut shared.borrow_mut().0;
+        service.fs().unwrap().0.tree().pool().txg()
+    };
+    let before = txg();
+    let names = [b"large", b"other"];
+    for i in 0..100 {
+        files
+            .rename(root, names[i % 2], root, names[(i + 1) % 2])
+            .unwrap();
+        assert!(!add(&mut files, large, 32 << 10));
+    }
+    let saves = txg() - before;
+    // It would be 33 for each.
+    assert!(saves < 800, "{saves}");
+    // But what a removal gives back is there at once, however little it is.
+    files.remove(root, b"small").unwrap();
+    assert!(add(&mut files, large, 32 << 10));
 }
 
 #[test]

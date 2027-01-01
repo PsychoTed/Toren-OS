@@ -4,6 +4,7 @@
 //! describes the menu in its view and hears only what was chosen; whether
 //! it is open is the toolkit's business.
 
+use super::canvas::Mapping;
 use super::layout::{Placed, Rect, WidgetKey};
 use super::list::ListState;
 use super::text::Text;
@@ -285,9 +286,19 @@ impl<A: App> Ui<A> {
     /// Open the menu that a click on a widget asks for, if it has one: at
     /// the logical point `at`, or beside the widget for the keyboard.
     pub(super) fn click_menu(&mut self, key: &WidgetKey, button: Button, at: Option<(i32, i32)>) {
-        let Some(rect) = self.placed(key).map(|placed| placed.rect) else {
+        let Some(placed) = self.placed(key) else {
             return;
         };
+        // Beside the part of a drawing that has the focus, not beside all of it.
+        let part = placed.canvas().and_then(|canvas| {
+            let region = canvas.find(self.region?)?;
+            Some(Mapping::new(canvas, placed.rect).to_pixels(region.area, placed.rect))
+        });
+        let rect = part.map_or(placed.rect, |part| Rect {
+            x: part.x + placed.rect.x,
+            y: part.y + placed.rect.y,
+            ..part
+        });
         match button {
             Button::Primary => self.open_menu(key, Which::Popup, rect, at.is_none()),
             Button::Secondary => {

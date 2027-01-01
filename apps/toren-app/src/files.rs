@@ -144,6 +144,34 @@ impl HomeAccess for Folder {
         self.handle.make_folder(path).map_err(error)
     }
 
+    fn make_file(&self, path: &[u8], bytes: &[u8]) -> Result<(), FileError> {
+        let (kind, access) = (toren_fs::Kind::File, toren_fs::Access::ReadWrite);
+        let made = match path.iter().rposition(|&byte| byte == b'/') {
+            Some(at) => {
+                let (folder, _) = self.handle.open(&path[..at], access).map_err(error)?;
+                folder.create(&path[at + 1..], kind, access)
+            }
+            None => self.handle.create(path, kind, access),
+        };
+        let file = made.map_err(error)?;
+        if !bytes.is_empty()
+            && let Err(why) = file.replace(bytes)
+        {
+            // An empty one would look like the file.
+            let _ = self.handle.remove(path);
+            return Err(error(why));
+        }
+        Ok(())
+    }
+
+    fn read_file(&self, path: &[u8], max: usize) -> Result<Vec<u8>, FileError> {
+        let (file, _) = self
+            .handle
+            .open(path, toren_fs::Access::Read)
+            .map_err(error)?;
+        Granted(file).read(max)
+    }
+
     fn remove(&self, path: &[u8]) -> Result<(), FileError> {
         self.handle.remove(path).map_err(error)
     }

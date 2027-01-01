@@ -52,6 +52,10 @@ menu-proton-question = Proton holen?
 menu-proton-why = Es zeichnet mit Direct3D
 menu-proton-get = Proton holen
 menu-open-question = Dateityp öffnen mit
+menu-shortcut = Auf den Desktop legen
+menu-shortcut-question = Verknüpfung mit
+shortcut-no-program = Das Programm dieser Verknüpfung ist nicht installiert
+shortcut-not-made = Verknüpfung mit { $app } konnte nicht erstellt werden
 
 # Secure attention view (Ctrl+Alt+Del): the letter in brackets is the key.
 trusted-reset-appearance = Design zurücksetzen (T)

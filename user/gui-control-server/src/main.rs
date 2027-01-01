@@ -48,6 +48,8 @@ mod autohide;
 #[cfg(any(target_os = "none", test))]
 mod components;
 #[cfg(any(target_os = "none", test))]
+mod desk;
+#[cfg(any(target_os = "none", test))]
 mod dock;
 #[cfg(any(target_os = "none", test))]
 mod placement;
@@ -70,6 +72,8 @@ mod launcher;
 #[cfg(any(target_os = "none", test))]
 mod launch_focus;
 
+#[cfg(target_os = "none")]
+mod shortcut;
 #[cfg(any(target_os = "none", test))]
 mod start_note;
 
@@ -200,7 +204,7 @@ mod target {
     use super::launch_focus::{CommandWindows, LaunchFocus};
     use super::launch_worker::Worker;
     use super::launcher::{Menu, MenuAction};
-    use super::picker::{Page, PageApp, Step};
+    use super::picker::{Page, PageApp, Step, Wanted};
     use super::pixels::{BYTES, DAMAGE, Pixels, ROW};
     use super::placement::{
         Action, FIRST_ROOM, Frame, HEIGHT, Mark, Placement, Point, Refit, Side, TITLE, WIDTH,
@@ -344,6 +348,12 @@ mod target {
         } else {
             None
         };
+        if !setup
+            && launcher.is_some()
+            && let Some(managed) = &mut managed
+        {
+            managed.desk = super::desk::Desk::new(super::apps::files().is_some());
+        }
         if setup && let Some(managed) = &mut managed {
             managed.first = super::apps::setup();
             if let Some(menu) = &mut managed.menu {
@@ -529,6 +539,8 @@ mod target {
             launch_place: "",
             launch_opens: false,
             launch_shows: false,
+            desk: super::desk::Desk::new(false),
+            queued: None,
             first: None,
             app_instances: 0,
             watch: super::app_end::Watch::default(),
@@ -875,6 +887,11 @@ mod target {
                 } else {
                     pixels.sync_trial()?
                 };
+                let desk_deadline = pixels
+                    .managed
+                    .as_deref()
+                    .filter(|managed| !trusted.get() && managed.launch.is_none())
+                    .and_then(|managed| managed.desk.deadline());
                 let wifi_deadline = pixels.sync_wifi(wifi.as_mut(), trusted.get())?;
                 pixels.sync_volume(sound.as_ref(), trusted.get())?;
                 pixels.sync_popup(trusted.get())?;
@@ -933,6 +950,7 @@ mod target {
                             .chain(notice_deadline)
                             .chain(trial_deadline)
                             .chain(wifi_deadline)
+                            .chain(desk_deadline)
                             .chain(
                                 pixels
                                     .managed
@@ -1004,6 +1022,26 @@ mod target {
                         }
                     }
                 }
+                // Something with a program in Files. Nothing is started or asked behind the secure attention view.
+                let mut started = None;
+                if let Some(wanted) = compositor.picker().take_wanted()
+                    && !trusted.get()
+                {
+                    match wanted {
+                        Wanted::Start(id) => {
+                            let managed = pixels.managed.as_deref();
+                            match managed.and_then(|managed| managed.program(&id)) {
+                                Some(program) => {
+                                    started = Some(start_of(program));
+                                    // It goes the way of a click in the menu.
+                                    bits |= INPUT_READY;
+                                }
+                                None => pixels.notify("shortcut-no-program", "", true)?,
+                            }
+                        }
+                        Wanted::Choice => pixels.ask_program()?,
+                    }
+                }
                 let mut left_trusted = false;
                 if bits & INPUT_READY != 0
                     && let Some(handle) = input
@@ -1025,7 +1063,7 @@ mod target {
                         .as_ref()
                         .and_then(|m| m.menu.as_ref())
                         .map(Menu::state);
-                    let mut menu_action = None;
+                    let mut menu_action = started;
                     let mut popup_answer = None;
                     // Relative motion arrives one axis at a time. Evaluate
                     // intent once per input batch, after both axes have moved.
@@ -1219,6 +1257,11 @@ mod target {
                                         .and_then(Option::as_ref)
                                         .is_some_and(|slot| !slot.client.closed())
                                         && key.scancode != 0x43
+                                        // The desktop itself does not close.
+                                        && !(key.scancode == 0x44
+                                            && pixels.managed.as_deref().is_some_and(|managed| {
+                                                managed.layout.is_desk(selected)
+                                            }))
                                         && (!pixels.launcher || key.scancode != 0x42))
                                 {
                                     let held = key.pressed
@@ -1325,6 +1368,20 @@ mod target {
                                 if let Some(managed) = pixels.managed.as_mut()
                                     && !(pressed && managed.holds_press(time)?)
                                 {
+                                    // The desktop hears it at once, whatever had the focus.
+                                    let old = managed.layout.focus();
+                                    if pressed && managed.press_desk() {
+                                        selected = managed.layout.focus().unwrap_or(usize::MAX);
+                                        for slot in
+                                            [old, managed.layout.focus()].into_iter().flatten()
+                                        {
+                                            if let Some(connection) = &mut slots[slot] {
+                                                connection.client.clear_keys();
+                                            }
+                                        }
+                                        managed.pointer.reset();
+                                        pointer_changed = true;
+                                    }
                                     managed.route_pointer(
                                         slots,
                                         &pixels.drawn,
@@ -1623,13 +1680,7 @@ mod target {
                     {
                         match answer {
                             PopupAnswer::Start(id) => {
-                                menu_action = managed.program(&id).map(|program| match program {
-                                    Program::Own(app) => MenuAction::Launch {
-                                        index: app as u32,
-                                        place: "",
-                                    },
-                                    Program::Installed(app) => MenuAction::Installed(app, None),
-                                });
+                                menu_action = managed.program(&id).map(start_of);
                             }
                             PopupAnswer::Pin(id, on) => {
                                 let program = managed.program(&id);
@@ -1730,6 +1781,14 @@ mod target {
                                 managed.desktop.output(),
                             ))?;
                         }
+                        // What the user started while the desktop's own program did.
+                        if menu_action.is_none()
+                            && let Some(managed) = pixels.managed.as_deref_mut()
+                            && managed.launch.is_none()
+                            && let Some((index, place)) = managed.queued.take()
+                        {
+                            menu_action = Some(MenuAction::Launch { index, place });
+                        }
                         if let Some(MenuAction::Power(action)) = menu_action {
                             trusted_power.request(action);
                         }
@@ -1758,6 +1817,23 @@ mod target {
                             let name = super::i18n::text(super::apps::APPS[app].label);
                             let message = if on { "dock-full" } else { "dock-not-pinned" };
                             pixels.notify(message, name, true)?;
+                        }
+                        if let Some(MenuAction::Shortcut(program)) = menu_action
+                            && let Some(managed) = pixels.managed.as_deref()
+                            && let Some(apps) = managed.menu.as_ref().map(|menu| menu.apps)
+                        {
+                            let desk = (0..slots.len()).find(|&slot| {
+                                managed.layout.is_desk(slot) && slots[slot].is_some()
+                            });
+                            let made = desk.ok_or(Error::WouldBlock).and_then(|desk| {
+                                let (name, memory) = super::shortcut::make(program, apps)?;
+                                compositor
+                                    .give_shortcut(desk as u64, name.as_str(), memory)
+                                    .map_err(|_| Error::WouldBlock)
+                            });
+                            if made.is_err() {
+                                pixels.notify("shortcut-not-made", program.name(apps), true)?;
+                            }
                         }
                         if let Some(MenuAction::OpenWithOwn(app)) = menu_action {
                             let path = compositor.picker().opening().map(|(_, path)| path);
@@ -1846,6 +1922,13 @@ mod target {
                                     }
                                 }
                                 Some((_, Err(Error::WouldBlock))) => {
+                                    // Not a second click: nobody asked for the desktop's own start.
+                                    if let Some(managed) = pixels.managed.as_deref_mut()
+                                        && managed.desk.is_starting()
+                                    {
+                                        managed.launch_focus.start();
+                                        managed.queued = Some((index, place));
+                                    } else
                                     // The second click of a double click.
                                     if let Some(managed) = pixels.managed.as_deref_mut()
                                         && managed.launch.is_some()
@@ -1935,6 +2018,30 @@ mod target {
                         Err(error) => return Err(error.into()),
                     }
                 }
+                // Files, as the desktop itself (ADR-0081). It gets no focus, and waits for any other app.
+                let now = clock_get()?;
+                let desk = pixels.managed.as_deref().is_some_and(|managed| {
+                    managed.launch.is_none() && managed.desk.deadline().is_some_and(|at| at <= now)
+                });
+                if desk && let Some(index) = super::apps::files() {
+                    let slot = free_slot(For::App(index), slots, compositor, pixels);
+                    let off = is_without_internet(installed.as_ref(), index);
+                    if let (Some(worker), Some(managed)) =
+                        (worker.as_mut(), pixels.managed.as_deref_mut())
+                    {
+                        match slot.map(|slot| (slot, worker.submit(index, off))) {
+                            Some((slot, Ok(()))) => {
+                                managed.desk.starts();
+                                managed.launch = Some(slot);
+                                managed.launch_app = index;
+                                managed.launch_place = DESKTOP;
+                            }
+                            Some((_, Err(Error::WouldBlock))) => {}
+                            Some((_, Err(error))) => return Err(error.into()),
+                            None => managed.desk.failed(now),
+                        }
+                    }
+                }
                 // Files, to show a folder. While another app starts, it waits.
                 if compositor.picker().wants_files()
                     && pixels.managed.as_ref().is_some_and(|m| m.launch.is_none())
@@ -1953,7 +2060,7 @@ mod target {
                                     managed.launch_focus.start();
                                     managed.launch = Some(slot);
                                     managed.launch_app = index;
-                                    managed.launch_place = super::picker::DOWNLOADS;
+                                    managed.launch_place = compositor.picker().showing_place();
                                     managed.launch_shows = true;
                                 }
                                 Err(Error::WouldBlock) => {}
@@ -2039,6 +2146,21 @@ mod target {
                         .managed
                         .as_deref_mut()
                         .is_some_and(|managed| core::mem::take(&mut managed.launch_shows));
+                    let desk = pixels
+                        .managed
+                        .as_deref()
+                        .is_some_and(|m| m.desk.is_starting());
+                    if desk && let Some(managed) = pixels.managed.as_deref_mut() {
+                        match slot.filter(|_| !trusted.get() && result.is_ok()) {
+                            Some(slot) => {
+                                managed.desk.runs(slot, clock_get()?);
+                                managed.layout.set_desk(slot);
+                            }
+                            None => managed.desk.failed(clock_get()?),
+                        }
+                        // What the user started meanwhile goes on.
+                        notification.signal(INPUT_READY)?;
+                    }
                     if !trusted.get()
                         && let Some(slot) = slot
                     {
@@ -2054,14 +2176,27 @@ mod target {
                             connection.endpoint.bind(Some((notification, bit))).ok()?;
                             Some((connection, bit))
                         });
+                        if connection.is_none()
+                            && desk
+                            && let Some(managed) = pixels.managed.as_deref_mut()
+                        {
+                            managed.layout.remove(slot);
+                            managed.desk.closed(slot, clock_get()?);
+                        }
                         if let Some((mut connection, bit)) = connection {
+                            if desk {
+                                connection.client.set_desk();
+                            }
                             // The app's manifest grants decide what it may
                             // ask for, such as a file pick (ADR-0037).
                             if let Some(managed) = pixels.managed.as_deref_mut()
                                 && let Some(app) =
                                     super::apps::APPS.get(managed.launch_app as usize)
                             {
-                                managed.desktop.dock_apps[slot] = Some(managed.launch_app as usize);
+                                if !desk {
+                                    managed.desktop.dock_apps[slot] =
+                                        Some(managed.launch_app as usize);
+                                }
                                 managed.app_instances += 1;
                                 let identity = super::picker::AppIdentity {
                                     instance: managed.app_instances,
@@ -2082,7 +2217,9 @@ mod target {
                             pixels.visible[slot] = WindowView::Normal;
                             slots[slot] = Some(connection);
                             if let Some(managed) = pixels.managed.as_deref_mut() {
-                                managed.launch_focus.connected(slot);
+                                if !desk {
+                                    managed.launch_focus.connected(slot);
+                                }
                                 // Told when the app has ended (DOS-202). A
                                 // handle that cannot be bound is dropped:
                                 // only the notice is lost.
@@ -2106,7 +2243,7 @@ mod target {
                             }
                             bits |= bit;
                         } else {
-                            if let Some(managed) = pixels.managed.as_mut() {
+                            if let Some(managed) = pixels.managed.as_mut().filter(|_| !desk) {
                                 managed.launch_focus.cancel();
                             }
                             let _ = debug_write("gui-launcher: app start unavailable\n");
@@ -2531,6 +2668,17 @@ mod target {
     /// Whether one of Toren's own apps is to start without the internet. Without the worker nobody can say so, or change it.
     fn is_without_internet(installed: Option<&InstalledWorker>, app: u32) -> bool {
         installed.is_some_and(|installed| installed.own.is_without_internet(app as usize))
+    }
+
+    /// What a click on the program in the menu does.
+    fn start_of(program: Program) -> MenuAction {
+        match program {
+            Program::Own(app) => MenuAction::Launch {
+                index: app as u32,
+                place: "",
+            },
+            Program::Installed(app) => MenuAction::Installed(app, None),
+        }
     }
 
     /// A free slot for a new window, in tables that have room for it. There are as many as the computer has memory for
@@ -4037,6 +4185,8 @@ mod target {
     const F11_BIT: u8 = 1;
     const ESC_BIT: u8 = 2;
     /// With Super: keep what is on trial (K).
+    /// The place that Files is started with to be the desktop itself (`PLACES` in `apps/files`).
+    const DESKTOP: &str = "desktop";
     const KEEP_LOOK: u16 = 0x25;
     const ENTER: u16 = 0x1c;
     const SUPER: u16 = 0x15b;
@@ -4461,6 +4611,10 @@ mod target {
         launch_opens: bool,
         /// It is Files, for a folder that an app shows ([`Picker::wants_files`](super::picker::Picker::wants_files)).
         launch_shows: bool,
+        /// Files as the desktop itself.
+        desk: super::desk::Desk,
+        /// What the user started while that did.
+        queued: Option<(u32, &'static str)>,
         /// Apps launched so far: names each running app to the powerbox
         /// (ADR-0037), never reused in a session.
         app_instances: u64,
@@ -4663,6 +4817,15 @@ mod target {
                 several: matches!(entry, Entry::Group(_)),
                 pinned: known.is_some_and(|(menu, own)| menu.is_pinned(own)),
             }
+        }
+
+        /// Another button than the left is pressed on the desktop itself, with nothing above it there.
+        fn press_desk(&mut self) -> bool {
+            let menu_open = self.popup.is_open()
+                || self.menu.as_ref().is_some_and(|menu| menu.visible)
+                || self.wifi.is_open()
+                || self.volume.is_open();
+            !menu_open && self.front_dialog().is_none() && self.layout.press_desk()
         }
 
         /// The program with exactly this id.
@@ -5407,7 +5570,8 @@ mod target {
         fn covering_window(&self, damage: Rect) -> Option<usize> {
             let managed = self.managed.as_ref()?;
             let store = self.store.as_ref()?;
-            managed.layout.order().iter().rev().copied().find(|&slot| {
+            let mut windows = managed.layout.order().iter().rev().copied();
+            windows.find(|&slot| {
                 let Point(width, height) = managed.layout.extent(slot);
                 let length = if self.drawn[slot].stretched(Point(width, height)) {
                     self.drawn[slot].length()
@@ -5417,7 +5581,8 @@ mod target {
                 managed.layout.origin(slot).is_some_and(|Point(x, y)| {
                     let content = Rect(x, y + managed.layout.title_height(slot), width, height);
                     damage.intersect(content) == Some(damage)
-                }) && self.visible[slot] == WindowView::Normal
+                }) && !managed.layout.is_desk(slot)
+                    && self.visible[slot] == WindowView::Normal
                     && store.frame(slot).is_some_and(|frame| frame.len() >= length)
             })
         }
@@ -5589,7 +5754,11 @@ mod target {
                 // (ADR-0024 sections 2 and 4), outside the client's
                 // pixels; full screen has none.
                 let trusted = managed.trusted[slot];
-                if managed.layout.state(slot) != WindowState::Fullscreen {
+                let framed = !matches!(
+                    managed.layout.state(slot),
+                    WindowState::Fullscreen | WindowState::Desktop
+                );
+                if framed {
                     let style = super::theme::style();
                     let shape = super::window_style::Frame::new(
                         style.corner_radius,
@@ -5734,6 +5903,16 @@ mod target {
                             None => Some(self.windows[slot].as_slice()),
                         };
                         let frame = frame.filter(|frame| frame.len() >= length);
+                        // The background shows around the icons. A frame for another scale is not worth a
+                        // stretch: the right one comes soon.
+                        if managed.layout.is_desk(slot) {
+                            return match frame.filter(|_| !stretched) {
+                                Some(frame) => {
+                                    display.present_over(x, y, buffer_width, &frame[..length])
+                                }
+                                None => Ok(()),
+                            };
+                        }
                         // `APPS[0]` is the system terminal.
                         let selected = if managed.desktop.dock_apps[slot] == Some(0) {
                             super::theme::terminal()
@@ -6052,6 +6231,16 @@ mod target {
             Ok(true)
         }
 
+        /// Have the Apps menu ask which program a new shortcut is to ([`Menu::ask_program`]).
+        fn ask_program(&mut self) -> Result<(), Error> {
+            let managed = self.managed.as_deref_mut();
+            if let Some(menu) = managed.and_then(|managed| managed.menu.as_mut()) {
+                menu.ask_program();
+                self.show_question()?;
+            }
+            Ok(())
+        }
+
         /// Show a notice about an app for a while.
         fn notify(&mut self, message: &'static str, app: &str, paint: bool) -> Result<(), Error> {
             self.show_notice(message, app, super::app_end::NOTICE_NS, paint)
@@ -6342,6 +6531,7 @@ mod target {
                 let bar = managed.layout.title_height(slot);
                 let before = managed.layout.mark_front();
                 if view == WindowView::Closed {
+                    managed.desk.closed(slot, clock_get()?);
                     managed.layout.remove(slot);
                     let from = managed.started_from[slot].take();
                     if before.focus == Some(slot) {

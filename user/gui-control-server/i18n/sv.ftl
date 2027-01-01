@@ -51,6 +51,10 @@ menu-proton-question = Hämta Proton?
 menu-proton-why = Det ritar med Direct3D
 menu-proton-get = Hämta Proton
 menu-open-question = Öppna filtypen med
+menu-shortcut = Lägg på skrivbordet
+menu-shortcut-question = Genväg till
+shortcut-no-program = Genvägens program är inte installerat
+shortcut-not-made = Det gick inte att göra en genväg till { $app }
 
 # Secure attention view (Ctrl+Alt+Del): the letter in brackets is the key.
 trusted-reset-appearance = Återställ utseende (T)

@@ -12,6 +12,10 @@ menu = Menu
 
 # The commands, in the menus.
 new-folder = New folder
+new-document = New text document
+new-shortcut = New shortcut
+open = Open
+show-in-files = Show in Files
 open-with = Open with…
 start-file = Start locked in…
 start-windows = Start…
@@ -36,6 +40,7 @@ keys-new-folder = Ctrl+Shift+N
 # The sidebar.
 places = Places
 place-home = Home
+place-desktop = Desktop
 place-documents = Documents
 place-pictures = Pictures
 place-downloads = Downloads
@@ -60,6 +65,7 @@ kind-folder = Folder
 kind-file = File
 kind-typed = { $type } file
 kind-link = Link
+kind-shortcut = Shortcut
 size-bytes = { $n } B
 size-kb = { $n } KB
 size-mb = { $n } MB
@@ -72,6 +78,7 @@ items = { $n ->
 }
 empty = This folder is empty.
 new-folder-name = Name of the new folder: { $name }|
+new-document-name = Name of the new text document: { $name }|
 rename-to = New name: { $name }|
 remove-file = Delete “{ $name }” for good?
 remove-folder = Delete “{ $name }” and everything in it for good?
@@ -86,6 +93,7 @@ links-skipped = Copied, but without { $n ->
 }.
 no-app = No app can open “{ $name }” yet.
 not-opened = “{ $name }” could not be opened.
+no-choice = The choice of a program cannot be opened now.
 link-closed = This is a link made by a Linux program. Files does not follow links.
 
 error-not-found = It is no longer there.
@@ -170,3 +178,7 @@ apps-unlock = Open app data…
 apps-open = Unlocked for { $n } more min. Changes here can break an app.
 apps-copy-first = Copy “{ $name }” to a folder of your own first, then open it.
 apps-empty = No app has saved anything yet.
+
+# The desktop itself, which Files draws (ADR-0081).
+desktop-contents = The desktop
+more-entries = { $n } more…

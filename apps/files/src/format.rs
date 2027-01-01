@@ -26,6 +26,7 @@ pub fn kind(entry: &HomeEntry) -> Text {
     match entry.kind {
         EntryKind::Folder => Text::id(ids::KIND_FOLDER),
         EntryKind::Link => Text::id(ids::KIND_LINK),
+        EntryKind::File if crate::files::is_shortcut(entry) => Text::id(ids::KIND_SHORTCUT),
         EntryKind::File => match extension(&entry.name) {
             Some(ext) => Text::id(ids::KIND_TYPED).with("type", ext.to_ascii_uppercase()),
             None => Text::id(ids::KIND_FILE),

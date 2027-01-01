@@ -73,6 +73,16 @@ pub struct Job {
     ask: Ask,
     data: Vec<u8>,
     answer: Answer,
+    /// How many bytes at a position that others have too, which has moved on already: they are for this thread alone.
+    taken: Option<usize>,
+}
+
+/// What was read or written.
+pub struct Done {
+    pub at: u64,
+    pub taken: Option<usize>,
+    /// `None`: it has to be done in the usual way.
+    pub result: Option<Result<usize, HostError>>,
 }
 
 impl Job {
@@ -81,6 +91,7 @@ impl Job {
             ask,
             data,
             answer: Answer::Nothing,
+            taken: None,
         })
     }
 
@@ -167,6 +178,14 @@ pub struct Jobs {
     entries: Vec<Entry>,
     /// The thread that has the lock was told to try again because another one is busy.
     pub is_busy: bool,
+}
+
+/// At most [`SHARED_BYTES`].
+fn read(file: Direct, at: u64, len: usize) -> Box<Job> {
+    match len >= SHARED_FROM {
+        true => Job::new(Ask::ReadShared(file, at, len), Vec::new()),
+        false => Job::new(Ask::Read(file, at), alloc::vec![0; len]),
+    }
 }
 
 impl Jobs {
@@ -270,13 +289,8 @@ impl Jobs {
         self.add(thread, Place::Disk, State::New(job));
     }
 
-    /// Where the library is with `work` of `thread`. When it is done: from where in the file, and how much, which is in the
-    /// buffer.
-    pub fn file(
-        &mut self,
-        thread: usize,
-        work: &mut Work<'_>,
-    ) -> Step<(u64, Result<usize, HostError>)> {
+    /// Where the library is with `work` of `thread`. What was read is in the buffer.
+    pub fn file(&mut self, thread: usize, work: &mut Work<'_>) -> Step<Done> {
         let (Work::Read(file, spot, _) | Work::Write(file, spot, _)) = work else {
             return Step::Now;
         };
@@ -297,25 +311,40 @@ impl Jobs {
             (Work::Read(_, _, buf), Ask::Read(..), Answer::File(Ok(n))) => {
                 let n = (*n).min(buf.len());
                 buf[..n].copy_from_slice(&job.data[..n]);
-                Ok(n)
+                Some(Ok(n))
             }
             (Work::Read(_, _, buf), Ask::ReadShared(..), Answer::Memory(memory, len)) => {
                 let len = (*len).min(buf.len());
-                match FileService::copy_lent(memory, &mut buf[..len]) {
-                    Some(()) => Ok(len),
-                    // The service needed its memory for somebody else.
-                    None => return Step::Now,
-                }
+                // `None`: the service needed its memory for somebody else.
+                FileService::copy_lent(memory, &mut buf[..len]).map(|()| Ok(len))
             }
             (
                 Work::Write(_, _, data),
                 Ask::Write(..) | Ask::WriteShared(..),
                 Answer::File(done),
-            ) => done.map(|n| n.min(data.len())),
-            (Work::Read(..), Ask::Read(..), Answer::File(Err(e))) => Err(*e),
-            _ => return Step::Now,
+            ) => Some(done.map(|n| n.min(data.len()))),
+            (Work::Read(..), Ask::Read(..), Answer::File(Err(e))) => Some(Err(*e)),
+            _ => None,
         };
-        Step::Done((*at, done))
+        Step::Done(Done {
+            at: *at,
+            taken: job.taken,
+            result: done,
+        })
+    }
+
+    /// Read `len` bytes from `at`, which nobody else gets: [`Done::taken`].
+    pub fn add_taken(
+        &mut self,
+        thread: usize,
+        place: (Node, Spot),
+        file: Direct,
+        at: u64,
+        len: usize,
+    ) {
+        let mut job = read(file, at, len);
+        job.taken = Some(len);
+        self.add(thread, Place::File(place.0, place.1), State::New(job));
     }
 
     /// `at`: what the spot means now.
@@ -323,11 +352,7 @@ impl Jobs {
         let (place, job) = match work {
             Work::Read(node, spot, buf) => {
                 let len = buf.len().min(SHARED_BYTES);
-                let job = match len >= SHARED_FROM {
-                    true => Job::new(Ask::ReadShared(file, at, len), Vec::new()),
-                    false => Job::new(Ask::Read(file, at), alloc::vec![0; len]),
-                };
-                (Place::File(*node, *spot), job)
+                (Place::File(*node, *spot), read(file, at, len))
             }
             Work::Write(..) if at == APPEND => return false,
             Work::Write(node, spot, data) => {

@@ -84,11 +84,19 @@ impl<'a> Canvas<'a> {
         (x0, y0, x1, y1)
     }
 
-    pub fn fill(&mut self, rect: Rect, rgb: [u8; 3]) {
+    pub fn fill(&mut self, rect: Rect, [r, g, b]: [u8; 3]) {
+        self.set(rect, [r, g, b, 255]);
+    }
+
+    /// Nothing but what is below the window shows in `rect`.
+    pub fn clear(&mut self, rect: Rect) {
+        self.set(rect, [0; 4]);
+    }
+
+    fn set(&mut self, rect: Rect, pixel: [u8; 4]) {
         let (x0, y0, x1, y1) = self.rows(rect);
         for y in y0..y1 {
-            self.pixels[y * self.width + x0..y * self.width + x1]
-                .fill([rgb[0], rgb[1], rgb[2], 255]);
+            self.pixels[y * self.width + x0..y * self.width + x1].fill(pixel);
         }
     }
 
@@ -193,7 +201,7 @@ impl<'a> Canvas<'a> {
         }
     }
 
-    /// Blend a coverage value of `rgb` over the opaque pixel at (x, y).
+    /// Blend a coverage value of `rgb` over the (premultiplied) pixel at (x, y).
     fn blend(&mut self, x: i32, y: i32, rgb: [u8; 3], alpha: u8) {
         let (Ok(x), Ok(y)) = (usize::try_from(x), usize::try_from(y)) else {
             return;
@@ -209,7 +217,7 @@ impl<'a> Canvas<'a> {
             let over = u16::from(rgb[channel]);
             pixel[channel] = ((over * a + under * (255 - a) + 127) / 255) as u8;
         }
-        pixel[3] = 255;
+        pixel[3] = (a + (u16::from(pixel[3]) * (255 - a) + 127) / 255) as u8;
     }
 }
 
@@ -542,6 +550,7 @@ pub(crate) fn canvas<M>(
     palette: &Palette,
     placed: &Placed<M>,
     focus: Option<Option<u32>>,
+    see_through: bool,
     pieces: &mut [Piece],
 ) {
     let Widget::Canvas(canvas) = &placed.widget else {
@@ -695,7 +704,8 @@ pub(crate) fn canvas<M>(
             draw(window, shape, bounds, piece.cut);
         }
     }
-    if let Some(focus) = focus {
+    // On the desktop itself only a part shows the focus: a ring around all of it says nothing.
+    if let Some(focus) = focus.filter(|focus| focus.is_some() || !see_through) {
         let ring = match focus.and_then(|id| canvas.find(id)) {
             Some(region) => mapping.to_pixels(region.area, local),
             None => local,
