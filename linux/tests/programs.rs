@@ -538,7 +538,7 @@ fn many_open_files() {
 
 #[test]
 fn threads_that_share_files() {
-    // One kind only: this takes the test host half a minute.
+    // One kind only: this takes the test host several seconds.
     let f = Folder::new("turns");
     let ours = compare_in(&f, &compile("turns", Linked::Static), &[], b"");
     assert_eq!(ours.status, Some(0));

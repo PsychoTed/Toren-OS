@@ -110,8 +110,9 @@ fn keep_busy() {
                     file.sync_data().unwrap();
                 }
                 began.store(true, Ordering::Relaxed);
-                // The host of the library's own tests lets a thread that is always busy go first.
-                thread::sleep(Duration::from_micros(100));
+                // The host of the library's own tests does everything on one thread. Without a pause the main thread
+                // gets a small part of that, and a start takes a minute with two processors.
+                thread::sleep(Duration::from_millis(1));
             }
         });
     }
