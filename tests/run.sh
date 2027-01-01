@@ -360,6 +360,7 @@ make_iso() {
         usb_hardware_log) cmdline="test=usb_keyboard_shell hwlog" ;;
         install_virtio|install_ahci|install_cancel|install_plain) cmdline="test=$value install" ;;
         update|update_cancel|update_refused) cmdline="test=$value update" ;;
+        update_large|update_damaged) cmdline="test=update_refused update" ;;
     esac
     [ "$kernel" = selftest ] && root=$ISO_ROOT_SELFTEST
     [ -f "$dir.iso" ] && return
@@ -383,6 +384,18 @@ make_iso() {
     fi
     # An image has the guest for sound too, and a test kernel lends sound when it is there: that has cases of its own.
     [[ "$kernel" = cases && "$value" = driver_vm* && "$value" != driver_vm*_sound ]] && rm -f "$dir/boot/user"/driver-vm-sound-*
+    # The installer with a system for large slots only.
+    [ "$value" != update_large ] || cp "$LARGE_INSTALLER"/* "$dir/boot/user/" || exit 2
+    # One wrong byte in the middle of the system, as from a stick that is read wrongly.
+    if [ "$value" = update_damaged ]; then
+        python3 -I -c 'import sys
+with open(sys.argv[1], "r+b") as file:
+    at = file.seek(0, 2) // 2
+    file.seek(at)
+    byte = file.read(1)[0]
+    file.seek(at)
+    file.write(bytes([byte ^ 1]))' "$dir/boot/user/system.image" || exit 2
+    fi
     if [ "$value" = linux_programs ]; then
         # The ordinary boot, with test programs of linux/ beside Toren's own.
         cmdline="lang=en keymap=us"
@@ -416,6 +429,8 @@ make_iso() {
     local m
     for m in "$dir"/boot/user/*; do
         [ -n "$entry" ] && break
+        # Only for the installer's boots, and large.
+        [ "${m##*/}" = system.image ] && continue
         if [[ "$kernel" = selftest && "${m##*/}" = @(settings-server|net-service) ]]; then
             continue
         fi
@@ -575,10 +590,30 @@ new_selector() {
     [ "$ok" = 1 ]
 }
 
+# `installed_sum` of `disk`, and what lies where the last slot of a converted disk is. On a disk from before the slots that is
+# free space in its first partition. Of a disk whose conversion was cut off all but the last sector: OVMF repairs the damaged
+# copy of the partition table there by itself.
+untouched_sum() {
+    mdir -i "$disk@@1M" ::/ >/dev/null 2>&1 || { head -c -512 "$disk" | sha256sum; return; }
+    installed_sum "$disk" && tail -c +$((147 * 1048576 + 1)) "$disk" | head -c $((110 * 1048576)) | sha256sum
+}
+
+# Whether `update` with the ISO of $1 says $2 on `disk` and writes nothing. $3: when, for the log.
+update_refuses() {
+    local sum
+    sum=$(untouched_sum) || { echo "untouched_sum"; return 1; }
+    extra_boot "$1-$3" "$OUT/iso-cases-$1.iso" && grep -aqF "$2" "$OUT/$name-$1-$3.log" ||
+        { echo "$1 was not refused ($3)"; return 1; }
+    [[ $(untouched_sum) = "$sum" ]] || { echo "$1 changed the disk ($3)"; return 1; }
+    # OVMF's own list of what to start, which that start with only the stick in it changed: its shell would now come before the disk.
+    mdel -i "$disk@@1M" ::/NvVars 2>/dev/null
+    return 0
+}
+
 # "Update Toren OS" (ADR-0058) on the disk an install case made and wrote /a.txt to. Called by
 # run_case_once; $1 is the disk, $2 the test's limine.conf for a slot. Says `pass` or what is wrong.
 update_check() {
-    local disk=$1 conf=$2 log="$OUT/$name-update.log" before
+    local disk=$1 conf=$2 log="$OUT/$name-update.log" before too_large="too large for this disk's system partitions"
     if [[ "$name" = install-ahci ]]; then
         # A wrong code, and then a file system from a version this one does not know.
         before=$(installed_sum "$disk") || { echo "installed_sum"; return; }
@@ -633,6 +668,12 @@ update_check() {
         { echo "to-old"; return; }
     if [[ "$name" = install-virtio ]]; then
         python3 -I tests/gpt_disk.py cut "$disk" || { echo "cut"; return; }
+        # A system for large slots must not send its user to a new installation: the files are still there.
+        update_refuses update_large "write the earlier version of Toren to a stick" cut || return
+    fi
+    if [[ "$name" = install-nvme ]]; then
+        update_refuses update_damaged "the system on the stick is damaged" before &&
+            update_refuses update_large "$too_large" before || return
     fi
     extra_boot update "$OUT/iso-cases-update.iso" &&
         grep -aqF 'installer: done. Toren OS is updated, and from now on' "$log" &&
@@ -645,6 +686,7 @@ update_check() {
         { echo "the conversion changed the Toren partition or its entry"; return; }
     [[ $(menu_of "$disk") = "b none" ]] && new_system "$disk" 4 && new_selector "$disk" || { echo "the new system in slot B, or the start partition"; return; }
     if [[ "$name" = install-nvme ]]; then
+        update_refuses update_large "$too_large" after || return
         mtype -i "$disk@@1M" ::/toren/boot.conf | grep -qx 'time = "off"' || { echo "a boot setting was lost"; return; }
     fi
     mcopy -o -i "$disk@@147M" "$conf" ::/boot/limine/limine.conf && mcopy -o -i "$disk@@147M" "$KERNEL_INSTALLED" ::/boot/kernel &&
@@ -2498,10 +2540,17 @@ if grep -q '^linux-gtk ' <<< "$selected"; then
         { echo "GTK 4, its font or foot is missing (apt install libgtk-4-1 fonts-dejavu-core foot)." >&2; exit 2; }
 fi
 
+LARGE_INSTALLER=$OUT/large-installer
+if grep -qE '^install-(nvme|virtio) ' <<< "$selected"; then
+    make --no-print-directory TEST_INSTALLER="$LARGE_INSTALLER" test-large-installer > "$OUT/large-installer.log" 2>&1 ||
+        { tail -20 "$OUT/large-installer.log" >&2; echo "The test's installer failed to build." >&2; exit 2; }
+fi
+
 # The install cases go on with an update (`update_check`), which boots ISOs of its own.
 {
     awk '$1 != "update-file" && $1 !~ /^install-(by-hand|beside)/ {print $5, $6}' <<< "$selected"
     grep -qE '^install-(nvme|plain|virtio) ' <<< "$selected" && echo "update cases"
+    grep -qE '^install-(nvme|virtio) ' <<< "$selected" && printf '%s cases\n' update_large update_damaged
     grep -q '^install-ahci ' <<< "$selected" && printf '%s cases\n' update_cancel update_refused
 } | sort -u | while read -r v k; do make_iso "$v" "$k"; done
 
@@ -2549,7 +2598,7 @@ run_case() {
     echo "$n|$verdict|$secs|retried: QEMU crashed, code $rc/$first_boot" > "$OUT/$name.result"
 }
 
-export -f run_case_once run_case update_file_case install_by_hand_case install_beside_case install_disks_case install_partitions_case tfs_recovery_check extra_boot installed_sum same_files update_check menu_of new_system new_selector
+export -f untouched_sum run_case_once run_case update_file_case install_by_hand_case install_beside_case install_disks_case install_partitions_case tfs_recovery_check extra_boot installed_sum same_files update_check update_refuses menu_of new_system new_selector
 export TEST_FILES TEST_UPDATE_CHECK NEXT_CHECK TEST_SHELL NOTICES ISO_ROOT TFS_RECOVERY SIGN_UPDATE UPDATE_KEYS TEST_UPDATER NEXT_UPDATER LINUX_PROGRAMS LINUX_DISK LINUX_SHELL LINUX_APPS LINUX_WINE LINUX_WINDOWS LINUX_WINDOWS_APPS LINUX_GTK LINUX_SOUND LINUX_SOUND_APPS OUT TIMEOUT OVMF ISO KERNEL KERNEL_SELFTEST KERNEL_CASES KERNEL_INSTALLED SELFTESTS VIRTUAL_GUEST VIRTUAL_GUEST_ACCEL
 # Keep the timer and 20-vCPU parking cases away from the parallel batch.
 # DOS-192: the parking case has aborted in QEMU's host RAM code under load.

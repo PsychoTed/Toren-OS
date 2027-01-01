@@ -287,11 +287,19 @@ most an eighth of what Toren gets of the disk. The plan shows its size. A USB di
 out. What is in it is encrypted with a key that is gone after a restart, also when the files are not encrypted. An update makes none, so a Toren that was installed
 before this has none until its user makes one with the app Disks ("Disks in the running system").
 
-**Two images** (`make esp-image`) are built into the installer: the selector (FAT32, 36 MiB) and the system (FAT32, 109 MiB,
-the same for both slot sizes; the slot's last MiB is kept for the manifest of step 3). Toren still never writes into a FAT:
+**Two images** (`make esp-image`) are what the installer writes: the selector (FAT32, 36 MiB), built into it, and the system (FAT32; the
+slot's last MiB is kept for the manifest of step 3). `tools/slot_image.py` makes the system's image 109 MiB, which both slot sizes have room for,
+as long as the system fits in that. A larger system gets one of 255 MiB, with a warning in the build, and a disk with small slots then refuses it
+before it asks for the code: nothing is written, and its version goes on working. Its way out is a new installation, which erases Toren and its files. A disk whose conversion was cut off is told to finish that first, with the earlier version on a stick.
+`make iso LARGE_SLOT=1` tries that today. Toren still never writes into a FAT:
 an image is written whole, except the selector's two files of one sector each, whose places the locator gives.
-So the installer is a little larger than the system. The kernel starts programs of at most 128 MiB, and
-`tools/system_size.py` stops the build when the installer or the system does not fit, and warns from 90 % (DOS-277).
+`tools/system_size.py` stops the build when the system does not fit its image, and warns from 90 % (DOS-277).
+
+**The system's image is a boot file of its own,** `system.image`, in every entry of the boot menu that installs or updates. Until 2027-01-01 it was
+built into the installer, which the kernel could then not start above 128 MiB (DOS-338), and which had it in memory twice. The installer reads
+it where the boot loader put it. Since the two can now be separated, the installer has the image's length and SHA-256 built in, and checks them
+before it writes anything and before `update` shows its code. If the file is missing, is another one, or was read wrongly from the stick, it says so and writes
+nothing. That is a check against mistakes, not against an attacker, who could change the installer too: under Secure Boot the boot loader checks both files.
 In QEMU an encrypted install works on a computer with 320 MB of memory; less was not tried.
 
 **The start menu** (`user/boot-slots.rs`) says in its first line which slot is the usual one and what the other one holds:
@@ -362,7 +370,8 @@ layout of the running boot are used, and the screen says so before the code.
 
 **Tests:** `install-plain` goes on with an update into the free slot (nothing else may change but the menu), starts the version it had, then the new
 one, and waits until that has become the usual one. `install-nvme` turns the disk into one from before the slots, with a
-setting of its own, and converts it; `install-virtio` the same after a conversion that was cut off while the table was written. Both then
+setting of its own, and converts it (a system for large slots must be refused before and after that, and a system with one wrong byte before, with nothing written); `install-virtio` the same after a conversion that was cut off while the table was written (there a system for large slots is refused with the advice to finish the conversion from a stick
+with the earlier version, since the files are still there). Both then
 start from the disk and read the file from before, and the Toren partition and its entry must be unchanged. `install-ahci` goes on with a wrong code and
 with a TFS of an unknown version, `update-refused` has a
 disk with Windows: nothing may be written. Host tests cut the table's conversion at every write. Not tried on real hardware.
@@ -453,8 +462,8 @@ ISO for everything, no separate installer stick.
   anything else writes nothing (test `install-cancel` types a wrong code, image hash
   unchanged). The code guards against a reflexive install, not an attacker.
 * **ESP image** (since 2026-12-23 two images, see "Two system slots"): `make esp-image` builds a 256 MiB FAT32 image with mtools (checked with
-  `fsck.fat -n`) and packs it sparse (`tools/esp_sparse.py`); it is built into the `installer`
-  program (not a separate boot module). The ESP's `limine.conf` is the ISO's without the install
+  `fsck.fat -n`) and packs it sparse (`tools/esp_sparse.py`); it was built into the `installer`
+  program until 2027-01-01, and is now a boot file beside it ("Two system slots"). The ESP's `limine.conf` is the ISO's without the install
   entry.
 * **Write order:** as in "Mode A" above, each step flushed: erase the table, write the ESP image
   and compare it byte for byte when read back, format TFS (encrypted: open it again with the

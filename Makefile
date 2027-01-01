@@ -151,19 +151,23 @@ first_config = $(if $(TEXT_FIRST),$(text_config),cat)
 USER_RUSTFLAGS := -C relocation-model=pic --cfg curve25519_dalek_backend="serial"
 export LIBCRUX_DISABLE_SIMD256 := 1
 export LIBCRUX_DISABLE_SIMD128 := 1
-# The installer (user/installer) carries the ESP image, so it is built after it, on its own.
+# The installer (user/installer) carries the start partition's image and the digest of the system's, so it is built after them, on its own.
 INSTALLER := installer
 SELECTOR_IMAGE := build/selector.img
 SELECTOR_SPARSE := build/selector.sparse
 SYSTEM_IMAGE := build/system.img
 SYSTEM_SPARSE := build/system.sparse
+# The system that the last built installer knows: one `make` for two ISOs builds only one installer.
+INSTALLED_SYSTEM := build/system.image
 # The kernel and the programs as they go on a disk or an ISO, without symbols, and the symbols of
 # each build (docs/TESTING.md, "Crash logs").
 PACKED := build/packed
+# The files of a system slot, before they are an image.
+SLOT := build/slot
 SYMBOLS := build/symbols/$(or $(TOREN_COMMIT),unknown)
 QEMU_FLAGS := -M q35 -cpu max -m 512M -cdrom $(ISO) -no-reboot
 
-.PHONY: all driver-vm-guest linux-apps user user-sse test-fetch test-packages test-updater update-file installer esp-image kernel kernel-selftest kernel-cases iso iso-selftest iso-hwtest img-hwtest pack-iso test-secure-boot run run-selftest run-uefi run-serial check-arm user-arm test-arm run-arm kernel-lint app-docs test test-build-checks metrics metrics-add \
+.PHONY: all driver-vm-guest linux-apps user user-sse test-fetch test-packages test-updater test-large-installer update-file installer esp-image kernel kernel-selftest kernel-cases iso iso-selftest iso-hwtest img-hwtest pack-iso test-secure-boot run run-selftest run-uefi run-serial check-arm user-arm test-arm run-arm kernel-lint app-docs test test-build-checks metrics metrics-add \
         changelog-check changelog-preview changelog-release release-prepare test-virtual-guest test-virtual-guest-extended test-virtual-guest-restrictions test-virtual-machine test-virtual-guest-panic \
         test-virtual-guest-emulated test-driver-vm test-driver-vm-emulated test-driver-vm-wifi test-driver-vm-wifi-panel test-driver-vm-wifi-install test-driver-vm-attack test-driver-vm-sound test-sound-panel clean
 
@@ -223,43 +227,36 @@ selector:
 
 # What the installer writes on a disk (ADR-0058, step 2), laid out here on the build host as two
 # FAT32 images. The system, for one slot: Limine, limine.conf without the install and update
-# entries, the kernel and the user programs (not the installer). It is 109 MiB so that it fits in the
-# slots of a converted disk too (110 MiB, of which the last one is kept for a manifest). The
-# selector, for the EFI system partition: Limine, the menu that starts a slot, and boot.conf. The
+# entries, the kernel and the user programs (not the installer). tools/slot_image.py makes it for the
+# small slots of a converted disk as long as it fits there, and then for the large ones
+# (LARGE_SLOT=1: at once, to try it). The selector, for the EFI system partition: Limine, the menu that starts a slot, and boot.conf. The
 # installer replaces both of those files, so the menu here is only a place of the right size.
 esp-image: kernel user driver-vm-guest x-server $(ISO_LIMINE) $(if $(SECURE_BOOT_KEY),selector)
 	mkdir -p build
 	python3 -I tests/check-shipped-kernel.py $(KERNEL)
 	python3 -I tests/check-kernel-stack.py $(KERNEL)
-	rm -f $(SYSTEM_IMAGE)
-	mformat -C -i $(SYSTEM_IMAGE) -T 223232 -h 64 -s 32 -c 2 -F -v TOREN-SYS ::
-	mmd -i $(SYSTEM_IMAGE) ::/EFI ::/EFI/BOOT ::/boot ::/boot/limine ::/boot/user
-	mcopy -i $(SYSTEM_IMAGE) $(ISO_LIMINE)/BOOTX64.EFI ::/EFI/BOOT/BOOTX64.EFI
+	rm -rf $(SLOT) && mkdir -p $(SLOT)/EFI/BOOT $(SLOT)/boot/limine $(SLOT)/boot/user $(if $(DRIVER_VM)$(X11),$(SLOT)/licenses)
+	cp $(ISO_LIMINE)/BOOTX64.EFI $(SLOT)/EFI/BOOT/BOOTX64.EFI
 	awk '/^\//{ skip = ($$0 ~ /^\/(Install|Update|Set up|Start) /) } !skip' "$(LIMINE_CONFIG)" | $(wallpaper_config) | $(apps_config) | $(boot_conf_config) | $(quiet_config) > build/limine-disk.conf
-	mcopy -i $(SYSTEM_IMAGE) build/limine-disk.conf ::/boot/limine/limine.conf
+	cp build/limine-disk.conf $(SLOT)/boot/limine/limine.conf
 	rm -rf $(PACKED)
 	tools/strip-programs.sh $(PACKED) $(SYMBOLS) $(KERNEL)
 	tools/strip-programs.sh $(PACKED)/user $(SYMBOLS) \
 		$(foreach p,$(USER_PROGRAMS),user/$p/target/$(USER_TARGET)/release/$p) \
 		$(foreach p,$(USER_WORKSPACE_PROGRAMS),$(call user_program,$p)) \
 		$(foreach p,$(APP_PROGRAMS) $(APP_SERVICES),$(call app_program,$p))
-	mcopy -i $(SYSTEM_IMAGE) $(PACKED)/kernel ::/boot/kernel
-	mcopy -i $(SYSTEM_IMAGE) $(PACKED)/user/* ::/boot/user/
-	mcopy -i $(SYSTEM_IMAGE) $(FONT_REGULAR) ::/boot/user/font-regular.ttf
-	mcopy -i $(SYSTEM_IMAGE) $(FONT_BOLD) ::/boot/user/font-bold.ttf
-	$(if $(WALLPAPER_PNG),mcopy -i $(SYSTEM_IMAGE) "assets/wallpaper/$(WALLPAPER_PNG)" ::/boot/user/wallpaper.png)
-	$(if $(WALLPAPER_OVERLAY),mcopy -i $(SYSTEM_IMAGE) "assets/logo/$(WALLPAPER_OVERLAY)" ::/boot/user/overlay.png)
-	$(if $(DRIVER_VM)$(X11),mmd -i $(SYSTEM_IMAGE) ::/licenses)
-	$(if $(X11),mcopy -i $(SYSTEM_IMAGE) $(addprefix $(X11)/,$(X11_PROGRAMS)) ::/boot/user/)
-	$(if $(X11),mcopy -i $(SYSTEM_IMAGE) $(X11)/x11-licenses.txt ::/licenses/x11.txt)
-	$(if $(DRIVER_VM),mcopy -i $(SYSTEM_IMAGE) $(addprefix $(DRIVER_VM)/,$(DRIVER_VM_GUEST)) ::/boot/user/)
-	$(if $(DRIVER_VM),mcopy -i $(SYSTEM_IMAGE) $(DRIVER_VM)/driver-vm-licenses.txt ::/licenses/driver-vm.txt)
-	$(if $(SECURE_BOOT_KEY),rm -rf build/slot-signed && mkdir -p build/slot-signed)
-	$(if $(SECURE_BOOT_KEY),mcopy -s -n -i $(SYSTEM_IMAGE) ::/boot ::/EFI build/slot-signed/)
-	$(if $(SECURE_BOOT_KEY),python3 -I tools/secure_boot.py slot build/slot-signed "$(SECURE_BOOT_KEY)" "$(SECURE_BOOT_CERT)")
-	$(if $(SECURE_BOOT_KEY),mcopy -o -i $(SYSTEM_IMAGE) build/slot-signed/boot/limine/limine.conf ::/boot/limine/limine.conf)
-	$(if $(SECURE_BOOT_KEY),mcopy -o -i $(SYSTEM_IMAGE) build/slot-signed/EFI/BOOT/BOOTX64.EFI ::/EFI/BOOT/BOOTX64.EFI)
-	$(if $(SECURE_BOOT_KEY),rm -rf build/slot-signed)
+	cp $(PACKED)/kernel $(SLOT)/boot/kernel
+	cp $(PACKED)/user/* $(SLOT)/boot/user/
+	cp $(FONT_REGULAR) $(SLOT)/boot/user/font-regular.ttf
+	cp $(FONT_BOLD) $(SLOT)/boot/user/font-bold.ttf
+	$(if $(WALLPAPER_PNG),cp "assets/wallpaper/$(WALLPAPER_PNG)" $(SLOT)/boot/user/wallpaper.png)
+	$(if $(WALLPAPER_OVERLAY),cp "assets/logo/$(WALLPAPER_OVERLAY)" $(SLOT)/boot/user/overlay.png)
+	$(if $(X11),cp $(addprefix $(X11)/,$(X11_PROGRAMS)) $(SLOT)/boot/user/)
+	$(if $(X11),cp $(X11)/x11-licenses.txt $(SLOT)/licenses/x11.txt)
+	$(if $(DRIVER_VM),cp $(addprefix $(DRIVER_VM)/,$(DRIVER_VM_GUEST)) $(SLOT)/boot/user/)
+	$(if $(DRIVER_VM),cp $(DRIVER_VM)/driver-vm-licenses.txt $(SLOT)/licenses/driver-vm.txt)
+	$(if $(SECURE_BOOT_KEY),python3 -I tools/secure_boot.py slot $(SLOT) "$(SECURE_BOOT_KEY)" "$(SECURE_BOOT_CERT)")
+	python3 -I tools/slot_image.py $(SLOT) $(SYSTEM_IMAGE) $(if $(LARGE_SLOT),--large)
 	fsck.fat -n $(SYSTEM_IMAGE)
 	python3 -I tools/esp_sparse.py $(SYSTEM_IMAGE) $(SYSTEM_SPARSE)
 	rm -f $(SELECTOR_IMAGE)
@@ -318,6 +315,23 @@ update-file: esp-image
 installer: esp-image
 	TOREN_SELECTOR_IMAGE=$(abspath $(SELECTOR_SPARSE)) TOREN_SYSTEM_IMAGE=$(abspath $(SYSTEM_SPARSE)) RUSTFLAGS='$(SSE_RUSTFLAGS)' cargo build --locked --manifest-path user/Cargo.toml --release --target $(SSE_TARGET) -p $(INSTALLER)
 	python3 -I tools/system_size.py $(SYSTEM_IMAGE) $(SYSTEM_SPARSE) $(call user_program,$(INSTALLER))
+	cp $(SYSTEM_SPARSE) $(INSTALLED_SYSTEM)
+	truncate -s %4096 $(INSTALLED_SYSTEM)
+
+# The installer with a system for large slots only, for the case `install-nvme` (tests/run.sh), and that system: the files
+# `installer` and `system.image` in the folder TEST_INSTALLER. The system is a small one, in an image of that size.
+test-large-installer:
+	rm -rf build/large-slot && mkdir -p build/large-slot/boot/limine
+	cp build/limine-disk.conf build/large-slot/boot/limine/limine.conf
+	python3 -I tools/slot_image.py build/large-slot build/system-large.img --large
+	python3 -I tools/esp_sparse.py build/system-large.img build/system-large.sparse
+	TOREN_SELECTOR_IMAGE=$(abspath $(SELECTOR_SPARSE)) TOREN_SYSTEM_IMAGE=$(abspath build/system-large.sparse) RUSTFLAGS='$(SSE_RUSTFLAGS)' cargo build --locked --manifest-path user/Cargo.toml --release --target $(SSE_TARGET) -p $(INSTALLER)
+	tools/strip-programs.sh build/large-slot build/large-slot/symbols $(call user_program,$(INSTALLER))
+	mkdir -p "$(TEST_INSTALLER)"
+	cp build/large-slot/$(INSTALLER) "$(TEST_INSTALLER)/installer"
+	cp build/system-large.sparse "$(TEST_INSTALLER)/system.image"
+	truncate -s %4096 "$(TEST_INSTALLER)/system.image"
+	rm -rf build/large-slot build/system-large.img build/system-large.sparse
 
 kernel-selftest:
 	cd kernel && $(KERNEL_CARGO_ENV) cargo build --locked --release --target $(TARGET) --features selftest --target-dir target/selftest
@@ -366,8 +380,9 @@ define make_iso
 	$(if $(DRIVER_VM),cp $(DRIVER_VM)/driver-vm-licenses.txt $(2)/licenses/driver-vm.txt)
 	$(if $(X11),cp $(addprefix $(X11)/,$(X11_PROGRAMS)) $(2)/boot/user/)
 	$(if $(X11),cp $(X11)/x11-licenses.txt $(2)/licenses/x11.txt)
+	# Whole pages, both of these: the installer reads them where the boot loader puts them (kernel/src/fs.rs).
+	cp $(INSTALLED_SYSTEM) $(2)/boot/user/system.image
 	$(if $(LINUX_APPS),cp $(LINUX_APPS_BUNDLE) $(2)/boot/user/linux-apps.bundle)
-	# A whole number of pages: the installer reads it where the boot loader puts it (kernel/src/fs.rs).
 	$(if $(LINUX_APPS),truncate -s %4096 $(2)/boot/user/linux-apps.bundle)
 	$(if $(LINUX_APPS),cp tools/app-bundle/licenses.txt $(2)/licenses/linux-apps.txt)
 	$(call pack_iso,$(2),$(3))

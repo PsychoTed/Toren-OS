@@ -85,7 +85,7 @@ pub fn install(files: &mut Service<Pool>) -> Vec<String> {
         return Vec::new();
     };
     let at = libtoren::window(AT);
-    // SAFETY: nothing else in this program is at `AT` or above it.
+    // SAFETY: the kernel gives no file above 1 GiB, and the next thing in this program is 32 GiB further up (`write.rs`).
     let Ok(pages) = (unsafe { libtoren::mem_map_object(module, at, false) }) else {
         return missing(vec![WINE.into()], "no memory for what is on the stick");
     };

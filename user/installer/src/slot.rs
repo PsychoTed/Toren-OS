@@ -9,6 +9,9 @@ use alloc::vec;
 use tfs::dev::BlockDevice;
 
 pub const IO: &str = "disk error in a system partition";
+/// A disk from before the two slots has small ones (docs/INSTALLER.md, "Two system slots").
+pub const TOO_LARGE: &str = "the new system is too large for this disk's system partitions. A new \
+                             installation makes larger ones, but it erases Toren and its files";
 const DIFFERS: &str = "a system partition does not read back as written";
 
 /// A slot's last blocks, 1 MiB, hold no part of the system: they are for the signed head of the
@@ -21,7 +24,7 @@ pub fn fits(part: &BlockClient, image: &Image<'_>, spare: u64) -> Result<(), &'s
         return Err("a system partition is read-only");
     }
     if part.block_count() < image.blocks + spare {
-        return Err("the new system is too large for this disk's system partitions");
+        return Err(TOO_LARGE);
     }
     Ok(())
 }

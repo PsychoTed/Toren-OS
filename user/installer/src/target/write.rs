@@ -6,13 +6,53 @@ use super::*;
 use crate::boot_slots::{Menu, Slot};
 use crate::slot::{IO, SPARE, fits, write_block, write_first, write_image, write_system};
 
-/// The two images built into this program.
+/// Where the system's image is: above the apps (`apps.rs`).
+const AT: u64 = 0x48_0000_0000;
+
+/// The selector, built into this program, and the system, the boot file `system.image`.
 pub struct Images {
     pub selector: Image<'static>,
     pub system: Image<'static>,
 }
 
-/// The built-in images; `None` (after a message) when they are missing or wrong.
+/// The system's image, where the boot loader put it. Checked before anything is written: it must be the one that this program was
+/// built with, since a stick can be read wrongly.
+fn system() -> Result<&'static [u8], &'static str> {
+    use core::sync::atomic::{AtomicU64, Ordering};
+    use sha2::{Digest, Sha256};
+    /// Its length, when it was found to be right.
+    static CHECKED: AtomicU64 = AtomicU64::new(0);
+
+    let (len, digest) = SYSTEM_DIGEST.split_at(8);
+    let len = u64::from_le_bytes(len.try_into().map_err(|_| "header")?);
+    if len == 0 {
+        return Err("no system image built in (run `make esp-image`)");
+    }
+    let at = libtoren::window(AT);
+    // SAFETY: only used when that much is mapped. It is never unmapped, and nobody can write to it.
+    let bytes = || unsafe { core::slice::from_raw_parts(at as *const u8, len as usize) };
+    if CHECKED.load(Ordering::Acquire) == len {
+        return Ok(bytes());
+    }
+    let raw = SYSTEM.load(Ordering::Acquire);
+    let file = Handle::from_raw(raw).ok().filter(|_| raw != 0);
+    let file = file.ok_or("the file system.image is missing on the stick")?;
+    // SAFETY: nothing else in this program is at `AT` or above it.
+    let pages = unsafe { libtoren::mem_map_object(file, at, false) }
+        .map_err(|_| "no memory for what is on the stick")?;
+    if pages != len.div_ceil(4096) || Sha256::digest(bytes())[..] != *digest {
+        // SAFETY: just mapped, and not used any more.
+        let _ = unsafe { libtoren::mem_unmap(at, pages * 4096) };
+        return Err(
+            "the system on the stick is damaged, or was not read correctly. Restart and try \
+             again, or write the stick again",
+        );
+    }
+    CHECKED.store(len, Ordering::Release);
+    Ok(bytes())
+}
+
+/// The images; `None` (after a message) when they are missing or wrong.
 pub fn images() -> Option<Images> {
     let parse = |bytes| {
         let image = Image::parse(bytes)?;
@@ -21,7 +61,7 @@ pub fn images() -> Option<Images> {
         Ok(image)
     };
     let both = parse(SELECTOR).and_then(|selector| {
-        let system = parse(SYSTEM)?;
+        let system = parse(system()?)?;
         Ok(Images { selector, system })
     });
     both.map_err(|why: &str| say!("installer: FAIL {why}: nothing written\n"))
