@@ -10,6 +10,7 @@ menu = Meny
 
 new-folder = Ny mapp
 new-document = Nytt textdokument
+new-shortcut = Ny genväg
 open = Öppna
 show-in-files = Visa i Filer
 open-with = Öppna med…
@@ -57,6 +58,7 @@ kind-folder = Mapp
 kind-file = Fil
 kind-typed = { $type }-fil
 kind-link = Länk
+kind-shortcut = Genväg
 size-bytes = { $n } B
 size-kb = { $n } kB
 size-mb = { $n } MB
@@ -80,6 +82,7 @@ links-skipped = Kopierat, men utan { $n ->
 }.
 no-app = Ingen app kan öppna ”{ $name }” än.
 not-opened = ”{ $name }” kunde inte öppnas.
+no-choice = Valet av program kan inte öppnas nu.
 link-closed = Det här är en länk från ett Linuxprogram. Filer följer inte länkar.
 
 error-not-found = Den finns inte längre.

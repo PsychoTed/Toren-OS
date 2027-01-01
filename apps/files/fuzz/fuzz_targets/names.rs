@@ -75,6 +75,8 @@ struct Input {
     entries: Vec<Entry>,
     /// What the file service answers to changes, one after the other.
     answers: Vec<u8>,
+    /// What a shortcut holds after its first bytes.
+    shortcut: Vec<u8>,
     steps: Vec<Step>,
 }
 
@@ -83,6 +85,7 @@ struct State {
     answers: Vec<u8>,
     trash: Vec<TrashEntry>,
     lock: SystemLock,
+    shortcut: Vec<u8>,
 }
 
 impl State {
@@ -139,7 +142,7 @@ impl HomeAccess for Disk {
         Ok(())
     }
 
-    fn make_file(&self, path: &[u8]) -> Result<(), FileError> {
+    fn make_file(&self, path: &[u8], _: &[u8]) -> Result<(), FileError> {
         let mut state = self.state();
         state.next()?;
         state.entries.push(HomeEntry {
@@ -149,6 +152,13 @@ impl HomeAccess for Disk {
             modified_ns: 1,
         });
         Ok(())
+    }
+
+    fn read_file(&self, _: &[u8], max: usize) -> Result<Vec<u8>, FileError> {
+        let mut file = toren_gui_proto::shortcut::MAGIC.to_vec();
+        file.extend(&self.state().shortcut);
+        file.truncate(max);
+        Ok(file)
     }
 
     fn remove(&self, path: &[u8]) -> Result<(), FileError> {
@@ -239,7 +249,10 @@ fn entries(from: Vec<Entry>) -> Vec<HomeEntry> {
     for entry in from.into_iter().take(12) {
         let mut name = entry.text.map_or(entry.name, String::into_bytes);
         name.retain(|&b| b != b'/' && b != 0);
-        name.truncate(255);
+        name.truncate(240);
+        if entry.kind & 0x80 != 0 {
+            name.extend(toren_gui_proto::shortcut::ENDING.as_bytes());
+        }
         if name.is_empty() || entries.iter().any(|other| other.name == name) {
             continue;
         }
@@ -276,6 +289,7 @@ fuzz_target!(|input: Input| {
         answers: input.answers,
         trash: Vec::new(),
         lock: SystemLock::Locked,
+        shortcut: input.shortcut,
     };
     let home = Home::new(Disk(Mutex::new(state)));
     ui.set_home_opened(Ok(home.clone()));

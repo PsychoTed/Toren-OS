@@ -6,9 +6,10 @@
 
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom, Write};
+use std::os::fd::FromRawFd;
 use std::os::unix::fs::FileExt;
 use std::os::unix::process::CommandExt;
-use std::process::{Command, exit};
+use std::process::{Command, Stdio, exit};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use std::{env, thread};
@@ -57,8 +58,13 @@ fn write(size: usize, each: u32) {
 /// Whoever reads gets the next one.
 fn read(size: usize, each: u32) {
     let file = File::open(FILE).unwrap();
+    all_once(read_all(&file, size), THREADS * each);
+}
+
+/// Several threads read records until there are no more.
+fn read_all(file: &File, size: usize) -> Vec<u32> {
     let read = || {
-        let (mut file, mut numbers, mut buf) = (&file, Vec::new(), vec![0; size]);
+        let (mut file, mut numbers, mut buf) = (file, Vec::new(), vec![0; size]);
         loop {
             match file.read(&mut buf).unwrap() {
                 0 => return numbers,
@@ -67,11 +73,33 @@ fn read(size: usize, each: u32) {
             numbers.push(number(&buf));
         }
     };
-    let readers = thread::scope(|s| {
+    thread::scope(|s| {
         let readers: Vec<_> = (0..THREADS).map(|_| s.spawn(read)).collect();
-        readers.into_iter().flat_map(|r| r.join().unwrap()).collect()
+        readers
+            .into_iter()
+            .flat_map(|r| r.join().unwrap())
+            .collect()
+    })
+}
+
+/// Two other programs have the same open file, and so the same position.
+fn read_with_others(size: usize, each: u32) {
+    let file = File::open(FILE).unwrap();
+    let me = env::current_exe().unwrap();
+    let others = [(); 2].map(|()| {
+        let mut other = Command::new(&me);
+        other.args(["reader", &size.to_string()]);
+        other.stdin(file.try_clone().unwrap());
+        other.stdout(Stdio::piped()).spawn().unwrap()
     });
-    all_once(readers, THREADS * each);
+    let mut numbers = read_all(&file, size);
+    for other in others {
+        let output = other.wait_with_output().unwrap();
+        assert!(output.status.success());
+        let text = String::from_utf8(output.stdout).unwrap();
+        numbers.extend(text.lines().map(|n| n.parse::<u32>().unwrap()));
+    }
+    all_once(numbers, THREADS * each);
 }
 
 /// While others open and close, so that the numbers of the descriptors go around.
@@ -126,6 +154,15 @@ fn check(before: &[u8]) {
 }
 
 fn main() {
+    if env::args().nth(1).is_some_and(|arg| arg == "reader") {
+        let size = env::args().nth(2).unwrap().parse().unwrap();
+        // SAFETY: nobody else here uses the standard input.
+        let file = unsafe { File::from_raw_fd(0) };
+        for n in read_all(&file, size) {
+            println!("{n}");
+        }
+        return;
+    }
     // How often it still has to start itself.
     if let Some(left) = env::args().nth(1) {
         let left: u32 = left.parse().unwrap();
@@ -142,6 +179,13 @@ fn main() {
         let each = if size > 10_000 { 3 } else { 25 };
         write(size, each);
         read(size, each);
+        // More than 64 KiB is not one piece for other programs (DOS-358).
+        if size < 1 << 16 {
+            // More of them, so that there are some left when the others have started.
+            write(size, each * 4);
+            read_with_others(size, each * 4);
+            write(size, each);
+        }
         many_descriptors(size, each);
         println!("{size} bytes at a time");
     }

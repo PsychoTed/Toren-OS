@@ -90,6 +90,16 @@ struct Opening {
     from: AppIdentity,
 }
 
+/// What Files wants with a program (ADR-0082).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[allow(clippy::large_enum_variant, reason = "there is no heap, and only one")]
+pub enum Wanted {
+    /// Start the one with this id, which a shortcut has.
+    Start(AppId),
+    /// Have the user choose one for a new shortcut.
+    Choice,
+}
+
 /// A folder in Downloads that an installed app wants to show the user
 /// (`ShowFolder`): Files starts for it, and hears which one it is with the home.
 struct Showing {
@@ -303,6 +313,7 @@ pub struct Picker {
     pages: [Option<Page>; PAGES],
     opening: Option<Opening>,
     showing: Option<Showing>,
+    wanted: Option<Wanted>,
     /// The worker that starts Linux programs is there, and does not start one
     /// from a file now.
     can_start: bool,
@@ -324,6 +335,7 @@ impl Picker {
             pages: [None; PAGES],
             opening: None,
             showing: None,
+            wanted: None,
             can_start: false,
             has_openers: false,
         }
@@ -507,6 +519,8 @@ impl Picker {
             }
             PickKind::ShowRights => app.is_some_and(AppIdentity::is_settings),
             PickKind::Home
+            | PickKind::StartProgram
+            | PickKind::ChooseProgram
             | PickKind::System
             | PickKind::OpenInApp
             | PickKind::OpenWith
@@ -524,6 +538,15 @@ impl Picker {
             return match self.wants_files() {
                 true => Err(Rejection::PickerBusy),
                 false => Ok(self.next_serial),
+            };
+        }
+        if matches!(
+            request.kind,
+            PickKind::StartProgram | PickKind::ChooseProgram
+        ) {
+            return match self.wanted {
+                Some(_) => Err(Rejection::PickerBusy),
+                None => Ok(self.next_serial),
             };
         }
         if !self.powerbox {
@@ -558,6 +581,18 @@ impl Picker {
             }
         }
         Ok(self.next_serial)
+    }
+
+    /// What Files wants with a program.
+    pub fn take_wanted(&mut self) -> Option<Wanted> {
+        self.wanted.take()
+    }
+
+    /// A number for a `FileChosen` that is for no pick.
+    pub fn take_serial(&mut self) -> u64 {
+        let serial = self.next_serial;
+        self.next_serial += 1;
+        serial
     }
 
     /// Whether Files has to start, to show a folder.
@@ -676,6 +711,15 @@ impl Picker {
         }
         if request.kind == PickKind::ShowRights {
             self.request_page(Page::LIST);
+            return None;
+        }
+        if request.kind == PickKind::ChooseProgram {
+            self.wanted = Some(Wanted::Choice);
+            return None;
+        }
+        if request.kind == PickKind::StartProgram {
+            let texts = core::mem::replace(&mut self.staged, Texts::NONE);
+            self.wanted = Some(Wanted::Start(AppId::new(texts.get().name)));
             return None;
         }
         if request.kind == PickKind::ShowFolder {
@@ -1300,6 +1344,38 @@ mod tests {
         picker.set_powerbox(false, |_| {});
         let none = Err(Rejection::Unavailable);
         assert_eq!(picker.admit(1, settings, true, &show), none);
+    }
+
+    #[test]
+    fn only_files_has_programs_started_and_chosen_one_at_a_time() {
+        let mut picker = Picker::new();
+        let start = PickRequest::start_program();
+        let choose = PickRequest::choose_program();
+        let files = AppIdentity {
+            grants: GRANT_HOME,
+            ..EDITOR
+        };
+        for request in [start, choose] {
+            for app in [None, Some(EDITOR), Some(AppIdentity::installed(5))] {
+                let no = Err(Rejection::NotAllowed);
+                assert_eq!(picker.admit(1, app, true, &request), no);
+            }
+            let late = picker.admit(1, Some(files), false, &request);
+            assert_eq!(late, Err(Rejection::NotAllowed));
+        }
+        picker.stage_texts(&PickTexts {
+            name: "org.example.Mines",
+            ..PickTexts::default()
+        });
+        assert!(picker.admit(1, Some(files), true, &start).is_ok());
+        assert_eq!(picker.start(1, files, start), None);
+        let busy = Err(Rejection::PickerBusy);
+        assert_eq!(picker.admit(1, Some(files), true, &choose), busy);
+        let id = AppId::new("org.example.Mines");
+        assert_eq!(picker.take_wanted(), Some(Wanted::Start(id)));
+        assert_eq!(picker.start(1, files, choose), None);
+        assert_eq!(picker.take_wanted(), Some(Wanted::Choice));
+        assert_eq!(picker.take_wanted(), None);
     }
 
     #[test]

@@ -237,6 +237,12 @@ pub enum Task {
     /// Open another window of the file manager at the folder with this path below the home. Otherwise as [`Task::OpenInApp`],
     /// also the answer.
     ShowFolder(String),
+    /// Start the program with this id, which a shortcut has. The system says itself if there is none. Otherwise as
+    /// [`Task::OpenInApp`], also the answer.
+    StartProgram(String),
+    /// Have the user choose a program for a new shortcut, which comes to [`App::shortcut`] of the desktop. Otherwise as
+    /// [`Task::OpenInApp`], also the answer.
+    ChooseProgram,
     /// Open the system's window with what every app may do. Only for the Settings app, after a press. The answer is as for
     /// [`Task::OpenInApp`].
     ShowRights,
@@ -506,6 +512,12 @@ pub trait App {
     /// answer to [`Task::StartFile`]: the user is asked, or why not, and to
     /// [`Task::ShowRights`].
     fn opened_in_app(&self, _result: Result<(), PickError>) -> Option<Self::Message> {
+        None
+    }
+
+    /// The user wants a shortcut to a program on the desktop: the program's name and the bytes of the file to make. Only the
+    /// desktop itself gets any.
+    fn shortcut(&self, _name: String, _bytes: Vec<u8>) -> Option<Self::Message> {
         None
     }
 
@@ -1162,6 +1174,15 @@ impl<A: App> Ui<A> {
                 name,
                 ..WantedPick::NONE
             }),
+            Task::StartProgram(name) => self.ask(WantedPick {
+                program: true,
+                name,
+                ..WantedPick::NONE
+            }),
+            Task::ChooseProgram => self.ask(WantedPick {
+                choose_program: true,
+                ..WantedPick::NONE
+            }),
             Task::ShowRights => self.ask(WantedPick {
                 rights: true,
                 ..WantedPick::NONE
@@ -1205,11 +1226,7 @@ impl<A: App> Ui<A> {
                 self.pick = Pick::Open {
                     home: wanted.home,
                     system: wanted.system,
-                    in_app: wanted.in_app
-                        || wanted.start
-                        || wanted.choose
-                        || wanted.show
-                        || wanted.rights,
+                    in_app: wanted.is_order(),
                 };
                 Some(wanted)
             }
@@ -1251,6 +1268,13 @@ impl<A: App> Ui<A> {
     /// manifest): [`App::file_picked`] hears it, though it did not ask.
     pub fn set_file_opened(&mut self, result: Result<PickedFile, PickError>) {
         if let Some(message) = self.app.file_picked(result) {
+            self.send(message);
+        }
+    }
+
+    /// The user wants a shortcut to a program ([`App::shortcut`]).
+    pub fn set_shortcut(&mut self, name: String, bytes: Vec<u8>) {
+        if let Some(message) = self.app.shortcut(name, bytes) {
             self.send(message);
         }
     }

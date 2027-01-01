@@ -2,7 +2,7 @@
 //! Files as the desktop itself (ADR-0081): what is in the folder Desktop, as icons over the background, with the same
 //! menus as in a window. Questions and answers come in a strip at the bottom.
 
-use crate::files::{Access, Files, Msg};
+use crate::files::{Access, Files, Msg, Seen, without_ending};
 use crate::format;
 use crate::ids;
 use crate::view;
@@ -81,8 +81,13 @@ fn icons(files: &Files, size: Size) -> Element<'_, Msg> {
     };
     for (at, entry) in files.entries[..shown].iter().enumerate() {
         let chosen = files.selected == Some(at);
-        let name = format::name(&entry.name);
-        drawing = cell(drawing, corner(at), entry.kind, &name, chosen);
+        let seen = files.shortcuts.get(&entry.name);
+        let name = match seen {
+            Some(_) => without_ending(&entry.name).unwrap_or(&entry.name),
+            None => &entry.name,
+        };
+        let name = format::name(name);
+        drawing = cell(drawing, corner(at), (entry.kind, seen), &name, chosen);
         let (x, y) = corner(at);
         let entry = region(at as u32, x, y, CELL.0, CELL.1, Text::data(name))
             .role(SemanticRole::Button)
@@ -121,7 +126,7 @@ fn icons(files: &Files, size: Size) -> Element<'_, Msg> {
         })
         .on_focus(move |region| pressed(Some(region)));
     let (entry, mut place) = view::menus(files);
-    place.push(view::desktop_item());
+    place.extend(view::desktop_items(files));
     let chosen = files.chosen().is_some();
     Element::from(drawing)
         .context_menu(menu(if chosen { entry } else { place }))
@@ -139,7 +144,7 @@ fn plate(c: Canvas<Msg>, x: f32, y: f32, lines: usize) -> Canvas<Msg> {
 fn cell(
     mut c: Canvas<Msg>,
     (x, y): (f32, f32),
-    kind: EntryKind,
+    (kind, seen): (EntryKind, Option<&Seen>),
     name: &str,
     chosen: bool,
 ) -> Canvas<Msg> {
@@ -147,7 +152,14 @@ fn cell(
         let paint = Paint::role(Role::Accent).alpha(96);
         c = c.rounded_rect(x, y, CELL.0, CELL.1, 8.0, paint);
     }
-    c = picture(c, x + (CELL.0 - 48.0) / 2.0, y + 2.0, kind);
+    let (left, top) = (x + (CELL.0 - 48.0) / 2.0, y + 2.0);
+    c = match seen.map(|seen| &seen.picture) {
+        Some(Some(image)) => c.image(left, top, 48.0, 48.0, image),
+        _ => picture(c, left, top, kind),
+    };
+    if seen.is_some() {
+        c = arrow(c, left, top + 32.0);
+    }
     let lines = lines(name);
     let top = y + 52.0;
     c = plate(c, x, top, lines.len());
@@ -202,6 +214,18 @@ fn picture(c: Canvas<Msg>, x: f32, y: f32, kind: EntryKind) -> Canvas<Msg> {
         c = c.line(x + 16.0, y, end, y, 2.0, Role::TextDim);
     }
     c
+}
+
+/// What tells a shortcut from a file, whatever its picture is. 16 units square.
+fn arrow(c: Canvas<Msg>, x: f32, y: f32) -> Canvas<Msg> {
+    let line = path().move_to(x + 4.5, y + 11.5).line_to(x + 11.0, y + 5.0);
+    let head = path()
+        .move_to(x + 6.0, y + 4.5)
+        .line_to(x + 11.5, y + 4.5)
+        .line_to(x + 11.5, y + 10.0);
+    c.rounded_rect(x, y, 16.0, 16.0, 4.0, Role::TextBright)
+        .stroke_path(line, 1.8, Role::Background)
+        .stroke_path(head, 1.8, Role::Background)
 }
 
 /// About how wide a character is in the system's font at the size of the names. Only to choose where a line ends.

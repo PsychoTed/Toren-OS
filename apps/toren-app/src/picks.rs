@@ -8,6 +8,7 @@ extern crate alloc;
 use alloc::string::String;
 use toren_gui::app::{PickError, WantedPick};
 use toren_gui_proto::pick::{MAX_FILTER_LABEL_BYTES, valid_filter, valid_name, valid_path};
+use toren_gui_proto::shortcut::valid_id;
 use toren_gui_proto::{CompositorEvent, ObjectKind, PickEnd, PickRequest, PickTexts, Rejection};
 
 /// The request and its extension list, or `None` for an app's bad filter.
@@ -23,6 +24,12 @@ pub(crate) fn request(wanted: &WantedPick) -> Option<(PickRequest, String)> {
     }
     if wanted.show {
         return valid_path(&wanted.name).then_some((PickRequest::show_folder(), String::new()));
+    }
+    if wanted.program {
+        return valid_id(&wanted.name).then_some((PickRequest::start_program(), String::new()));
+    }
+    if wanted.choose_program {
+        return Some((PickRequest::choose_program(), String::new()));
     }
     if wanted.rights {
         return Some((PickRequest::show_rights(), String::new()));
@@ -59,7 +66,11 @@ pub(crate) fn texts<'a>(wanted: &'a WantedPick, extensions: &'a str) -> PickText
         end -= 1;
     }
     PickTexts {
-        name: if is_open(wanted) || wanted.show || (wanted.save && valid_name(&wanted.name)) {
+        name: if is_open(wanted)
+            || wanted.show
+            || wanted.program
+            || (wanted.save && valid_name(&wanted.name))
+        {
             &wanted.name
         } else {
             ""
@@ -192,6 +203,8 @@ mod tests {
             start: false,
             choose: false,
             show: false,
+            program: false,
+            choose_program: false,
             rights: false,
             save,
             write: save,
@@ -341,6 +354,23 @@ mod tests {
         let (asked, extensions) = request(&rights).unwrap();
         assert_eq!(asked, PickRequest::show_rights());
         assert!(asked.valid(&texts(&rights, &extensions)));
+        let mut program = WantedPick {
+            rights: false,
+            program: true,
+            ..rights
+        };
+        for (id, good) in [("files", true), ("windows.a/b c", true), ("", false)] {
+            program.name = String::from(id);
+            let request = request(&program);
+            assert_eq!(request.is_some(), good, "{id}");
+            if let Some((request, extensions)) = request {
+                assert!(request.valid(&texts(&program, &extensions)));
+            }
+        }
+        (program.program, program.choose_program) = (false, true);
+        let (asked, extensions) = request(&program).unwrap();
+        assert_eq!(asked, PickRequest::choose_program());
+        assert!(asked.valid(&texts(&program, &extensions)));
         let no_app = CompositorEvent::Rejected(Rejection::NoApp);
         assert_eq!(started(no_app), Err(PickError::NoApp));
     }

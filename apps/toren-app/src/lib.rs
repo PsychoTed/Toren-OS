@@ -167,6 +167,8 @@ mod picks;
 mod pixels;
 #[cfg(any(target_os = "none", toren))]
 mod settings;
+#[cfg(any(target_os = "none", toren))]
+mod shortcut;
 #[cfg(any(target_os = "none", toren, test))]
 mod spec;
 #[cfg(any(target_os = "none", toren))]
