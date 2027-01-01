@@ -2,24 +2,12 @@
 # Bureau (gui-control-server) : arborescence du menu Démarrer, ADR-0031 section 2.
 
 menu-group-programs = Programmes
-menu-group-linux = Installées
+menu-group-games = Jeux
+menu-group-tools = Outils
 menu-group-setup = Installer Toren
 menu-group-places = Emplacements
 menu-group-settings = Paramètres
 menu-group-power = Alimentation
-
-# Program categories (freedesktop main categories, ADR-0036).
-menu-heading-audiovideo = Son et vidéo
-menu-heading-development = Développement
-menu-heading-education = Éducation
-menu-heading-game = Jeux
-menu-heading-graphics = Graphisme
-menu-heading-network = Internet
-menu-heading-office = Bureautique
-menu-heading-science = Sciences
-menu-heading-settings = Paramètres
-menu-heading-system = Système
-menu-heading-utility = Accessoires
 
 menu-app-terminal = Terminal
 
@@ -51,6 +39,8 @@ menu-remove-files = Et tout ce que contient son C:
 menu-remove-confirm = Supprimer
 menu-start-wine = Lancer avec Wine
 menu-start-proton = Lancer avec Proton
+menu-move-to = Déplacer vers
+menu-not-moved = { $app } n’a pas pu être déplacé
 menu-remove-ask = Supprimer ce programme
 menu-proton-question = Obtenir Proton ?
 menu-proton-why = Il dessine avec Direct3D

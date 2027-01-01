@@ -244,12 +244,12 @@ class Toren:
 
     def launch(self, app, timeout=90):
         """Open `app` the way a user does: the full desktop, then the Apps
-        menu by keyboard (Super, Home, then Down through Programs until the entry
+        menu by keyboard (Super, then through its groups until the entry
         whose manifest id is `app`, then Enter). Needs an ISO whose
         compositor has `test-menu-trace` (`USER_FEATURES=gui-control-server/test-menu-trace`,
         as the apps CI job builds it; `test-trace` includes it):
         it prints `gui-menu: <group id> app:<id>` after every menu key, so the
-        walk never depends on the language, the category order or pixels.
+        walk never depends on the language, the order or pixels.
         Its first tree."""
         self.shell("session --desktop gui-control-server")
         self.wait_serial(b"gui-launcher: ready", timeout=timeout)
@@ -258,25 +258,7 @@ class Toren:
     def open(self, app, timeout=90):
         """`launch` on a desktop that is there already, with or without other windows."""
         self.app = app
-        mark = len(self.transcript)
-        self.key("meta_l")
-        self.wait_menu(after=mark)
-        # The menu opens on the terminal; Home goes to the first entry.
-        mark = len(self.transcript)
-        self.key("home")
-        self.wait_menu(after=mark)
-        target = f"app:{app}"
-        last = None
-        for _ in range(200):
-            line = self.menu_line(after=mark)
-            if line and line.endswith(target):
-                break
-            if line is not None and line == last:
-                raise LookupError(f"{app} is not in the Apps menu ({line})")
-            last = line
-            mark = len(self.transcript)
-            self.key("down")
-            self.wait_menu(after=mark)
+        self.select_program(app)
         # An earlier window of the same app has a tree in the transcript too: keys sent on that one's word
         # would go to the window that still has the focus.
         mark = len(self.transcript)
@@ -299,29 +281,40 @@ class Toren:
     def start_installed(self, app):
         """Start the installed Linux app `app` on a desktop that is there already, from the Apps menu. Where it is in the
         transcript: such an app has no tree."""
-        def press(key):
-            mark = len(self.transcript)
-            self.key(key)
-            self.wait_menu(after=mark)
-            return self.menu_line(after=mark)
-
-        press("meta_l")
-        line = press("left")
-        for _ in range(20):
-            if line.startswith("linux "):
-                break
-            line = press("down")
-        else:
-            raise LookupError(f"no installed apps in the Apps menu ({line})")
-        line, last = press("right"), None
-        while not line.endswith(f"app:{app}"):
-            if line == last:
-                raise LookupError(f"{app} is not in the Apps menu ({line})")
-            line, last = press("down"), line
+        self.select_program(app)
         mark = len(self.transcript)
         self.key("ret")
         self.cursor = None
         return mark
+
+    def press_in_menu(self, *keys):
+        """Press keys in the Apps menu, and what it says after the last one."""
+        for key in keys:
+            mark = len(self.transcript)
+            self.key(key)
+            self.wait_menu(after=mark)
+        return self.menu_line(after=mark)
+
+    def open_group(self, group):
+        """Open the Apps menu on the first entry of the group with this id, and what it says then."""
+        line, last = self.press_in_menu("meta_l", "left", "home"), None
+        while not line.startswith(f"{group} "):
+            if line == last:
+                raise LookupError(f"no group {group} in the Apps menu ({line})")
+            line, last = self.press_in_menu("down"), line
+        return self.press_in_menu("right")
+
+    def select_program(self, app):
+        """Open the Apps menu and go through the groups with programs until the one with this id is selected."""
+        line = self.press_in_menu("meta_l", "left", "home")
+        while (group := line.split()[0]) in ("programs", "games", "tools"):
+            line, last = self.press_in_menu("right"), None
+            while line != last:
+                if line.endswith(f" app:{app}"):
+                    return
+                line, last = self.press_in_menu("down"), line
+            line = self.press_in_menu("left", "down")
+        raise LookupError(f"{app} is not in the Apps menu (before {group})")
 
     def menu_line(self, after=0):
         """The newest whole `gui-menu:` line after transcript offset `after`."""
@@ -396,13 +389,11 @@ class Toren:
 
     def set_right(self, right, name, on):
         """Allow the app `name` something, or not, in the list of what every app may do. It must be the first of those that
-        ask for this, and no app is installed. Needs powerbox/test-trace."""
+        ask for this. Needs powerbox/test-trace."""
         app, button = self.app, "Allow" if on else "Don’t allow"
-        # The list is the last entry of the Settings group, the third in the menu.
-        for key in ("meta_l", "left", "down", "down", "right", "down", "down", "down"):
-            mark = len(self.transcript)
-            self.key(key)
-            self.wait_menu(after=mark)
+        # The list is the last entry of the Settings group.
+        self.open_group("settings")
+        self.press_in_menu("end")
         self.app = "powerbox"
         mark = len(self.transcript)
         self.key("ret")

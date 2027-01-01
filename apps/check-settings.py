@@ -178,10 +178,9 @@ def check_language(iso, folder):
         toren.wait_serial(b"gui-launcher: ready", timeout=90)
         toren.app = "settings"
         mark = len(toren.transcript)
-        # The third group, and its first entry.
-        for name in ("meta_l", "left", "down", "down", "right", "ret"):
-            toren.key(name)
-            time.sleep(0.5)
+        toren.open_group("settings")
+        toren.key("ret")
+        time.sleep(0.5)
         shown(toren, "Type here to try the keyboard: |")
         toren.key("bracket_left")
         shown(toren, "Type here to try the keyboard: [|")

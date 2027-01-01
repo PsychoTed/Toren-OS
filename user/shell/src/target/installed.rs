@@ -20,9 +20,9 @@ use libtoren::{
 };
 use linux_image::PAGE;
 use toren_gui_proto::installed::{
-    App, Colours, Ending, Engine, ICON_BYTES, ID, LAYOUT, Language, MAX_ENCODED, Name, Outcome,
-    PROTON, Request, Rights, WINDOWS, WINE, encode_app, encode_icon, encode_outcome, encode_rights,
-    own_id,
+    App, Colours, Ending, Engine, ICON_BYTES, ID, Kind, LAYOUT, Language, MAX_ENCODED, Name,
+    Outcome, PROTON, Request, Rights, WINDOWS, WINE, encode_app, encode_group, encode_icon,
+    encode_outcome, encode_rights, own_id,
 };
 use toren_gui_proto::windows;
 
@@ -446,6 +446,7 @@ impl Shell {
                         opens: true,
                         asks: 0,
                         has: 0,
+                        kind: Kind::default(),
                     });
                     encode_app(app, &mut out)
                 }
@@ -477,6 +478,7 @@ impl Shell {
                     let (asks, has) = (0, 0);
                     encode_rights(Rights { asks, has, is_done }, &mut out)
                 }
+                Ok(Request::Group { id, kind }) => encode_group(self.group(id, kind), &mut out),
                 Ok(Request::Icon { id }) => {
                     icon = self.icon(id).ok();
                     encode_icon(&mut out)
@@ -528,6 +530,7 @@ impl Shell {
                     opens: self.file_arguments(id, place.as_str()).is_some(),
                     asks,
                     has,
+                    kind: self.group_of(id, place.as_str()),
                 };
                 return encode_app(Some(app), out);
             }
@@ -546,6 +549,7 @@ impl Shell {
                     opens: true,
                     asks,
                     has,
+                    kind: self.group(id.as_str(), None).unwrap_or_default(),
                 };
                 encode_app(Some(app), out)
             }
