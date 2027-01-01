@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: MIT OR Apache-2.0
 """Boot the ISO and open a photo in Pictures.
 
-Needs an ISO built with `make iso USER_FEATURES=gui-control-server/test-menu-trace
+Needs an ISO built with `make iso TEXT_FIRST=1 USER_FEATURES=gui-control-server/test-menu-trace
 APP_FEATURES=picture-viewer/test-trace,powerbox/test-trace`.
 
 1. The shell copies a JPEG and a file that is no picture from a FAT disk into the home folder.
@@ -45,12 +45,12 @@ def copy(toren, source, target, folder="/user/"):
 
 
 def pick(toren, down):
-    """Open the dialog with Ctrl+O and pick the entry `down` rows from the first."""
+    """Open the dialog with Ctrl+O and pick the entry `down` rows after the first, the folder Desktop."""
     mark = len(toren.transcript)
     toren.key("ctrl", "o")
     wait_text(toren, mark, DIALOG)
     time.sleep(DIALOG_DELAY)
-    for _ in range(down):
+    for _ in range(down + 1):
         toren.key("down")
     toren.key("ret")
 
@@ -114,9 +114,10 @@ def files_opens(toren):
     double_click(toren, "aab.png")
     toren.app = "picture-viewer"
     toren.wait_for("Status", "“aab.png” is not a PNG or JPEG picture.")
-    # Back to Files, and the same with the keyboard: `aaa.jpg` is its first row.
+    # Back to Files, and the same with the keyboard: `aaa.jpg` comes after the folder Desktop.
     toren.key("alt", "tab")
     toren.key("home")
+    toren.key("down")
     toren.key("ret")
     toren.app = "picture-viewer"
     toren.wait_for("Label", "48 × 32")

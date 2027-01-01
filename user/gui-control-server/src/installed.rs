@@ -37,6 +37,46 @@ pub enum Icon {
     Own(u8),
 }
 
+/// The installed programs in the dock, by their places in a [`List`], in the order that they stand in.
+#[derive(Clone, Copy)]
+pub struct Docked {
+    places: [u16; MOST],
+    len: usize,
+}
+
+impl Docked {
+    pub const EMPTY: Self = Self {
+        places: [0; MOST],
+        len: 0,
+    };
+
+    pub fn places(&self) -> &[u16] {
+        &self.places[..self.len]
+    }
+
+    pub fn has(&self, index: usize) -> bool {
+        self.places().iter().any(|&own| usize::from(own) == index)
+    }
+
+    /// This one is there from now on, last, or not any more.
+    pub fn set(&mut self, index: usize, on: bool) {
+        let own = |place: &u16| usize::from(*place) == index;
+        match (self.places().iter().position(own), on) {
+            (Some(at), false) => {
+                self.places[at..self.len].rotate_left(1);
+                self.len -= 1;
+            }
+            (None, true) => {
+                if let Some(place) = self.places.get_mut(self.len) {
+                    *place = index as u16;
+                    self.len += 1;
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 /// The apps in the order of their names.
 pub struct List {
     text: [u8; TEXT],
@@ -45,6 +85,7 @@ pub struct List {
     len: usize,
     /// The groups that the user has chosen for Toren's own apps.
     own: [Option<Kind>; APPS.len()],
+    pub docked: Docked,
 }
 
 const _: () =
@@ -73,11 +114,13 @@ impl List {
         }; MOST],
         len: 0,
         own: [None; APPS.len()],
+        docked: Docked::EMPTY,
     };
 
     pub fn clear(&mut self) {
         (self.used, self.len) = (0, 0);
         self.own = [None; APPS.len()];
+        self.docked = Docked::EMPTY;
     }
 
     /// `opens`: it opens files. `rights`: what it asks for, and what it has of that. `false`: there is no room for more.
@@ -145,6 +188,7 @@ impl List {
         self.text.copy_from_slice(&other.text);
         self.apps.copy_from_slice(&other.apps);
         (self.used, self.len, self.own) = (other.used, other.len, other.own);
+        self.docked = other.docked;
     }
 
     /// Take over what `other` knows of the icons of the apps that are here too.
@@ -156,11 +200,15 @@ impl List {
         }
     }
 
+    /// The app with this id.
+    pub fn exactly(&self, id: &str) -> Option<usize> {
+        (0..self.len).find(|&index| self.id(index) == id)
+    }
+
     /// The app with this id, or the first program of the Windows program that is called so.
     pub fn find(&self, id: &str) -> Option<usize> {
-        let all = || 0..self.len;
-        let same = all().find(|&index| self.id(index) == id);
-        same.or_else(|| all().find(|&index| own_id(self.id(index)) == id))
+        let first = || (0..self.len).find(|&index| own_id(self.id(index)) == id);
+        self.exactly(id).or_else(first)
     }
 
     pub fn kind(&self, index: usize) -> Kind {

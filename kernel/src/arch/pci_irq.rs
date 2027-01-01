@@ -7,7 +7,13 @@ use crate::sync::Mutex;
 use super::msi::{self, SLOTS};
 use core::sync::atomic::{AtomicU64, Ordering};
 
-const IRQ_LIMIT_PER_TICK: u16 = 256;
+/// How many interrupts a device may send in one tick (10 ms) before its driver has picked up the one before. A device that sends
+/// more is broken or hostile, and is turned off.
+const UNHEARD_LIMIT_PER_TICK: u16 = 256;
+/// The same for all its interrupts. A driver that picks up each one and then asks for more sets the pace itself, and a fast disk
+/// answers hundreds of short requests in a tick, one after the other. This limit is for a device and a driver that are hostile together:
+/// 200,000 a second.
+const IRQ_LIMIT_PER_TICK: u16 = 2048;
 const WORKER_STARTING: u64 = u64::MAX;
 static WORKER: AtomicU64 = AtomicU64::new(0);
 
@@ -15,6 +21,7 @@ static WORKER: AtomicU64 = AtomicU64::new(0);
 struct InterruptBudget {
     tick: u64,
     count: u16,
+    unheard: u16,
     stormed: bool,
 }
 
@@ -26,15 +33,18 @@ enum Delivery {
 }
 
 impl InterruptBudget {
-    fn record(&mut self, tick: u64) -> Delivery {
+    /// `heard`: the driver has picked up the interrupt before this one.
+    fn record(&mut self, tick: u64, heard: bool) -> Delivery {
         if self.stormed {
             return Delivery::Suppress;
         }
         if self.tick != tick {
             self.tick = tick;
             self.count = 0;
+            self.unheard = 0;
         }
-        if self.count == IRQ_LIMIT_PER_TICK {
+        self.unheard += u16::from(!heard);
+        if self.count == IRQ_LIMIT_PER_TICK || self.unheard > UNHEARD_LIMIT_PER_TICK {
             self.stormed = true;
             return Delivery::Retire;
         }
@@ -202,7 +212,8 @@ fn dispatch_at(slot: usize, tick: u64) {
             UNCLAIMED.fetch_add(1, Ordering::Relaxed);
             return;
         };
-        match binding.budget.record(tick) {
+        let heard = !binding.notification.has(binding.bits);
+        match binding.budget.record(tick, heard) {
             Delivery::Notify => {
                 binding.notification.raise(binding.bits);
                 false
@@ -222,16 +233,25 @@ fn dispatch_at(slot: usize, tick: u64) {
 #[cfg(feature = "selftest")]
 pub(super) fn test_interrupt_budget() -> bool {
     let mut budget = InterruptBudget::default();
-    for _ in 0..IRQ_LIMIT_PER_TICK {
-        assert_eq!(budget.record(1), Delivery::Notify);
-    }
     // A new tick provides a fresh budget.
-    for _ in 0..IRQ_LIMIT_PER_TICK {
-        assert_eq!(budget.record(2), Delivery::Notify);
+    for tick in 1..3 {
+        for _ in 0..UNHEARD_LIMIT_PER_TICK {
+            assert_eq!(budget.record(tick, false), Delivery::Notify);
+        }
+        for _ in UNHEARD_LIMIT_PER_TICK..IRQ_LIMIT_PER_TICK {
+            assert_eq!(budget.record(tick, true), Delivery::Notify);
+        }
     }
-    budget.record(2) == Delivery::Retire
-        && budget.record(2) == Delivery::Suppress
-        && budget.record(3) == Delivery::Suppress
+    let mut unheard = InterruptBudget::default();
+    for _ in 0..UNHEARD_LIMIT_PER_TICK {
+        assert_eq!(unheard.record(1, false), Delivery::Notify);
+    }
+    // Both limits end it for good.
+    [(&mut budget, 2, true), (&mut unheard, 1, false)].into_iter().all(|(budget, tick, heard)| {
+        budget.record(tick, heard) == Delivery::Retire
+            && budget.record(2, true) == Delivery::Suppress
+            && budget.record(3, true) == Delivery::Suppress
+    })
 }
 
 #[cfg(feature = "selftest")]

@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: MIT OR Apache-2.0
 """Boot the ISO and check the calculator in a Toren window.
 
-Needs an ISO built with `make iso APP_FEATURES=calculator/test-trace`: the
+Needs an ISO built with `make iso TEXT_FIRST=1 APP_FEATURES=calculator/test-trace`: the
 app then prints its semantic tree (`calculator: semantics [Role "name"
 x,y,width,height] ...`) after every frame that changed it.
 

@@ -321,7 +321,10 @@ virtual-guest-extended     bios max,+svm,+npt 1 virtual_guest_extended     selft
 virtual-guest-restrictions bios max,+svm,+npt 1 virtual_guest_restrictions selftest
 virtual-machine            bios max,+svm,+npt 1 virtual_machine            selftest
 virtual-machine-smp        bios max,+svm,+npt 2 virtual_machine            selftest
+crash-panic-guest          bios max,+svm,+npt 2 crash:panic_guest          selftest
 "
+    elif [ "${TEST_GUEST_CASE:-}" = crash:panic_guest ]; then
+        CASES="crash-panic-guest bios host 2 crash:panic_guest selftest"
     else
         CASES="virtual-guest bios host 1 ${TEST_GUEST_CASE:-virtual_guest} selftest"
     fi
@@ -1426,6 +1429,7 @@ sys.exit(0 if ok else 1)
             ! grep -aqF 'nvme: out-of-range requests refused' "$OUT/$name.log" ||
             ! grep -aqF 'nvme: read-only refuses writes' "$OUT/$name.log" ||
             ! grep -aqE 'nvme: interrupts=([1-9][0-9]*) requests=\1([^0-9]|$)' "$OUT/$name.log" ||
+            ! grep -aq 'nvme: 448 KiB transfer as 4 commands at once OK' "$OUT/$name.log" ||
             ! grep -aqE 'nvme: disk model="QEMU NVMe Ctrl" serial="TOREN0001" .* size=1 MiB' "$OUT/$name.log" ||
             ! grep -aqF 'msix_off=true halted=true' "$OUT/$name.log" ||
             ! grep -aqF 'was reset and can be used again' "$OUT/$name.log" ||
@@ -1438,7 +1442,7 @@ def pattern(sector):
     return bytes((((sector & 0xff) * 31) ^ i ^ 0x5a) & 0xff for i in range(512))
 last = len(data) // 512 - 1
 ok = data.startswith(b"TOREN-NVME-TEST") and all(
-    data[s * 512:(s + 1) * 512] == pattern(s) for s in [1, 2, 3, 4, last] + list(range(8, 136)))
+    data[s * 512:(s + 1) * 512] == pattern(s) for s in [1, 2, 3, 4, last] + list(range(8, 136)) + list(range(512, 1408)))
 sys.exit(0 if ok else 1)
 ' "$OUT/$name-disk.raw"; then
             verdict="FAIL (NVMe writes, interrupts or retirement)"
@@ -1723,30 +1727,34 @@ sys.exit(0 if ok else 1)
             ! grep -aqF 'formatting the Toren partition (encrypted TFS)' "$OUT/$name.log"; then
             enc_ok=0
         fi
-        if [[ "$enc_ok" != 1 ]] ||
-            ! grep -aqF 'The network card is less protected on this computer' "$OUT/$name.log" ||
-            ! grep -aqF 'change everything on this computer.' "$OUT/$name.log" ||
-            ! grep -aqF 'install mode: the disk is listed' "$OUT/$name.log" ||
-            ! grep -aqF 'installer: done.' "$OUT/$name.log" ||
-            ! grep -aqF 'installer: boot settings: language sv, keyboard se' "$OUT/$name.log" ||
-            ! grep -aqF 'After the code you choose: encrypted' "$OUT/$name.log" ||
-            ! grep -aqE '^TEST: install questions pass' "$OUT/$name.log" ||
-            ! python3 -I tests/gpt_disk.py installed "$disk" ||
-            ! python3 -I tests/gpt_disk.py extract "$disk" 1 "$esp" ||
-            ! fsck.fat -n "$esp" >/dev/null ||
-            [[ $(menu_of "$disk") != "a none" ]] ||
-            ! same_files "$esp" build/selector.img limine.conf ||
-            ! mtype -i "$esp" ::/toren/boot.conf | grep -qx 'lang = "sv"' ||
-            ! mtype -i "$esp" ::/toren/boot.conf | grep -qx 'keymap = "se"' ||
-            ! mdir -i "$esp" ::/toren/boot.conf | grep -qE ' 512 .* boot\.conf$' ||
-            ! python3 -I tests/gpt_disk.py extract "$disk" 3 "$esp" ||
-            ! fsck.fat -n "$esp" >/dev/null ||
-            ! mtype -i "$esp" ::/boot/limine/limine.conf | grep -qx '/Toren OS' ||
-            ! mtype -i "$esp" ::/boot/limine/limine.conf | grep -qx '    module_path: boot(001):/toren/boot.conf' ||
-            mtype -i "$esp" ::/boot/limine/limine.conf | grep -q '^/Install' ||
-            ! same_files "$esp" build/system.img; then
-            boots_ok=0
+        # Each thing that is wrong is named: this has failed now and then before the first boot (DOS-264).
+        local wrong="" said
+        [[ "$enc_ok" = 1 ]] || wrong+="; what it said about encryption"
+        for said in 'The network card is less protected on this computer' 'change everything on this computer.' \
+            'install mode: the disk is listed' 'installer: done.' 'installer: boot settings: language sv, keyboard se' \
+            'After the code you choose: encrypted'; do
+            grep -aqF "$said" "$OUT/$name.log" || wrong+="; not in the log: $said"
+        done
+        grep -aqE '^TEST: install questions pass' "$OUT/$name.log" || wrong+="; not in the log: TEST: install questions pass"
+        python3 -I tests/gpt_disk.py installed "$disk" || wrong+="; partition table"
+        if python3 -I tests/gpt_disk.py extract "$disk" 1 "$esp" && fsck.fat -n "$esp" >/dev/null; then
+            [[ $(menu_of "$disk") = "a none" ]] || wrong+="; start menu: $(menu_of "$disk")"
+            same_files "$esp" build/selector.img limine.conf || wrong+="; files of the selector"
+            mtype -i "$esp" ::/toren/boot.conf | grep -qx 'lang = "sv"' || wrong+="; language in boot.conf"
+            mtype -i "$esp" ::/toren/boot.conf | grep -qx 'keymap = "se"' || wrong+="; keyboard in boot.conf"
+            mdir -i "$esp" ::/toren/boot.conf | grep -qE ' 512 .* boot\.conf$' || wrong+="; size of boot.conf"
+        else
+            wrong+="; partition 1"
         fi
+        if python3 -I tests/gpt_disk.py extract "$disk" 3 "$esp" && fsck.fat -n "$esp" >/dev/null; then
+            mtype -i "$esp" ::/boot/limine/limine.conf | grep -qx '/Toren OS' || wrong+="; no Toren OS in the system's menu"
+            mtype -i "$esp" ::/boot/limine/limine.conf | grep -qx '    module_path: boot(001):/toren/boot.conf' || wrong+="; no boot.conf in the system's menu"
+            mtype -i "$esp" ::/boot/limine/limine.conf | grep -q '^/Install' && wrong+="; installation in the system's menu"
+            same_files "$esp" build/system.img || wrong+="; files of the system"
+        else
+            wrong+="; partition 3"
+        fi
+        [[ -z "$wrong" ]] || boots_ok=0
         if [[ "$boots_ok" = 1 ]]; then
             printf 'timeout: 0\n\n/Toren OS (test)\n    protocol: limine\n    path: boot():/boot/kernel\n    kaslr: yes\n    cmdline: test=tfs_disk\n    module_path: boot(1):/toren/boot.conf\n' > "$conf"
             for m in $(mdir -b -i "$esp" ::/boot/user); do
@@ -1782,7 +1790,7 @@ sys.exit(0 if ok else 1)
             ! grep -aqE '^TEST: tfs_disk phase=read pass' "$OUT/$name-disk2.log" ||
             { [[ "$name" != install-plain ]] && tail -c +$((577 * 1024 * 1024 + 1)) "$disk" | grep -aqF 'persisted across reboot'; } ||
             grep -aqF 'formatting' "$OUT/$name-disk1.log" "$OUT/$name-disk2.log"; then
-            verdict="FAIL (installed disk: table, ESP, or booting from it alone; exit code of QEMU in the last such boot: $boot_rc)"
+            verdict="FAIL (installed disk: table, ESP, or booting from it alone; exit code of QEMU in the last such boot: $boot_rc$wrong)"
         fi
         # The driver VM is on the installed disk too, and its Linux starts from there.
         if [[ "$name" = install-virtio && "$verdict" = OK ]]; then

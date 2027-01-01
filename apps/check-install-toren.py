@@ -399,6 +399,7 @@ def check(iso, pictures=None):
         check_disk(disk, before)
         # As much memory as it was installed with: checking the password takes a part of that.
         qemu = ["qemu-system-x86_64", "-M", "q35", "-cpu", "max", "-m", MEMORY, "-smp", "2"]
+        beside.hand.text_first(disk)
         with beside.Machine(out, "disk", qemu, virtio(disk) + ADAPTER + ["-device", "VGA"]) as pc:
             pc.unlock()
             for key, value in (("locale.language", b"sv"), ("input.keymap", b"se"), ("locale.timezone", b"Europe/Stockholm")):

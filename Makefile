@@ -134,10 +134,18 @@ endif
 # With Secure Boot, Limine refuses a file that is written on the machine: boot/selector hands it over (docs/BOOT.md).
 boot_conf_config = sed -e 's/^\(    cmdline:.*\)lang=en keymap=us */\1/' -e '/^    cmdline: *$$/d' \
 	$(if $(SECURE_BOOT_KEY),,-e '/^    path: boot():\/boot\/kernel$$/a\    module_path: boot(001):/toren/boot.conf')
+# An installed disk starts without a menu on the screen and without Limine's line for every file: the
+# screen is black until Toren's picture. A key in the first three seconds shows the menu.
+quiet_config = sed -e 's/^timeout: .*/timeout: 3\nquiet: yes/'
 # Expand the `# apps` line of every boot entry into one module per app manifest.
 apps_config = awk -v apps="$(APP_PROGRAMS) $(APP_SERVICES)" '/^    \# apps: /{ n = split(apps, a, " "); \
 	for (i = 1; i <= n; i++) print "    module_path: boot():/boot/user/" a[i]; next } 1'
 wallpaper_config = sed $(if $(WALLPAPER_PNG),,-e '/module_path:.*\/wallpaper\.png$$/d' -e '/module_path:.*\/image-decoder$$/d') $(if $(WALLPAPER_OVERLAY),,-e '/module_path:.*\/overlay\.png$$/d') $(if $(DRIVER_VM),,-e '/module_path:.*\/vm-host$$/d' -e '/module_path:.*\/driver-vm-[a-z-]*$$/d') $(if $(X11),,-e '/module_path:.*\/xwayland\(-satellite\)*$$/d') $(if $(LINUX_APPS),,-e '/module_path:.*\/linux-apps\.bundle$$/d') $(if $(filter driver-vm-firmware,$(DRIVER_VM_GUEST)),,-e '/module_path:.*\/driver-vm-firmware$$/d') $(if $(filter driver-vm-sound-linux,$(DRIVER_VM_GUEST)),,-e '/module_path:.*\/driver-vm-sound-[a-z]*$$/d') -e ''
+# TEXT_FIRST=1: an ISO for the tests that type commands in the shell. Its first choice is "Toren OS (text)" and not the
+# desktop, unless LIMINE_CONFIG has chosen an entry.
+text_config = awk '/^default_entry:/{ chosen = 1 } /^\//{ n++ } $$0 == "/Toren OS (text)" && !text{ text = n } \
+	{ all = all $$0 "\n" } END { if (!text) exit 1; if (!chosen) sub(/\ntimeout:/, "\ndefault_entry: " text "&", all); printf "%s", all }'
+first_config = $(if $(TEXT_FIRST),$(text_config),cat)
 # The target has no vector registers for the compiler: AVX2 code in curve25519-dalek crashes it, and
 # libcrux would build its own (user/toren-tls).
 USER_RUSTFLAGS := -C relocation-model=pic --cfg curve25519_dalek_backend="serial"
@@ -156,7 +164,7 @@ SYMBOLS := build/symbols/$(or $(TOREN_COMMIT),unknown)
 QEMU_FLAGS := -M q35 -cpu max -m 512M -cdrom $(ISO) -no-reboot
 
 .PHONY: all driver-vm-guest linux-apps user user-sse test-fetch test-packages test-updater update-file installer esp-image kernel kernel-selftest kernel-cases iso iso-selftest iso-hwtest img-hwtest pack-iso test-secure-boot run run-selftest run-uefi run-serial check-arm user-arm test-arm run-arm kernel-lint app-docs test test-build-checks metrics metrics-add \
-        changelog-check changelog-preview changelog-release release-prepare test-virtual-guest test-virtual-guest-extended test-virtual-guest-restrictions test-virtual-machine \
+        changelog-check changelog-preview changelog-release release-prepare test-virtual-guest test-virtual-guest-extended test-virtual-guest-restrictions test-virtual-machine test-virtual-guest-panic \
         test-virtual-guest-emulated test-driver-vm test-driver-vm-emulated test-driver-vm-wifi test-driver-vm-wifi-panel test-driver-vm-wifi-install test-driver-vm-attack test-driver-vm-sound test-sound-panel clean
 
 all: iso
@@ -227,7 +235,7 @@ esp-image: kernel user driver-vm-guest x-server $(ISO_LIMINE) $(if $(SECURE_BOOT
 	mformat -C -i $(SYSTEM_IMAGE) -T 223232 -h 64 -s 32 -c 2 -F -v TOREN-SYS ::
 	mmd -i $(SYSTEM_IMAGE) ::/EFI ::/EFI/BOOT ::/boot ::/boot/limine ::/boot/user
 	mcopy -i $(SYSTEM_IMAGE) $(ISO_LIMINE)/BOOTX64.EFI ::/EFI/BOOT/BOOTX64.EFI
-	awk '/^\//{ skip = ($$0 ~ /^\/(Install|Update|Set up|Start) /) } !skip' "$(LIMINE_CONFIG)" | $(wallpaper_config) | $(apps_config) | $(boot_conf_config) > build/limine-disk.conf
+	awk '/^\//{ skip = ($$0 ~ /^\/(Install|Update|Set up|Start) /) } !skip' "$(LIMINE_CONFIG)" | $(wallpaper_config) | $(apps_config) | $(boot_conf_config) | $(quiet_config) > build/limine-disk.conf
 	mcopy -i $(SYSTEM_IMAGE) build/limine-disk.conf ::/boot/limine/limine.conf
 	rm -rf $(PACKED)
 	tools/strip-programs.sh $(PACKED) $(SYMBOLS) $(KERNEL)
@@ -344,7 +352,7 @@ define make_iso
 	mkdir -p $(2)/boot/limine $(2)/EFI/BOOT $(2)/EFI/toren
 	cp $(START_DISK) $(2)/EFI/toren/
 	tools/strip-programs.sh $(2)/boot $(4) $(1)
-	$(wallpaper_config) "$(LIMINE_CONFIG)" | $(apps_config) > $(2)/boot/limine/limine.conf
+	$(wallpaper_config) "$(LIMINE_CONFIG)" | $(apps_config) | $(first_config) > $(2)/boot/limine/limine.conf
 	mkdir -p $(2)/boot/user
 	cp $(PACKED)/user/* $(2)/boot/user/
 	tools/strip-programs.sh $(2)/boot/user $(SYMBOLS) $(call user_program,$(INSTALLER))
@@ -382,7 +390,7 @@ iso-selftest: kernel-selftest user installer selector $(ISO_LIMINE)
 
 # The hardware test ISO (docs/HWTEST.md): the self-test kernel, booting straight into
 # `test=hwtest` (self-tests, stress, hardware report; disks read-only). Its limine.conf is the
-# default entry of limine.conf with `test=hwtest`, plus the same with `nousb`. Without
+# "Toren OS (text)" entry of limine.conf with `test=hwtest`, plus the same with `nousb`. Without
 # settings-server and net-service, as tests/run.sh boots the self-tests: they measure resource ownership.
 ISO_HWTEST := build/toren-$(ARCH)-hwtest.iso
 IMG_HWTEST := build/toren-$(ARCH)-hwtest.img
@@ -390,7 +398,7 @@ iso-hwtest: LIMINE_CONFIG := build/limine-hwtest.conf
 iso-hwtest: kernel-selftest user installer selector $(ISO_LIMINE)
 	python3 -I tests/check-shipped-kernel.py --hwtest $(KERNEL_SELFTEST)
 	mkdir -p build
-	awk '/^\//{ n++ } n == 0 { print; next } n == 1 && !/^\// && !/\/(settings-server|net-service)$$/ { body = body $$0 "\n" } \
+	awk '/^\//{ n = ($$0 == "/Toren OS (text)") ? 1 : 2 } !n { print; next } n == 1 && !/^\// && !/\/(settings-server|net-service)$$/ { body = body $$0 "\n" } \
 	    END { sub(/cmdline: lang=en keymap=us/, "cmdline: lang=en keymap=us test=hwtest", body); \
 	          printf "/Toren OS hardware test\n%s", body; usb = body; sub(/test=hwtest/, "test=hwtest nousb", usb); \
 	          printf "/Toren OS hardware test (USB off)\n%s", usb; \
@@ -428,7 +436,9 @@ test-virtual-guest-extended: GUEST_CASE := virtual_guest_extended
 test-virtual-guest-restrictions: GUEST_CASE := virtual_guest_restrictions
 # Guests started by a program, through the calls of ADR-0044.
 test-virtual-machine: GUEST_CASE := virtual_machine
-test-virtual-guest test-virtual-guest-extended test-virtual-guest-restrictions test-virtual-machine:
+# A panic while a guest runs on the other CPU.
+test-virtual-guest-panic: GUEST_CASE := crash:panic_guest
+test-virtual-guest test-virtual-guest-extended test-virtual-guest-restrictions test-virtual-machine test-virtual-guest-panic:
 	@test -r /dev/kvm && test -w /dev/kvm || { echo "The guest test requires access to /dev/kvm." >&2; exit 2; }
 	@command -v qemu-system-x86_64 >/dev/null || { echo "The guest test requires qemu-system-x86_64." >&2; exit 2; }
 	$(MAKE) iso-selftest ARCH=x86_64

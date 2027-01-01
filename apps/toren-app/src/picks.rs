@@ -21,6 +21,9 @@ pub(crate) fn request(wanted: &WantedPick) -> Option<(PickRequest, String)> {
         let path = wanted.name.strip_prefix('/').unwrap_or(&wanted.name);
         return valid_path(path).then_some((request, String::new()));
     }
+    if wanted.show {
+        return valid_path(&wanted.name).then_some((PickRequest::show_folder(), String::new()));
+    }
     if wanted.rights {
         return Some((PickRequest::show_rights(), String::new()));
     }
@@ -56,7 +59,7 @@ pub(crate) fn texts<'a>(wanted: &'a WantedPick, extensions: &'a str) -> PickText
         end -= 1;
     }
     PickTexts {
-        name: if is_open(wanted) || (wanted.save && valid_name(&wanted.name)) {
+        name: if is_open(wanted) || wanted.show || (wanted.save && valid_name(&wanted.name)) {
             &wanted.name
         } else {
             ""
@@ -188,6 +191,7 @@ mod tests {
             in_app: false,
             start: false,
             choose: false,
+            show: false,
             rights: false,
             save,
             write: save,

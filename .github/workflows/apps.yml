@@ -225,6 +225,8 @@ jobs:
     env:
       # Frame dumps in memory, as user/gui-checks.sh explains.
       TMPDIR: /dev/shm
+      # The checks type in the shell, so the ISOs start that and not the desktop (Makefile).
+      TEXT_FIRST: 1
     steps:
       - uses: actions/checkout@v6
       - uses: ./.github/actions/qemu-build-setup
@@ -243,6 +245,8 @@ jobs:
           python3 apps/app-rights.py build/toren-x86_64.iso
           # It stands among Toren's own programs in the Apps menu, and the user can move each of them.
           python3 apps/menu-groups.py build/toren-x86_64.iso
+          # The folder Desktop as icons, which Files draws (ADR-0081).
+          python3 apps/desktop-icons.py build/toren-x86_64.iso
       # GUI-123: maximize and full screen on a 3840x2160 screen (BIOS; the
       # boot entry asks Limine for 4K, as user.yml's 4K wallpaper check).
       - name: Run Halo Deal full screen at 4K

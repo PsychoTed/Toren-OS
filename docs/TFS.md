@@ -468,17 +468,20 @@ and opened. Without them each lookup reads its way from the root through the dis
   can stay until then, like the keys themselves.
   * If the memory cannot be had, the server works without it.
 * **Reading ahead:** a file's chunks of 16 KiB lie mostly side by side, and each was a request to the disk of its own. When a read
-starts where the last one ended, `tfs-server` asks for 64 KiB, the most that one request can have, and answers the next reads from that
+starts where the last one ended, `tfs-server` asks for 64 KiB, and answers the next reads from that
 (`user/tfs-server/src/ahead.rs`).
   * If something of it was used, the next read of a file elsewhere asks for as much. If not, for what is wanted only. So programs
   that are loaded 64 KiB here and there gain, and small reads all over a database do not pay.
+  * When the reads go on after that, each request is twice as long as the one before, up to what the disk takes at once (448 KiB for AHCI, NVMe and
+  virtio, 64 KiB for USB disks and SD cards). The next one is started at the same time and goes on behind (`behind.rs`, `hand.rs`), so that the disk reads while TFS checks and decrypts.
   * What is kept is as it was on the disk, and TFS checks it as always. Each block is given out once, so a second try after damage reads the disk.
   * A write or a discard that touches it makes the server forget it. If the longer read fails, the one that was wanted is tried alone.
 * **Writing together:** TFS writes chunks of 16 KiB and nodes of 4 KiB, nearly all side by side, and each was a request to the disk of its own.
-`tfs-server` and the installer put those that follow each other into one of up to 64 KiB (`user/tfs-server/src/together.rs`). On a USB stick
+`tfs-server` and the installer put those that follow each other into one of up to what the disk takes at once (`user/tfs-server/src/together.rs`). On a USB stick
 each request is a command, its data and a status, one at a time, and many sticks are slow at small writes.
   * What waits is written before a `flush`, before a read or a discard that touches it, and when a write goes on somewhere else. So the order of writes and
   flushes is the same as before, and so is what a power cut can leave.
+  * In `tfs-server` such a write goes on behind, while TFS makes the next. Another can then pass it, if it is for other blocks, but none passes a `flush`.
   * A write that fails can be noticed later. From then on everything fails, `flush` too, so no superblock is written after it.
   * Measured 2026-12-29 on a disk in memory, requests and flushes for each MiB of files. The longer transaction (4 MiB, before 1) is in it:
 

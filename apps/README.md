@@ -54,10 +54,11 @@ ADR-0033 and [docs/API.md](../docs/API.md) explain the design around it.
 ```sh
 cargo test --manifest-path apps/Cargo.toml          # logic and toolkit, on the host
 make iso                                            # builds apps/ with the rest
-make iso APP_FEATURES=calculator/test-trace         # apps print their semantic tree
+make iso TEXT_FIRST=1 APP_FEATURES=calculator/test-trace         # apps print their semantic tree
 python3 apps/check-calculator.py build/toren-x86_64.iso
 python3 apps/crash-notice.py build/toren-x86_64.iso      # F12 crashes a test build: desktop notice
 python3 apps/app-rights.py build/toren-x86_64.iso        # an installed app loses the internet and the user's files while it runs, from its page and from the list
+python3 apps/desktop-icons.py build/toren-x86_64.iso     # the icons on the desktop and their menus, with the pointer alone
 python3 apps/menu-groups.py build/toren-x86_64.iso       # it stands among Toren's own programs in the Apps menu, and the user can move each of them
 python3 apps/toren_qemu.py build/toren-x86_64.iso calculator   # any app: smoke test
 python3 tools/check-apps.py                         # manifests and workspace agree
@@ -159,11 +160,11 @@ across app starts" under the QEMU harness below.
 ### Run and test it in QEMU
 
 ```sh
-make iso APP_FEATURES=echo-grid/test-trace     # if the app has a trace feature
+make iso TEXT_FIRST=1 APP_FEATURES=echo-grid/test-trace     # if the app has a trace feature
 make run                                       # or boot build/toren-x86_64.iso in QEMU
 ```
 
-On the desktop (boot entry "Toren OS (GUI)", or `session --desktop
+On the desktop (boot entry "Toren OS", or `session --desktop
 gui-control-server` from the shell), open the Apps menu (the Toren button or
 Super) and choose the app. From the shell, `session --desktop
 gui-control-server echo-grid` starts it as the only client of a session, with
@@ -180,7 +181,7 @@ also be written without it:
 
 1. Give the app a trace feature in its `Cargo.toml`:
    `test-trace = ["toren-app/test-trace"]`. Build with
-   `make iso APP_FEATURES=echo-grid/test-trace` (several apps: separate with
+   `make iso TEXT_FIRST=1 APP_FEATURES=echo-grid/test-trace` (several apps: separate with
    commas). The app then prints its semantic tree on the serial port after
    every frame that changed it:
    `echo-grid: semantics [Window "Echo Grid" 0,0,940,520] [Cell "Row 1, column 1, covered" 35,67,58,57 focused] ...`
@@ -188,7 +189,7 @@ also be written without it:
    headless test; flags are `focused`, `selected`, `disabled`.
 2. Boot the ISO with the serial port on stdio and QMP for input
    (`-M q35 -cpu max -m 1G -cdrom ISO -display none -serial stdio -qmp
-   unix:SOCKET,server,nowait`). The default boot entry reaches the shell
+   unix:SOCKET,server,nowait`). With `TEXT_FIRST=1` the ISO starts with the shell
    prompt `toren:/>` on the serial port; no boot menu keys are needed.
 3. Send `session --desktop gui-control-server echo-grid`. The app is the
    only window; its content starts at logical (16, 80) on the screen. The
@@ -217,7 +218,7 @@ the compositor's tests, not by an app's own check.
 
 **Through the Apps menu**, as a user opens it: `toren.launch("echo-grid")`
 instead of `start`. Build with the compositor's trace too
-(`make iso USER_FEATURES=gui-control-server/test-menu-trace APP_FEATURES=echo-grid/test-trace`,
+(`make iso TEXT_FIRST=1 USER_FEATURES=gui-control-server/test-menu-trace APP_FEATURES=echo-grid/test-trace`,
 as CI does; the compositor's full `test-trace` includes it, but also turns F11
 and F12 into test faults, so app checks do not use it):
 after every menu key the compositor prints `gui-menu: <group id> <entry>`,
@@ -308,7 +309,7 @@ server that its QEMU check runs (`check-weather.py`).
 1. A `test-trace` feature in `apps/<id>/Cargo.toml`
    (`test-trace = ["toren-app/test-trace"]`). CI builds **one** ISO with the
    trace feature of every app that has one:
-   `make iso USER_FEATURES=gui-control-server/test-menu-trace
+   `make iso TEXT_FIRST=1 USER_FEATURES=gui-control-server/test-menu-trace
    APP_FEATURES="$(python3 tools/app-ci.py features)"`
    (today `calculator/test-trace,echo-grid/test-trace`). The compositor's
    `test-menu-trace` is there for `Toren.launch` and the pointer: it only
@@ -328,7 +329,7 @@ fails `app-ci.py list`. Before pushing, run what the job runs:
 
 ```sh
 python3 tools/app-ci.py list                        # your app and what CI will run for it
-make iso APP_FEATURES="$(python3 tools/app-ci.py features)"
+make iso TEXT_FIRST=1 APP_FEATURES="$(python3 tools/app-ci.py features)"
 python3 tools/app-ci.py elf                         # after make iso (release ELFs exist)
 python3 tools/app-ci.py qemu build/toren-x86_64.iso # every app's QEMU check (two at a time)
 ```

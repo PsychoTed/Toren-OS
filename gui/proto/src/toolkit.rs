@@ -110,6 +110,7 @@ pub fn event(generation: u64, message: CompositorMessage) -> Option<Event> {
                 crate::WindowState::Maximized => WindowState::Maximized,
                 crate::WindowState::Fullscreen => WindowState::Fullscreen,
                 crate::WindowState::Tiled => WindowState::Tiled,
+                crate::WindowState::Desktop => WindowState::Desktop,
             },
         }),
         CompositorEvent::SurfaceClosed => Some(Event::SurfaceClosed),

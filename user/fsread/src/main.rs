@@ -71,8 +71,8 @@ mod target {
     /// The worker thread's stack: the parsers recurse more than the 16 KiB start stack allows.
     const STACK_BASE: u64 = 0x3000_1000;
     const STACK_SIZE: u64 = 1024 * 1024;
-    /// How long one driver or file service request may take.
-    const REQUEST_TIMEOUT_NS: u64 = 30_000_000_000;
+    /// How long one driver or file service request may take. The partition server has its own limit for the disk, and several requests of others can come first (tfs-server/src/block.rs).
+    const REQUEST_TIMEOUT_NS: u64 = 120_000_000_000;
     /// `copy` writes TFS in pieces of this many bytes (one commit each).
     const COPY_PIECE: usize = 3072;
     /// The largest file `cat` prints.

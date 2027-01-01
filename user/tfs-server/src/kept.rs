@@ -150,7 +150,7 @@ impl Kept {
 
     /// `make` something that needs memory for ordinary programs. If there is none, or this server has all that it may,
     /// the oldest part goes. If that does not help, others need the memory more, and the oldest go, [`STEP`] at most.
-    fn with_room<T>(&mut self, mut make: impl FnMut() -> Option<T>) -> Option<T> {
+    pub(super) fn with_room<T>(&mut self, mut make: impl FnMut() -> Option<T>) -> Option<T> {
         let made = make().or_else(|| self.drop_oldest().then(&mut make).flatten());
         if made.is_some() {
             return made;
