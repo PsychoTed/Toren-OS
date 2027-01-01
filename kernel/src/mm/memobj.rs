@@ -176,8 +176,8 @@ pub struct MemObject {
     pci_lease: Option<TryArc<crate::arch::pci::Device>>,
     /// Keep the DMA backing through the final CPU unmap and TLB shootdown.
     _dma: Option<TryArc<crate::arch::pci_dma::Backing>>,
-    /// The pages have other owners (`lend`), and nobody writes to them.
-    lent: bool,
+    /// The pages have other owners (`lend`), and nobody writes to them. Whose program lent them.
+    lent: Option<Account>,
     /// How mappings cache the pages (write-combining for the screen).
     cache: super::CacheMode,
     /// The mappings, to cut them when their node is revoked. A leaf lock:
@@ -247,7 +247,7 @@ impl MemObject {
         sorted.extend_from_slice(&frames);
         sorted.sort_unstable();
         LIVE.fetch_add(1, Ordering::Relaxed);
-        let obj = MemObject { id: NEXT_ID.fetch_add(1, Ordering::Relaxed), frames, sorted, charge: Some(charge.clone()), device: false, lent: false,
+        let obj = MemObject { id: NEXT_ID.fetch_add(1, Ordering::Relaxed), frames, sorted, charge: Some(charge.clone()), device: false, lent: None,
             pci_lease: None,
             _dma: None,
             cache: super::CacheMode::WriteBack, records: Mutex::new(Vec::new()) };
@@ -258,7 +258,7 @@ impl MemObject {
 
     /// An object of `pages` pages that somebody has already, and shares with it (`AddressSpace::lend`): `page` gives
     /// each, or `None` if it cannot be shared. The object is one more owner of each. Charged as in `create`.
-    pub fn lend(pages: u64, charge: &Arc<AtomicU64>, used: u64, limit: u64, mut page: impl FnMut(u64) -> Option<u64>) -> Result<TryArc<MemObject>, CreateError> {
+    pub fn lend(by: Account, pages: u64, charge: &Arc<AtomicU64>, used: u64, limit: u64, mut page: impl FnMut(u64) -> Option<u64>) -> Result<TryArc<MemObject>, CreateError> {
         if pages == 0 {
             return Err(CreateError::BadSize);
         }
@@ -272,7 +272,7 @@ impl MemObject {
             (used.checked_add(after)? <= limit).then_some(after)
         }).map_err(|_| CreateError::Quota)?;
         LIVE.fetch_add(1, Ordering::Relaxed);
-        let mut obj = MemObject { id: NEXT_ID.fetch_add(1, Ordering::Relaxed), frames, sorted, charge: Some(charge.clone()), device: false, lent: true,
+        let mut obj = MemObject { id: NEXT_ID.fetch_add(1, Ordering::Relaxed), frames, sorted, charge: Some(charge.clone()), device: false, lent: Some(by),
             pci_lease: None,
             _dma: None,
             cache: super::CacheMode::WriteBack, records: Mutex::new(Vec::new()) };
@@ -298,7 +298,12 @@ impl MemObject {
 
     /// Whether `lend` made it.
     pub fn is_lent(&self) -> bool {
-        self.lent
+        self.lent.is_some()
+    }
+
+    /// One of Toren's own programs lent it, which is how the file service gives out files.
+    pub fn is_lent_by_toren(&self) -> bool {
+        self.lent == Some(Account::Trusted)
     }
 
     /// An object over device memory: `pages` pages from `phys` (page-
@@ -338,7 +343,7 @@ impl MemObject {
         frames.extend((0..pages).map(|i| phys + i * super::PAGE_SIZE));
         sorted.extend_from_slice(&frames);
         LIVE.fetch_add(1, Ordering::Relaxed);
-        let obj = MemObject { id: NEXT_ID.fetch_add(1, Ordering::Relaxed), frames, sorted, charge: None, device: true, lent: false,
+        let obj = MemObject { id: NEXT_ID.fetch_add(1, Ordering::Relaxed), frames, sorted, charge: None, device: true, lent: None,
             pci_lease,
             _dma: dma,
             cache, records: Mutex::new(Vec::new()) };
@@ -362,7 +367,7 @@ impl MemObject {
         sorted.try_reserve_exact(pages as usize).ok()?;
         sorted.extend_from_slice(&frames);
         LIVE.fetch_add(1, Ordering::Relaxed);
-        TryArc::new(MemObject { id: NEXT_ID.fetch_add(1, Ordering::Relaxed), frames, sorted, charge: None, device: false, lent: false,
+        TryArc::new(MemObject { id: NEXT_ID.fetch_add(1, Ordering::Relaxed), frames, sorted, charge: None, device: false, lent: None,
             pci_lease: None,
             _dma: None,
             cache: super::CacheMode::WriteBack, records: Mutex::new(Vec::new()) }).ok()

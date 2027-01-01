@@ -366,7 +366,7 @@ impl AddressSpace {
                 return Err(CreateError::BadSize);
             }
         };
-        let object = MemObject::lend(pages, charge, used, limit, |i| t.lend(virt + i * PAGE_SIZE));
+        let object = MemObject::lend(self.account, pages, charge, used, limit, |i| t.lend(virt + i * PAGE_SIZE));
         // Another thread may have closed the pages for writing just now, and some CPU not know it yet.
         self.forget(virt, pages);
         object

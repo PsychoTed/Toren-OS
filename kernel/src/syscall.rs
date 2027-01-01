@@ -778,7 +778,7 @@ fn mem_map([addr, len, flags, source, code, rest]: [u64; 6]) -> (u64, u64) {
         if let Err(e) = may_make_code(&p, code) {
             return (e, 0);
         }
-        p.about_to_make_code();
+        p.about_to_make_code("filled");
     }
     let fl = if flags & MAP_WRITE != 0 { MapFlags::RW } else { MapFlags::READ };
     // Kvot, mappning och återställning under ett grepp om rymdens lås
@@ -860,8 +860,6 @@ fn mem_map_lent([addr, len, flags, object, code, first]: [u64; 6]) -> (u64, u64)
         if let Err(e) = may_make_code(&p, code) {
             return (e, 0);
         }
-        // It may have lent out its own pages.
-        p.about_to_make_code();
     }
     let Ok(object) = handle_arg(object) else { return (INVALID_HANDLE, 0) };
     let object = match p.caps().object(object, rights::MAP | rights::READ) {
@@ -871,6 +869,10 @@ fn mem_map_lent([addr, len, flags, object, code, first]: [u64; 6]) -> (u64, u64)
     };
     let Some(part) = object.part(first, pages) else { return (INVALID_ARGUMENT, 0) };
     let access = if exec { Access::ReadExecute } else { Access::Read };
+    // Code from a file, such as a library, is not new. Pages that the program lent out itself are.
+    if exec && !object.is_lent_by_toren() {
+        p.about_to_make_code("lent");
+    }
     new_pages(p.space().map_lent(addr, &object, part, access, p.page_limit()), pages)
 }
 
@@ -1256,7 +1258,7 @@ fn mem_protect([addr, len, access, code, rest @ ..]: [u64; 6]) -> (u64, u64) {
         if let Err(e) = may_make_code(&p, code) {
             return (e, 0);
         }
-        p.about_to_make_code();
+        p.about_to_make_code("protected");
     }
     // Pages that it shares with others need new ones when it may write there.
     let need = crate::mm::given_back::Need::AtMost(pages);

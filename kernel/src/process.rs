@@ -444,9 +444,9 @@ impl Process {
     }
 
     /// Called before the process gets pages of code that it wrote itself. From then on its threads share no core with others.
-    pub fn about_to_make_code(&self) {
+    pub fn about_to_make_code(&self, how: &str) {
         if self.locked_in() && !self.makes_code.swap(true, Ordering::AcqRel) {
-            crate::syslog::kernel(format_args!("guard: {} {} makes code\n", self.id, self.name));
+            crate::syslog::kernel(format_args!("guard: {} {} makes code ({how})\n", self.id, self.name));
             crate::sched::guard_process(self.id);
         }
     }
