@@ -296,7 +296,7 @@ impl FileService {
         offset: u64,
         len: usize,
         lent: &OwnedHandle,
-    ) -> Option<Result<u64, HostError>> {
+    ) -> Option<Result<(u64, usize), HostError>> {
         const REQUEST: usize = 20;
         let mut bytes = [0; HEADER_SIZE + REQUEST];
         let size = protocol::encode(&mut bytes, TREE_WRITE_SHARED, REQUEST).ok()?;
@@ -310,8 +310,12 @@ impl FileService {
         self.0.call(&mut message, Deadline::Never).ok()?;
         let reply = protocol::decode(message.bytes()).ok()?;
         let end = reply.payload.first_chunk();
-        match (reply.op, end) {
-            (TREE_WRITE_SHARED, Some(end)) => Some(Ok(u64::from_le_bytes(*end))),
+        let written = reply.payload.get(8..).and_then(<[u8]>::first_chunk);
+        match (reply.op, end.zip(written)) {
+            (TREE_WRITE_SHARED, Some((end, written))) => {
+                let written = (u32::from_le_bytes(*written) as usize).min(len);
+                Some(Ok((u64::from_le_bytes(*end), written)))
+            }
             // It has understood, and could not do it.
             (FAILURE, _) if reply.payload != ERR_MALFORMED.to_le_bytes() => {
                 Some(Err(HostError::Io))
@@ -466,7 +470,7 @@ impl Service for FileService {
         file: Node,
         offset: u64,
         data: &[u8],
-    ) -> Option<Result<u64, HostError>> {
+    ) -> Option<Result<(u64, usize), HostError>> {
         let lent = Self::lend(data);
         let written = lent.and_then(|lent| self.write_lent(file, offset, data.len(), &lent));
         if written.is_none() {

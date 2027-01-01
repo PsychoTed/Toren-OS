@@ -396,6 +396,13 @@ fn files_for_the_disk() {
     }
 }
 
+/// The disk gets full on Toren (`tests/linux_programs.py`).
+#[test]
+fn many_large_writes() {
+    let ours = compare(compile("full", Linked::Static), &[], b"");
+    assert_eq!(ours.status, Some(0));
+}
+
 /// What it does on a terminal is compared on Toren (`tests/linux_programs.py`).
 #[test]
 fn no_terminal() {
@@ -1152,6 +1159,10 @@ fn distribution_programs() {
         "stat -c '%A %h' /proc/$$/task; stat -c %A /proc/$$/task/$$; ls /proc/$$/task | sed s/$$/me/; ls -d /proc/$$/task/$$/{comm,stat,status} | sed s/$$/me/g; cat /proc/$$/task/$$/comm; ls /proc/$$/task/1 2>&1 | sed s/$$/me/; ls /proc/sys/fs/inotify | grep max_user",
         "ls -d /proc/net/{dev,route} /proc/$$/net/dev | sed s/$$/me/; readlink /proc/net; head -n 2 /proc/net/dev; grep -c '^ *lo:' /proc/net/dev; head -n 1 /proc/net/route; head -n 1 /proc/net/route | wc -c",
         "ls -d /proc/{version,uptime}; grep -c '^MemTotal: .* kB$' /proc/meminfo; free | wc -l; uptime | grep -c load; cat /proc/sys/kernel/ostype; echo x > /proc/version; echo $?; mkdir /proc/new; echo $?; ln /proc/version here; echo $?; cat /proc/99999999/stat; exec -a other sleep 100 & until grep -q '^other' /proc/$!/cmdline; do :; done; tr '\\0' ' ' < /proc/$!/cmdline; kill $!",
+        // A program that writes over its arguments (DOS-308), as it sees it itself and as another one does.
+        r#"env -i PATH=/usr/bin perl -e 'sub own { open my $f, "<", "/proc/self/cmdline"; local $/; my $t = <$f>; $t =~ s/\0+$/|/; $t =~ s/\0/,/g; print "$t\n" } $| = 1; own; $0 = "short"; own; system("tr -s \"\\0\" . < /proc/$$/cmdline; echo; cat /proc/$$/comm"); $0 = "a title " . "x" x 30; own' one two"#,
+        // A title that is longer than the arguments goes on over the environment.
+        r#"echo '$0 = "a longer title"; print `cat /proc/$$/cmdline | tr "\\0" .`; open my $f, "<", "/proc/self/cmdline"; print length(<$f>)' | env -i PATH=/usr/bin perl -"#,
         "perl -e 'my $pid = fork; if (!$pid) { exit 7 } waitpid $pid, 0; print $? >> 8, \"\\n\"; open my $f, \"<\", \"poem\"; print scalar(<$f>); print -s \"poem\", \"\\n\"'",
     ] {
         let script = format!("PATH=/usr/bin; {script}");

@@ -96,7 +96,8 @@ impl Job {
             Ask::Write(file, at) => Answer::File(file.write(*at, data)),
             Ask::WriteShared(file, at, len, memory) => {
                 match file.service.write_lent(file.node, *at, *len, memory) {
-                    Some(Ok(_)) => Answer::File(Ok(*len)),
+                    // Of bytes that did not all fit there can be fewer.
+                    Some(Ok((_, written @ 1..))) => Answer::File(Ok(written)),
                     // Then messages tell how much there was room for.
                     _ => Answer::Nothing,
                 }

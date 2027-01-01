@@ -655,6 +655,9 @@ pub fn run() -> ! {
         }
     }
     resources("after_selftest");
+    // The processes that were measured last: a thread that has left the list can still be giving back its process and that one's memory, on
+    // another core (DOS-173). What has leaked does not go away here.
+    crate::sched::wait_threads(before.threads, 3000);
     let after = usage();
     // Läckor: allt självtestet allokerat ska vara frigjort. Slab-sidor som
     // sparas som reserv räknas inte (de är lediga, inte läckta).

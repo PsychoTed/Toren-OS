@@ -14,9 +14,10 @@
 
 use super::{MapFlags, PAGE_SIZE, SLOT_HEAP, align_up, frame, slot_base};
 use crate::arch;
-use crate::sync::Mutex;
+use crate::sync::{MAX_CPUS, Mutex};
 use core::alloc::{GlobalAlloc, Layout};
 use core::ptr::NonNull;
+use core::sync::atomic::{AtomicPtr, AtomicUsize, Ordering::Relaxed};
 use linked_list_allocator::Heap;
 
 const INITIAL_SIZE: u64 = 1024 * 1024;
@@ -115,8 +116,45 @@ pub fn fail_next_alloc(size: usize, cpu: Option<usize>) {
     FAIL_SIZE.store(size as u64, Ordering::SeqCst);
 }
 
+/// Out of memory at each step of a call (self-tests): the allocations and pages that one thread takes, counted, of which one fails.
+/// Whose they are is told by the stack, which needs no lock.
+#[cfg(feature = "selftest")]
+pub mod step_fault {
+    use core::sync::atomic::{AtomicU64, Ordering::SeqCst};
+
+    static STACK: AtomicU64 = AtomicU64::new(u64::MAX);
+    static LEFT: AtomicU64 = AtomicU64::new(0);
+
+    fn stack() -> u64 {
+        let here = 0u8;
+        super::super::stack::slot_of(core::ptr::from_ref(&here) as u64)
+    }
+
+    /// The calling thread's allocation number `step` from now, counted from 0, fails.
+    pub fn arm(step: u64) {
+        LEFT.store(step + 1, SeqCst);
+        STACK.store(stack(), SeqCst);
+    }
+
+    /// Off again. Whether one failed.
+    pub fn disarm() -> bool {
+        STACK.store(u64::MAX, SeqCst);
+        LEFT.swap(0, SeqCst) == 0
+    }
+
+    pub fn fails() -> bool {
+        STACK.load(SeqCst) != u64::MAX
+            && STACK.load(SeqCst) == stack()
+            && LEFT.try_update(SeqCst, SeqCst, |left| left.checked_sub(1)) == Ok(1)
+    }
+}
+
 fn inject_alloc_fault(size: usize) -> bool {
     use core::sync::atomic::Ordering;
+    #[cfg(feature = "selftest")]
+    if step_fault::fails() {
+        return true;
+    }
     let want = FAIL_SIZE.load(Ordering::Relaxed);
     if want == 0 || want != size as u64 {
         return false;
@@ -177,8 +215,62 @@ unsafe impl GlobalAlloc for KernelHeap {
     }
 }
 
+/// Memory for one allocation that must not fail, already taken: see `for_next_alloc`. One place for each CPU, with the block's layout.
+struct Ready {
+    block: AtomicPtr<u8>,
+    size: AtomicUsize,
+    align: AtomicUsize,
+}
+static READY: [Ready; MAX_CPUS] = [const { Ready { block: AtomicPtr::new(core::ptr::null_mut()), size: AtomicUsize::new(0), align: AtomicUsize::new(0) } }; MAX_CPUS];
+/// How many of them hold a block. Nearly always 0, which is all that an ordinary allocation looks at.
+static READY_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+/// Run `f`, whose first allocation with `layout` gets `block`. For what the standard library allocates without a way to say
+/// that it failed (`try_arc`).
+///
+/// # Safety
+/// `block` was allocated with `layout`, and nothing else has it.
+pub unsafe fn for_next_alloc<R>(block: NonNull<u8>, layout: Layout, f: impl FnOnce() -> R) -> R {
+    // Nothing else runs on this CPU meanwhile, so nobody else can take the block.
+    crate::sync::without_interrupts(|| {
+        let ready = &READY[arch::cpu_index()];
+        ready.size.store(layout.size(), Relaxed);
+        ready.align.store(layout.align(), Relaxed);
+        ready.block.store(block.as_ptr(), Relaxed);
+        READY_COUNT.fetch_add(1, Relaxed);
+        let result = f();
+        let left = ready.block.swap(core::ptr::null_mut(), Relaxed);
+        if !left.is_null() {
+            READY_COUNT.fetch_sub(1, Relaxed);
+            // SAFETY: it is the caller's block, which `f` did not take.
+            unsafe { HEAP.dealloc_inner(left, layout) };
+        }
+        result
+    })
+}
+
+fn take_ready(layout: Layout) -> Option<*mut u8> {
+    // The count is this CPU's own when it matters: `for_next_alloc` raised it here, with interrupts off.
+    if READY_COUNT.load(Relaxed) == 0 || arch::interrupts_enabled() {
+        return None;
+    }
+    let ready = &READY[arch::cpu_index()];
+    if ready.size.load(Relaxed) != layout.size() || ready.align.load(Relaxed) != layout.align() {
+        return None;
+    }
+    let block = ready.block.swap(core::ptr::null_mut(), Relaxed);
+    if block.is_null() {
+        return None;
+    }
+    READY_COUNT.fetch_sub(1, Relaxed);
+    Some(block)
+}
+
 impl KernelHeap {
     unsafe fn alloc_inner(&self, layout: Layout) -> *mut u8 {
+        if let Some(block) = take_ready(layout) {
+            return block;
+        }
         if inject_alloc_fault(layout.size()) {
             return core::ptr::null_mut();
         }

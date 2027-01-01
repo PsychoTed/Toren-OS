@@ -595,9 +595,10 @@ static NVS_SNAPSHOT: Mutex<Option<(TryArc<MemObject>, usize)>> = Mutex::new(None
 
 /// Largest NVS snapshot. A range past it is left out, with a line on the console: the server
 /// then guesses its reads, and devices described there look absent. Real laptops have over
-/// 4 MiB in one range (4,468,736 bytes on an Asus GL553VE, issue #718). The copy is freed when
+/// 4 MiB in one range (4,468,736 bytes on an Asus GL553VE, issue #718), and a desktop has 23 MiB
+/// (Ryzen 7 3700X, issue #1179). The copy is freed when
 /// `acpi-server` exits; its arena (`NVS_MAX` there) must hold this much plus the header page.
-pub const NVS_SNAPSHOT_MAX: usize = 16 << 20;
+pub const NVS_SNAPSHOT_MAX: usize = 64 << 20;
 /// Ranges described in the header page (16 bytes each after an 8-byte header).
 const NVS_MAX_RANGES: usize = 255;
 /// Limine memory-map type for ACPI NVS.

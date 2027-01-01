@@ -178,6 +178,7 @@ patch and rerun the Intel and AMD guest tests when updating this dependency.
 | `src/vmx/vcpu.rs`, `src/svm/vcpu.rs`, `src/types.rs`, `src/pending_event.rs` | Guest addresses wrap instead of overflowing, an instruction has at most 15 bytes, running out of memory is an error, and so is an exit or access that cannot be handled (DOS-245). |
 | `src/pending_event.rs` | An exception goes before the interrupts that wait, so a blocked one cannot make the queue grow (DOS-253). |
 | `src/lib.rs`, `src/vmx/vcpu.rs`, `src/svm/vcpu.rs`, `src/svm/vmcb.rs` | #DB and #AC in the guest always leave it, since their delivery can keep the CPU busy for ever (DOS-256). |
+| `src/host.rs`, `src/cpuid.rs`, `src/vmx/vcpu.rs`, `src/svm/vcpu.rs` | Tell the guest on AMD whether `VERW` clears the buffers and whether the CPU is safe from TSA (DOS-325). |
 | `src/runtime.rs`, `src/vmx/vcpu.rs`, `src/svm/vcpu.rs` | `fault_context`: where the guest was when it reached outside its memory (DOS-259). |
 | `src/svm/vcpu.rs` | Keep the interrupt shadow in QEMU without KVM, whose VMRUN forgets it (DOS-309). |
 | `src/svm/vcpu.rs` | In QEMU without KVM, interrupts go to the guest as virtual ones, for one that VMRUN is given can come twice (DOS-330). |

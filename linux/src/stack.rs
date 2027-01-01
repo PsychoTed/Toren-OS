@@ -4,6 +4,7 @@
 //! auxiliary vector (System V ABI for x86-64, "Process Initialization").
 
 use alloc::vec::Vec;
+use core::ops::Range;
 
 /// The stack's first bytes, to be written so that they end at the top of the stack.
 #[derive(Debug, Eq, PartialEq)]
@@ -11,6 +12,8 @@ pub struct InitialStack {
     pub bytes: Vec<u8>,
     /// `rsp` at the entry point: the address of the first byte.
     pub pointer: u64,
+    /// Where the arguments are, each with a zero after it.
+    pub arguments: Range<u64>,
 }
 
 /// Auxiliary vector entries whose value is the address of data on the stack.
@@ -46,6 +49,8 @@ pub fn build(
             return None;
         }
     }
+    // What follows the last argument begins where that one's zero ends.
+    let arguments_len = *strings.get(args.len())?;
     let random_at = data.len() as u64;
     data.extend_from_slice(&random);
     data.resize(data.len().checked_next_multiple_of(16)?, 0);
@@ -83,6 +88,7 @@ pub fn build(
     (len <= limit).then_some(InitialStack {
         bytes,
         pointer: top.checked_sub(len)?,
+        arguments: data_start..data_start.checked_add(arguments_len)?,
     })
 }
 

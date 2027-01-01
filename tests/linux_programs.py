@@ -58,6 +58,8 @@ RUNS = [
     ("linux-threads", ["first-ends"], 30, ""),
     ("linux-threads", ["exit"], 30, ""),
     ("linux-threads", ["main-returns"], 30, ""),
+    # The last one: the disk has no room for a while (DOS-357).
+    ("linux-full", [], 120, ""),
 ]
 # What the shell says of the same files.
 SHELL = ("cat /linux/box/twin", b"first\nsecond\nthird, after the move\n")
