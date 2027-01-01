@@ -248,6 +248,10 @@ pub trait HomeAccess: Send + Sync {
     fn writable(&self) -> bool;
     fn list(&self, folder: &[u8]) -> Result<Vec<HomeEntry>, FileError>;
     fn make_folder(&self, path: &[u8]) -> Result<(), FileError>;
+    /// An empty file. A backend without it makes none.
+    fn make_file(&self, _path: &[u8]) -> Result<(), FileError> {
+        Err(FileError::Denied)
+    }
     fn remove(&self, path: &[u8]) -> Result<(), FileError>;
     fn rename(&self, from: &[u8], to: &[u8]) -> Result<(), FileError>;
     fn copy(&self, from: &[u8], to: &[u8], offset: u64) -> Result<(u64, u64), FileError>;
@@ -331,6 +335,11 @@ impl Home {
 
     pub fn make_folder(&self, path: &[u8]) -> Result<(), FileError> {
         self.access.make_folder(path)
+    }
+
+    /// Make an empty file. Never replaces anything.
+    pub fn make_file(&self, path: &[u8]) -> Result<(), FileError> {
+        self.access.make_file(path)
     }
 
     /// Remove a file, a link or an empty folder, for good.
@@ -445,6 +454,9 @@ pub struct WantedPick {
     pub start: bool,
     /// As `in_app`, but the user chooses the app ([`Task::OpenWith`](super::Task::OpenWith)).
     pub choose: bool,
+    /// Another window of the file manager, at the folder `name`
+    /// ([`Task::ShowFolder`](super::Task::ShowFolder)); nothing else is set then.
+    pub show: bool,
     /// The list of what every app may do ([`Task::ShowRights`](super::Task::ShowRights)); nothing else is set then.
     pub rights: bool,
     /// Read-write instead of read only. Always set for a save.
@@ -465,6 +477,7 @@ impl WantedPick {
         in_app: false,
         start: false,
         choose: false,
+        show: false,
         rights: false,
         write: false,
         name: String::new(),

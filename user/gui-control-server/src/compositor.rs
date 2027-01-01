@@ -99,8 +99,15 @@ impl Client {
         if self.session.initial_size_open() {
             self.session.set_size(width, height);
             self.session.set_scale(crate::scale::percent());
-            self.resize = Resize::new(width, height);
+            self.resize = Resize::new(width, height).in_state(self.geometry().state);
         }
+    }
+
+    /// Before the first `Configure`: the window is the desktop itself.
+    #[cfg_attr(test, allow(dead_code))]
+    pub fn set_desk(&mut self) {
+        self.session.set_state(WindowState::Desktop);
+        self.resize.active.state = WindowState::Desktop;
     }
 
     pub fn key(&mut self, code: u16, pressed: bool) {
@@ -877,9 +884,10 @@ impl<T> Compositor<T> {
             // answer to a user action the app received. The compositor may
             // still not change the window (a fixed size, a pending resize).
             Request::RequestState(state)
-                if state == WindowState::Normal
-                    || (state != WindowState::Tiled
-                        && client.answers_input(now, USER_ACTION_NS)) =>
+                if client.geometry().state != WindowState::Desktop
+                    && (state == WindowState::Normal
+                        || (state != WindowState::Tiled
+                            && client.answers_input(now, USER_ACTION_NS))) =>
             {
                 reply.wish = Some(Wish::State(state));
                 client.session.response(CompositorEvent::StateRequested)
@@ -1087,7 +1095,7 @@ impl<T> Compositor<T> {
                 // and the buffer geometry both take the app's size.
                 client.session.set_size(width, height);
                 client.session.set_scale(crate::scale::percent());
-                client.resize = Resize::new(width, height);
+                client.resize = Resize::new(width, height).in_state(client.geometry().state);
             }
         }
         client.close.delivered(reply.message.event);

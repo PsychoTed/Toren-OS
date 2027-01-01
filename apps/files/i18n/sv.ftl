@@ -9,6 +9,9 @@ refresh = Uppdatera
 menu = Meny
 
 new-folder = Ny mapp
+new-document = Nytt textdokument
+open = Öppna
+show-in-files = Visa i Filer
 open-with = Öppna med…
 start-file = Starta inlåst…
 start-windows = Starta…
@@ -31,6 +34,7 @@ keys-new-folder = Ctrl+Skift+N
 
 places = Platser
 place-home = Hem
+place-desktop = Skrivbord
 place-documents = Dokument
 place-pictures = Bilder
 place-downloads = Hämtat
@@ -61,6 +65,7 @@ size-gb = { $n } GB
 items = { $n } objekt
 empty = Mappen är tom.
 new-folder-name = Den nya mappens namn: { $name }|
+new-document-name = Det nya textdokumentets namn: { $name }|
 rename-to = Nytt namn: { $name }|
 remove-file = Ta bort ”{ $name }” för gott?
 remove-folder = Ta bort ”{ $name }” och allt i den för gott?
@@ -153,3 +158,7 @@ apps-unlock = Öppna appdata…
 apps-open = Upplåst i { $n } min till. Ändringar här kan få en app att sluta fungera.
 apps-copy-first = Kopiera ”{ $name }” till en egen mapp först, och öppna den där.
 apps-empty = Ingen app har sparat något än.
+
+# The desktop itself, which Files draws (ADR-0081).
+desktop-contents = Skrivbordet
+more-entries = { $n } till…

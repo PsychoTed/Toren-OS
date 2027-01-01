@@ -96,18 +96,25 @@ struct Showing {
     texts: Texts,
     /// The Files that it is for ([`AppIdentity::instance`]), once that has started.
     files: Option<u64>,
+    /// What Files shows first then: [`DOWNLOADS`], or [`HOME`] when Files itself asked.
+    place: &'static str,
 }
 
-/// What Files shows first then. What follows it is the name of a folder there.
+/// Places of Files. What follows one is a folder there.
 pub const DOWNLOADS: &str = "downloads";
+const HOME: &str = "home";
 
-/// [`DOWNLOADS`] with the folder there, as Files is told it. `None` if there is no folder, or it does not fit.
-fn folder_place<'a>(folder: &str, buf: &'a mut [u8; MAX_PICK_NAME_BYTES]) -> Option<&'a str> {
+/// `place` with the folder there, as Files is told it. `None` if there is no folder, or it does not fit.
+fn folder_place<'a>(
+    place: &str,
+    folder: &str,
+    buf: &'a mut [u8; MAX_PICK_NAME_BYTES],
+) -> Option<&'a str> {
     if folder.is_empty() {
         return None;
     }
     let mut len = 0;
-    for part in [DOWNLOADS, ":", folder] {
+    for part in [place, ":", folder] {
         let end = len + part.len();
         buf.get_mut(len..end)?.copy_from_slice(part.as_bytes());
         len = end;
@@ -493,7 +500,11 @@ impl Picker {
         let allowed = match request.kind {
             // An installed app has its own folder already.
             PickKind::AppData => app.is_some_and(|app| !app.is_installed()),
-            PickKind::ShowFolder => app.is_some_and(|app| app.is_installed()),
+            // An installed app has one folder to show, by its name. Files may show any in the home.
+            PickKind::ShowFolder => {
+                let one = !self.staged.get().name.contains('/');
+                grants & GRANT_HOME != 0 || (one && app.is_some_and(|app| app.is_installed()))
+            }
             PickKind::ShowRights => app.is_some_and(AppIdentity::is_settings),
             PickKind::Home
             | PickKind::System
@@ -552,6 +563,13 @@ impl Picker {
     /// Whether Files has to start, to show a folder.
     pub fn wants_files(&self) -> bool {
         matches!(self.showing, Some(Showing { files: None, .. }))
+    }
+
+    /// The place that Files starts at then, if the folder is not to be found.
+    pub fn showing_place(&self) -> &'static str {
+        self.showing
+            .as_ref()
+            .map_or(DOWNLOADS, |showing| showing.place)
     }
 
     /// Files started for the folder, or could not.
@@ -662,7 +680,15 @@ impl Picker {
         }
         if request.kind == PickKind::ShowFolder {
             let texts = core::mem::replace(&mut self.staged, Texts::NONE);
-            self.showing = Some(Showing { texts, files: None });
+            let place = match app.grants & GRANT_HOME {
+                0 => DOWNLOADS,
+                _ => HOME,
+            };
+            self.showing = Some(Showing {
+                texts,
+                files: None,
+                place,
+            });
             return None;
         }
         let index = self.add(client, app, request)?;
@@ -689,10 +715,12 @@ impl Picker {
             // The compositor's word for the place, whatever the app sent.
             let is_for = |showing: &mut Showing| showing.files == Some(app.instance);
             let shown = self.showing.take_if(is_for);
-            let name = shown.as_ref().map_or("", |shown| shown.texts.get().name);
+            let (place, name) = shown
+                .as_ref()
+                .map_or(("", ""), |shown| (shown.place, shown.texts.get().name));
             let mut long = [0; MAX_PICK_NAME_BYTES];
             let place = PickTexts {
-                name: folder_place(name, &mut long).unwrap_or(app.place),
+                name: folder_place(place, name, &mut long).unwrap_or(app.place),
                 ..PickTexts::NONE
             };
             self.texts[index] = Texts::NONE;
@@ -1287,8 +1315,26 @@ mod tests {
         };
         let long = "x".repeat(MAX_PICK_NAME_BYTES);
         let no = Err(Rejection::NotAllowed);
-        assert_eq!(picker.admit(1, Some(files), true, &show), no);
+        assert_eq!(picker.admit(1, Some(EDITOR), true, &show), no);
+        assert_eq!(picker.admit(1, Some(files), false, &show), no);
         assert_eq!(picker.admit(1, Some(app), false, &show), no);
+        // An installed app names a folder in Downloads; only Files has paths.
+        picker.stage_texts(&PickTexts {
+            name: "Firefox/../Documents",
+            ..PickTexts::NONE
+        });
+        assert_eq!(picker.admit(1, Some(app), true, &show), no);
+        picker.stage_texts(&PickTexts {
+            name: "Desktop/Letters",
+            ..PickTexts::NONE
+        });
+        assert!(picker.admit(1, Some(files), true, &show).is_ok());
+        picker.start(1, files, show);
+        assert_eq!(picker.showing_place(), "home");
+        picker.files_started(Some(files.instance));
+        let serial = picker.start(2, files, PickRequest::home()).unwrap();
+        assert_eq!(picker.texts(serial).unwrap().name, "home:Desktop/Letters");
+        picker.end(serial);
         for (name, place) in [("Firefox", "downloads:Firefox"), (&long, DOWNLOADS)] {
             assert!(picker.admit(1, Some(app), true, &show).is_ok());
             picker.stage_texts(&PickTexts {

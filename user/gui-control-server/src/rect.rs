@@ -16,9 +16,29 @@ impl Rect {
     }
 }
 
+/// A premultiplied colour that covers `cover` of 255 parts, over `below`.
+#[cfg_attr(test, allow(dead_code))]
+pub fn over(colour: [u8; 3], cover: u8, below: [u8; 3]) -> [u8; 3] {
+    let left = 255 - u16::from(cover);
+    core::array::from_fn(|channel| {
+        let through = (u16::from(below[channel]) * left + 127) / 255;
+        // Whoever drew it may have got it wrong.
+        colour[channel].saturating_add(through as u8)
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_premultiplied_colour_lies_over_another() {
+        assert_eq!(over([1, 2, 3], 255, [200; 3]), [1, 2, 3]);
+        assert_eq!(over([0; 3], 0, [200, 0, 255]), [200, 0, 255]);
+        assert_eq!(over([100; 3], 128, [200, 0, 255]), [200, 100, 227]);
+        // Brighter than what it covers: wrong, but it does not wrap.
+        assert_eq!(over([255; 3], 0, [200; 3]), [255; 3]);
+    }
 
     #[test]
     fn clips_overlap_and_skips_empty_edges() {

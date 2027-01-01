@@ -256,6 +256,7 @@ pub struct Region<M> {
     pub(crate) selected: bool,
     pub(crate) disabled: bool,
     pub(crate) on_press: Option<M>,
+    pub(crate) on_activate: Option<M>,
     pub(crate) on_secondary: Option<M>,
 }
 
@@ -271,6 +272,7 @@ pub fn region<M>(id: u32, x: f32, y: f32, width: f32, height: f32, name: Text) -
         selected: false,
         disabled: false,
         on_press: None,
+        on_activate: None,
         on_secondary: None,
     }
 }
@@ -302,6 +304,13 @@ impl<M> Region<M> {
     /// and Space go to [`App::key`](super::App::key).
     pub fn on_press(mut self, message: M) -> Self {
         self.on_press = Some(message);
+        self
+    }
+
+    /// Sent by a double click, after the messages of its clicks, and by Enter while the region has focus:
+    /// for something that a click only selects, such as a file.
+    pub fn on_activate(mut self, message: M) -> Self {
+        self.on_activate = Some(message);
         self
     }
 

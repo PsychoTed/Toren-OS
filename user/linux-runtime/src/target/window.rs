@@ -495,7 +495,7 @@ impl ToplevelWindow {
         match self.state {
             WindowState::Maximized => states = states | States::MAXIMIZED,
             WindowState::Fullscreen => states = states | States::FULLSCREEN,
-            WindowState::Normal | WindowState::Tiled => {}
+            WindowState::Normal | WindowState::Tiled | WindowState::Desktop => {}
         }
         Told {
             size: (
