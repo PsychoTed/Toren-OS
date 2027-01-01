@@ -865,17 +865,14 @@ pub fn attach(pages: u64, service: &Arc<Process>) -> Result<(), ()> {
     if let (Some(last), rest @ 1..) = (disk.last_mut(), pages % 64) {
         *last = u64::MAX << rest;
     }
-    let mut key = [0; 32];
-    if crate::entropy::fill(&mut key) != crate::entropy::Quality::Hardware {
-        // Nobody could rely on a key that was made from little.
-        return Err(());
-    }
+    let mut key = crate::entropy::key().ok_or(())?;
     {
         let mut store = STORE.lock();
         if store.cipher.is_some() {
             return Err(());
         }
-        store.cipher = Some(ChaCha20Poly1305::new(&key.into()));
+        store.cipher = Some(ChaCha20Poly1305::new((&key).into()));
+        crate::entropy::wipe(&mut key);
         (store.disk, store.slots, store.leaving) = (disk, pages as usize, (0, leaving));
     }
     let id = sched::spawn("stow", stow).map_err(|_| ())?;
