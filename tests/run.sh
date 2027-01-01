@@ -657,11 +657,13 @@ update_check() {
 update_file_case() {
     local name=$1 cpu=$2 smp=$3 dir="$OUT/$1" start=$SECONDS verdict=OK
     rm -rf "$dir" && mkdir -p "$dir"
-    timeout $((5 * TIMEOUT)) python3 -I tests/update_file.py "$dir" "$TEST_UPDATER" "$NEXT_UPDATER" "$NEXT_CHECK" "$TEST_SHELL" "$TEST_FILES" "$SIGN_UPDATE" \
+    # What its server answers is its own: `usb-net` changes the other answer, and can run at the same time.
+    TOREN_TEST_NOTICE="$dir/answer" TOREN_TEST_UPDATE="$dir/update" \
+        timeout $((5 * TIMEOUT)) python3 -I tests/update_file.py "$dir" "$TEST_UPDATER" "$NEXT_UPDATER" "$NEXT_CHECK" "$TEST_SHELL" "$TEST_FILES" "$SIGN_UPDATE" \
         "$UPDATE_KEYS"/{test,other}.key "$NOTICES/secret" \
         qemu-system-x86_64 -M q35,i8042=off -cpu "$cpu" -m 512M -smp "$smp" -bios "$OVMF" -no-reboot -display none \
         > "$OUT/$name.log" 2>&1 || verdict="FAIL (the end of $OUT/$name.log says where)"
-    rm -f "$dir"/*.raw "$dir"/*.img
+    rm -f "$dir"/*.raw "$dir"/*.img "$dir/update"
     echo "33 33" > "$OUT/$name.rc"
     echo "$name|$verdict|$((SECONDS - start))" > "$OUT/$name.result"
 }
