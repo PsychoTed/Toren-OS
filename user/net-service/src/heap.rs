@@ -17,8 +17,8 @@ const SIZE: u64 = 256 * 1024;
 /// More is mapped when it is needed, that much at a time, and kept.
 const STEP: u64 = 1024 * 1024;
 /// 256 TCP connections with 160 KiB each are 40 MiB (`crate::tcp`), and 256 ends of those of programs to themselves with
-/// 32 KiB each 8 MiB (`crate::loopback`). All of it is less than the 64 MiB that this program may have.
-const MAX: u64 = SIZE + 52 * STEP;
+/// 32 KiB each 8 MiB (`crate::loopback`). Eight UDP sockets with more room are 4 MiB (`crate::udp`). All of it is less than the 64 MiB that this program may have.
+const MAX: u64 = SIZE + 57 * STEP;
 
 struct Locked {
     busy: AtomicBool,

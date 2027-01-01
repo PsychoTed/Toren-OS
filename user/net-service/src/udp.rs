@@ -4,6 +4,7 @@
 //! to the programs.
 
 use crate::net_link::FRAME_MAX;
+use crate::places::free_place;
 use crate::protocol::{
     CAN_READ, CAN_WRITE, CONNECTED, ENDED, ERR_BUSY, ERR_NOT_CONNECTED, ERR_OFFLINE, ERR_TOO_LONG,
     ERR_WAIT, SocketState,
@@ -15,9 +16,14 @@ use smoltcp::socket::udp::{PacketBuffer, PacketMetadata, Socket};
 use smoltcp::storage;
 use smoltcp::wire::{IpAddress, IpEndpoint, Ipv4Address};
 
-/// Datagrams that came and wait for the program. More are lost, as UDP allows.
-const RECEIVE_BYTES: usize = 64 * 1024;
-const RECEIVE_COUNT: usize = 128;
+/// Datagrams that came and wait for the program, in bytes and in number. More are lost, as UDP allows.
+const ROOM: (usize, usize) = (64 * 1024, 128);
+/// For a socket that this was not enough for. A film over HTTP/3 comes through one socket: at 40 Mbit/s the first fills in 13 ms,
+/// and a browser that draws does not always read that often. This takes 100 ms (DOS-364).
+const MORE_ROOM: (usize, usize) = (512 * 1024, 1024);
+/// So many sockets have that at the same time, and so many of one program.
+const LARGE: usize = 8;
+const LARGE_OF_ONE: usize = 4;
 const SEND_BYTES: usize = 16 * 1024;
 const SEND_COUNT: usize = 32;
 /// Whom a socket has sent to last, and may hear.
@@ -28,6 +34,7 @@ const STUCK_NS: u64 = 3_000_000_000;
 const HEADERS: usize = 28;
 
 pub type Peer = (Ipv4Address, u16);
+type Received = storage::PacketBuffer<'static, Peer>;
 
 struct Datagrams {
     /// `None` once the network is gone.
@@ -38,7 +45,9 @@ struct Datagrams {
     remote: Peer,
     /// The latest last.
     peers: Vec<Peer>,
-    received: storage::PacketBuffer<'static, Peer>,
+    received: Received,
+    /// It has [`MORE_ROOM`].
+    is_large: bool,
     /// Since when nothing of so many bytes went out.
     stuck: Option<(u64, usize)>,
     could_send: bool,
@@ -51,11 +60,27 @@ struct Datagrams {
 
 impl Datagrams {
     /// For the owner. Without room it is lost.
-    fn take(&mut self, from: Peer, data: &[u8]) {
+    fn take(&mut self, from: Peer, data: &[u8], may_grow: bool) {
+        if may_grow && !self.is_large && !has_room(&self.received, data.len()) {
+            self.grow();
+        }
         if let Ok(room) = self.received.enqueue(data.len(), from) {
             room.copy_from_slice(data);
             self.note([true, false]);
         }
+    }
+
+    /// Without memory it stays as it is.
+    fn grow(&mut self) {
+        let Some(mut larger) = received(MORE_ROOM) else {
+            return;
+        };
+        while let Ok((from, data)) = self.received.dequeue() {
+            if let Ok(room) = larger.enqueue(data.len(), from) {
+                room.copy_from_slice(data);
+            }
+        }
+        (self.received, self.is_large) = (larger, true);
     }
 
     /// There is something new to receive, or room to send.
@@ -77,6 +102,17 @@ fn filled<T: Clone>(value: T, count: usize) -> Option<Vec<T>> {
     Some(storage)
 }
 
+fn received((bytes, count): (usize, usize)) -> Option<Received> {
+    let datagrams = filled(storage::PacketMetadata::EMPTY, count)?;
+    Some(storage::PacketBuffer::new(datagrams, filled(0, bytes)?))
+}
+
+/// Whether a datagram of that length surely fits, wherever the free room begins.
+fn has_room(received: &Received, length: usize) -> bool {
+    let free = received.payload_capacity() - received.payload_bytes_count();
+    !received.is_full() && free >= 2 * length
+}
+
 /// smoltcp's side. What comes is taken out of it after every frame, so it needs room for one.
 fn socket(port: u16) -> Option<Socket<'static>> {
     let one = PacketBuffer::new(filled(PacketMetadata::EMPTY, 1)?, filled(0, FRAME_MAX)?);
@@ -96,7 +132,7 @@ fn can_send(socket: &Socket<'_>) -> bool {
 
 impl Sockets {
     pub fn new() -> Self {
-        Self((0..SOCKETS).map(|_| None).collect())
+        Self(Vec::with_capacity(SOCKETS))
     }
 
     /// Sockets in all, or of one owner.
@@ -122,7 +158,7 @@ impl Sockets {
     }
 
     pub fn owner(&self, id: usize) -> Option<u64> {
-        self.0[id].as_ref().map(|socket| socket.owner)
+        self.0.get(id)?.as_ref().map(|socket| socket.owner)
     }
 
     /// `port` is the local one, which must be free.
@@ -132,11 +168,8 @@ impl Sockets {
         owner: u64,
         port: u16,
     ) -> Result<usize, u32> {
-        let id = self.0.iter().position(Option::is_none).ok_or(ERR_BUSY)?;
-        let received = storage::PacketBuffer::new(
-            filled(storage::PacketMetadata::EMPTY, RECEIVE_COUNT).ok_or(ERR_BUSY)?,
-            filled(0, RECEIVE_BYTES).ok_or(ERR_BUSY)?,
-        );
+        let id = free_place(&mut self.0, SOCKETS).ok_or(ERR_BUSY)?;
+        let received = received(ROOM).ok_or(ERR_BUSY)?;
         let peers = filled((Ipv4Address::UNSPECIFIED, 0), PEERS).ok_or(ERR_BUSY)?;
         let socket = socket(port).ok_or(ERR_BUSY)?;
         self.0[id] = Some(Datagrams {
@@ -146,6 +179,7 @@ impl Sockets {
             remote: (Ipv4Address::UNSPECIFIED, 0),
             peers,
             received,
+            is_large: false,
             stuck: None,
             could_send: true,
             changed: false,
@@ -205,10 +239,21 @@ impl Sockets {
         }
     }
 
+    /// Whether one more socket, this one, can have [`MORE_ROOM`].
+    fn may_grow(&self, id: usize) -> bool {
+        let owner = self.owner(id);
+        let large = self.0.iter().flatten().filter(|own| own.is_large);
+        let (all, of_one) = large.fold((0, 0), |(all, of_one), own| {
+            (all + 1, of_one + usize::from(Some(own.owner) == owner))
+        });
+        all < LARGE && of_one < LARGE_OF_ONE
+    }
+
     /// A datagram for the owner that did not come from smoltcp's side.
     pub fn deliver(&mut self, id: usize, from: Peer, data: &[u8]) {
+        let may_grow = self.may_grow(id);
         if let Some(own) = &mut self.0[id] {
-            own.take(from, data);
+            own.take(from, data, may_grow);
         }
     }
 
@@ -285,7 +330,12 @@ impl Sockets {
 
     /// Takes in what came. To call after every frame and after the timers.
     pub fn check(&mut self, sockets: &mut SocketSet<'static>, after: After, now: u64) {
-        for slot in self.0.iter_mut() {
+        for id in 0..self.0.len() {
+            let handle = self.0[id].as_ref().and_then(|own| own.socket);
+            let has_news =
+                handle.is_some_and(|handle| sockets.get::<Socket<'_>>(handle).can_recv());
+            let may_grow = has_news && self.may_grow(id);
+            let slot = &mut self.0[id];
             let Some(own) = slot else { continue };
             let Some(handle) = own.socket else {
                 if own.goodbye {
@@ -300,7 +350,7 @@ impl Sockets {
                 if own.goodbye || !own.peers.contains(&from) {
                     continue;
                 }
-                own.take(from, data);
+                own.take(from, data, may_grow);
             }
             if after == After::Frame {
                 continue;
