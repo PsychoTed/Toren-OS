@@ -2101,12 +2101,12 @@ sys.exit(0 if ok else 1)
                 # DOS-267. How many work and rest, whether two share a core, and whether the CPU leaks between them.
                 local want
                 case "$name" in
-                    core-threads-barrier) want='working=4 resting=0 several=true how=Guard known=true leak=false' ;;
-                    core-threads-leak) want='working=4 resting=0 several=true how=Guard known=true leak=true' ;;
-                    core-threads-apart) want='working=4 resting=0 several=true how=Apart known=true leak=false' ;;
-                    core-threads-one*) want='working=2 resting=2 several=true how=One known=true leak=false' ;;
-                    core-threads-shared) want='working=4 resting=0 several=true how=Shared known=true leak=true' ;;
-                    core-threads-more) want='working=16 resting=0 several=true how=Guard known=true leak=false' ;;
+                    core-threads-barrier) want='working=4 resting=0 several=true how=Guard known=true leak=false many_cores=false' ;;
+                    core-threads-leak) want='working=4 resting=0 several=true how=Guard known=true leak=true many_cores=false' ;;
+                    core-threads-apart) want='working=4 resting=0 several=true how=Apart known=true leak=false many_cores=false' ;;
+                    core-threads-one*) want='working=2 resting=2 several=true how=One known=true leak=false many_cores=false' ;;
+                    core-threads-shared) want='working=4 resting=0 several=true how=Shared known=true leak=true many_cores=false' ;;
+                    core-threads-more) want='working=16 resting=0 several=true how=Guard known=true leak=false many_cores=true' ;;
                 esac
                 if [[ "$name" = core-threads-@(leak|barrier) ]] && ! grep -aqE '^TEST: user_protection guarded=.* entries=\([1-9][0-9]*, 0, 0\)' "$OUT/$name.log"; then
                     verdict="FAIL (no entries with the kernel protected)"

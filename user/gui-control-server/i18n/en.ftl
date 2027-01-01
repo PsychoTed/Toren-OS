@@ -75,7 +75,7 @@ trusted-unlock-gone = Files no longer asks. Start again from Files.
 trusted-unlock-failed = That did not work. Nothing is unlocked.
 # Somebody wants less protection (ADR-0028): what changes, one line each, and what allows it.
 trusted-protect-ask = Allow less protection?
-trusted-protect-threads-guard = Web pages and virtual machines never share a core
+trusted-protect-threads-guard = Virtual machines apart, web pages if cores allow
 trusted-protect-threads-one = Only one thread of each core is used
 trusted-protect-threads-apart = Two programs never share a core at the same time
 trusted-protect-threads-shared = Programs may share a core at the same time
