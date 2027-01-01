@@ -328,7 +328,8 @@ tried: real firmware, U-Boot, BIOS, loss of power.
 ## Consequences and accepted drawbacks
 
 - 576 MiB of a new disk goes to the system partitions instead of 256.
-- A converted disk keeps small slots. An image over about 109 MiB would not fit there, and the updater says so.
+- A converted disk keeps small slots. An image over about 109 MiB would not fit there, and the updater says so. The build makes such an image only when
+  the system has outgrown the small slots (since 2027-01-01; before, it stopped there for every disk).
 - Two menus follow each other at the start. The first one waits only when there is a choice.
 - One key press at the first start of a new version, until step 5.
 - A change to TFS takes two releases to reach all disks.

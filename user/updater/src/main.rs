@@ -207,9 +207,7 @@ mod target {
         let mut part = match slot::fits(&part, &update.image, slot::SPARE).map(|()| part) {
             Ok(part) if update.manifest.slot_blocks <= part.block_count() => part,
             Ok(_) => {
-                say!(
-                    "updater: the new system needs larger system partitions: nothing was written\n"
-                );
+                say!("updater: {}: nothing was written\n", slot::TOO_LARGE);
                 return REFUSED;
             }
             Err(why) => {
