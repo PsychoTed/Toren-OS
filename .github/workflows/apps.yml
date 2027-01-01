@@ -219,9 +219,15 @@ jobs:
           python3 user/check-elf.py apps/target/x86_64-unknown-none/release/powerbox
           stat -c 'powerbox: %s bytes' apps/target/x86_64-unknown-none/release/powerbox
 
+  # Two jobs, each with its own build: in one they needed 23 to 30 minutes, and were stopped at 30 on a slow computer.
   apps-qemu:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        # `apps`: every app's own check. `desktop`: what several programs do together, and the checks with an ISO of their own.
+        part: [apps, desktop]
     env:
       # Frame dumps in memory, as user/gui-checks.sh explains.
       TMPDIR: /dev/shm
@@ -232,13 +238,18 @@ jobs:
       - uses: ./.github/actions/qemu-build-setup
       # Every app with apps/check-<id>.py, in one ISO with every app's
       # test-trace feature (tools/app-ci.py; apps/README.md "CI").
-      - name: Run the apps in Toren
+      - name: Build the ISO
         run: |
           # The compositor's menu trace: Toren.launch walks the Apps menu by it (GUI-120).
           make iso USER_FEATURES=gui-control-server/test-menu-trace,packages/test-service,net-service/test-end,sound-service/test-end,disk-manager/test-guard APP_FEATURES="$(python3 -I tools/app-ci.py features .),powerbox/test-trace"
           python3 -I tools/check-apps.py --iso-root build/iso_root .
           python3 user/check-elf.py apps/target/x86_64-unknown-linux-musl/release/music-player
-          python3 -I tools/app-ci.py qemu build/toren-x86_64.iso .
+      - name: Run the apps in Toren
+        if: matrix.part == 'apps'
+        run: python3 -I tools/app-ci.py qemu build/toren-x86_64.iso .
+      - name: Run the desktop with apps in Toren
+        if: matrix.part == 'desktop'
+        run: |
           # The desktop's crash notice (DOS-202), with the calculator's test build.
           python3 apps/crash-notice.py build/toren-x86_64.iso
           # An installed Linux app loses the internet and gets it back while it runs (ADR-0065).
@@ -252,6 +263,7 @@ jobs:
       # GUI-123: maximize and full screen on a 3840x2160 screen (BIOS; the
       # boot entry asks Limine for 4K, as user.yml's 4K wallpaper check).
       - name: Run Halo Deal full screen at 4K
+        if: matrix.part == 'desktop'
         run: |
           sed 's|^    path: boot():/boot/kernel$|&\n    resolution: 3840x2160x32|' limine.conf > build/limine-4k.conf
           make iso LIMINE_CONFIG=build/limine-4k.conf ISO=build/toren-apps-4k.iso USER_FEATURES=gui-control-server/test-menu-trace APP_FEATURES=halo-deal/test-trace
@@ -259,6 +271,7 @@ jobs:
       # The powerbox is a system service, not an app: its own ISO, where the
       # compositor opens test picks as soon as it connects (ADR-0037 step 4).
       - name: Run the powerbox file dialog in Toren
+        if: matrix.part == 'desktop'
         run: |
           make iso USER_FEATURES=gui-control-server/test-powerbox APP_FEATURES=powerbox/test-trace
           python3 apps/powerbox/check-qemu.py build/toren-x86_64.iso

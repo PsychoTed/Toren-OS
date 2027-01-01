@@ -289,6 +289,9 @@ The `apps` job (`.github/workflows/apps.yml`) names no app. It finds every
 app by its `app.conf`, so **an app is in CI as soon as it has a manifest**:
 do not edit the workflow to add one. `tools/app-ci.py` does the per-app part.
 
+The checks in QEMU run in two jobs, each with its own build of the ISO: `apps-qemu (apps)` has every app's own check, and
+`apps-qemu (desktop)` what several programs do together (`apps/menu-groups.py` and the like), Halo Deal at 4K and the powerbox.
+
 **Workspace-wide checks** (every app, nothing to opt in to):
 
 | Check | Command in the job |
