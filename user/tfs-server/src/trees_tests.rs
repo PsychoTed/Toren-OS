@@ -3280,6 +3280,9 @@ impl Many {
                 }
                 if metadata.kind == Kind::Folder {
                     same_list(&self.shared, told, asking, node);
+                    for name in NAMES {
+                        assert_eq!(told.lookup(node, name), asking.lookup(node, name));
+                    }
                 }
             }
             same_list(&self.shared, told, asking, root);
@@ -3365,6 +3368,56 @@ fn same_list(
         .into_iter()
         .map(|entry| (entry.node, entry.name));
     assert!(list.eq(there));
+}
+
+/// Counts its questions.
+struct Counting(Client, Rc<Cell<usize>>);
+
+impl Channel for Counting {
+    fn call(
+        &mut self,
+        op: u32,
+        message: &mut [u8; 4080],
+        len: usize,
+    ) -> Result<(u32, usize), HostError> {
+        self.1.update(|count| count + 1);
+        self.0.call(op, message, len)
+    }
+
+    fn counts(&mut self, place: usize) -> Option<Box<dyn Counts>> {
+        self.0.counts(place)
+    }
+}
+
+/// Wine looks for a name, and then for the same one in the list of the folder, if it is written in another way there. With the list
+/// nobody has to ask for the next name that is not there.
+#[test]
+fn a_list_tells_what_is_not_there() {
+    let shared = service();
+    let mut files = open(&shared, 0);
+    let root = files.root();
+    let folder = files.create(root, b"dir", Kind::Folder, 0o755).unwrap();
+    for name in [&b"b"[..], b"d"] {
+        files.create(folder, name, Kind::File, 0o644).unwrap();
+    }
+    let asked = Rc::new(Cell::new(0));
+    let mut app = Disk::new(Counting(Client(shared.clone(), 0), asked.clone()), root);
+    app.lookup(root, b"dir").unwrap();
+    app.list(folder).unwrap();
+    asked.set(0);
+    for name in [&b"a"[..], b"c", b"D", b"e", b"bb"] {
+        assert_eq!(app.lookup(folder, name), Err(HostError::NotFound));
+        let walk = app.walk(root, None, &[b"dir", name, b"x"]).unwrap();
+        assert!(walk.missing && walk.found.len() == 1);
+    }
+    // The root's own metadata.
+    assert!(asked.get() <= 1, "{}", asked.get());
+    files.create(folder, b"c", Kind::File, 0o644).unwrap();
+    app.lookup(folder, b"c").unwrap();
+    assert!(
+        app.lookup(folder, &[b'x'; 300])
+            .is_err_and(|e| e != HostError::NotFound)
+    );
 }
 
 /// A list that takes many answers is made once, for all who ask for it, and a change is seen by everybody.

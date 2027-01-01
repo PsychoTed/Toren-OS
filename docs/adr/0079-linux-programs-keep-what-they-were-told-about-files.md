@@ -16,7 +16,7 @@ Wine asks a lot. While Steam for Windows starts, one of its threads goes through
 
 ## Decision
 
-1. The Linux library keeps the answers about names, about what a file is (`stat`), about where links lead and about what a folder contains, and uses them again as long as they are true.
+1. The Linux library keeps the answers about names, about what a file is (`stat`), about where links lead and about what a folder contains, and uses them again as long as they are true. A list also tells which names the folder does not have.
 2. `tfs-server` says when they are not, with **counts on a page of memory** that the program can read and only the server can write (`TREE_COUNTS`). There is one
    page for each opened folder ("tree"). An app has its own, and never sees that of another app.
 3. The page has 512 counts. The first is for the whole tree. Each node has one of the others, by its number, which it shares with some more nodes.

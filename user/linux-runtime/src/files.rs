@@ -432,10 +432,15 @@ impl<S: Service> Disk<S> {
     }
 
     fn known_name(&mut self, folder: Node, name: &[u8]) -> Option<Option<(Node, Metadata)>> {
+        let (place, at) = split(folder);
+        // There can be folders in the first one that are not on the disk, and no list has them. A name that is too long is another
+        // error.
+        let has_all = self.places.get(place)?.root != at && name.len() <= 255;
         let (told, folder) = self.told(folder)?;
-        match told.name(folder, name)? {
-            Some(node) => Some(Some((node, self.known(node)?))),
-            None => Some(None),
+        match told.name(folder, name) {
+            Some(Some(node)) => Some(Some((node, self.known(node)?))),
+            Some(None) => Some(None),
+            None => (has_all && told.is_absent(folder, name)).then_some(None),
         }
     }
 
