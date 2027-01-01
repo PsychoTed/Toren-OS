@@ -37,8 +37,8 @@
 use super::frame::{self, Account, PhysicalBlock, Promise};
 use super::memobj::{CreateError, MemObject, PageSet, Part};
 use super::tryarc::TryArc;
-use super::{MapError, MapFlags, PAGE_SIZE, Search, given_back};
-use crate::arch::paging::{Access, Removed, Share, USER_END, UserPage, UserTables};
+use super::{MapError, MapFlags, PAGE_SIZE, Search, given_back, stow};
+use crate::arch::paging::{Access, Cold, Removed, Share, USER_END, UserPage, UserTables};
 use crate::sync::Mutex;
 use alloc::sync::Arc;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -188,6 +188,14 @@ const STEP: u64 = 4096;
 /// The most pages of one `map_filled` (1 MiB).
 pub const MAX_FILLED: u64 = 256;
 
+/// What somebody has to wait for, without a lock, before a page can be used.
+enum Wait {
+    /// So many free pages.
+    ForRoom(u64),
+    /// A stowed page that is on the disk.
+    For(stow::NotHere),
+}
+
 /// Why `AddressSpace::protect` changed nothing.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ProtectError {
@@ -330,7 +338,7 @@ impl AddressSpace {
         page_range(virt, pages).ok_or(MapNewError::BadRange)?;
         let mut promise = Promise::new(Account::Apps);
         let left = left_beside(self.to_lend.load(Ordering::Acquire) + pages, frame::stats().0).max(given_back::wanted());
-        if frame::available(Account::Apps) < left.saturating_add(pages) || !promise.add(pages) {
+        if frame::spare() < left.saturating_add(pages) || !promise.add(pages) {
             return Err(MapNewError::NoMemory);
         }
         self.to_lend.try_update(Ordering::AcqRel, Ordering::Acquire, |before| Some(before + pages).filter(|all| *all <= most_to_lend()))
@@ -356,7 +364,15 @@ impl AddressSpace {
         }
         page_range(virt, pages).ok_or(CreateError::BadSize)?;
         let (used, charge) = self.object_charge();
-        let mut t = self.tables.lock();
+        let mut t = loop {
+            let t = self.tables.lock();
+            // What is stowed has to come back first, also if it held nothing but zeroes.
+            let Some(away) = (0..pages).map(|i| virt + i * PAGE_SIZE).find(|v| t.untouched(*v)) else { break t };
+            drop(t);
+            if !self.touch(away, false, false) {
+                return Err(CreateError::BadSize);
+            }
+        };
         let object = MemObject::lend(pages, charge, used, limit, |i| t.lend(virt + i * PAGE_SIZE));
         // Another thread may have closed the pages for writing just now, and some CPU not know it yet.
         self.forget(virt, pages);
@@ -417,7 +433,7 @@ impl AddressSpace {
         if pages > limit || self.pages_after(&self.tables.lock(), virt, pages) > limit {
             return Err(MapNewError::Quota);
         }
-        let mut promise = Promise::new(self.account);
+        let mut promise = Promise::of_program(self.account);
         if !promise.add(pages) {
             return Err(MapNewError::NoMemory);
         }
@@ -442,7 +458,7 @@ impl AddressSpace {
         }
         page_range(virt, pages).ok_or(MapNewError::BadRange)?;
         let mut promise = Promise::new(Account::Apps);
-        if frame::available(Account::Apps) < left_beside_lent().saturating_add(pages) || !promise.add(pages) {
+        if frame::spare() < left_beside_lent().saturating_add(pages) || !promise.add(pages) {
             return Err(MapNewError::NoMemory);
         }
         self.to_lend.fetch_add(pages, Ordering::AcqRel);
@@ -474,8 +490,12 @@ impl AddressSpace {
         if frames.try_reserve_exact(pages as usize).is_err() || undo.try_reserve_exact(pages as usize).is_err() {
             return Err(MapNewError::NoMemory);
         }
+        // Once for all of them, and again when others took what was there.
+        if !stow::room(self.account, pages) {
+            return Err(MapNewError::NoMemory);
+        }
         for _ in 0..pages {
-            match promise.take() {
+            match stow::take(promise) {
                 Some(page) => frames.push(page),
                 None => {
                     frames.into_iter().for_each(frame::free_block);
@@ -509,6 +529,9 @@ impl AddressSpace {
             }
             let mut err = None;
             let mut mapped = 0;
+            if !for_apps {
+                t.add_promise(promise.split_taken(pages));
+            }
             for page in frames.by_ref() {
                 let v = virt + mapped * PAGE_SIZE;
                 match t.map_changeable(v, page.phys(), flags) {
@@ -539,6 +562,7 @@ impl AddressSpace {
                     }
                 }
             }
+            t.settle();
             err
         };
         // Sidor som aldrig hann mappas.
@@ -601,6 +625,7 @@ impl AddressSpace {
                 return Err(MapNewError::Map(e));
             }
         }
+        t.settle();
         self.pages.fetch_add(pages, Ordering::Relaxed);
         Ok(())
     }
@@ -613,19 +638,144 @@ impl AddressSpace {
     /// next ones too, `TOUCH_AHEAD` in all.
     pub fn touch(&self, addr: u64, write: bool, fetch: bool) -> bool {
         let virt = addr & !(PAGE_SIZE - 1);
-        let mut t = self.tables.lock();
-        if !t.allows(virt, write) || fetch && !t.executable(virt) {
-            return false;
-        }
-        if !t.untouched(virt) {
-            if write && let Some(UserPage::Shared(phys)) = t.page(virt, true) {
-                self.own(&mut t, virt, phys);
+        let mut t = loop {
+            let mut t = self.tables.lock();
+            let Some(page) = t.page(virt, write) else { return false };
+            if fetch && !t.executable(virt) {
+                return false;
             }
-            return true;
-        }
+            if let UserPage::At(_) = page {
+                return true;
+            }
+            let wait = match page {
+                _ if !frame::plenty(self.account) => Wait::ForRoom(1),
+                UserPage::Stowed => match t.bring(virt) {
+                    Ok(_) => return true,
+                    Err(away) => Wait::For(away),
+                },
+                UserPage::Shared(phys) => {
+                    self.own(&mut t, virt, phys);
+                    return true;
+                }
+                _ => break t,
+            };
+            drop(t);
+            if !self.wait(wait) {
+                return false;
+            }
+        };
         let pages = if t.translate(virt.wrapping_sub(PAGE_SIZE)).is_some() { TOUCH_AHEAD } else { 1 };
         // Stops at the first one that is there, is closed, or is not mapped.
         (0..pages).take_while(|i| t.touch(virt + i * PAGE_SIZE).is_some()).count() > 0
+    }
+
+    /// Wait for what `bring` or a touch needs, with no lock held. `false`: it will not come.
+    fn wait(&self, wait: Wait) -> bool {
+        match wait {
+            Wait::ForRoom(pages) => stow::room(self.account, pages),
+            Wait::For(away) => stow::wait_for(away),
+        }
+    }
+
+    /// Bring back what is stowed at `virt`, if anything is, whether the program may use it now or not. `false`: it is lost.
+    fn bring(&self, virt: u64) -> bool {
+        loop {
+            let wait = {
+                let mut t = self.tables.lock();
+                match t.stowed_number(virt) {
+                    None => return true,
+                    Some(_) if !frame::plenty(self.account) => Wait::ForRoom(1),
+                    Some(_) => match t.bring(virt) {
+                        Ok(_) => return true,
+                        Err(away) => Wait::For(away),
+                    },
+                }
+            };
+            if !self.wait(wait) {
+                return false;
+            }
+        }
+    }
+
+    /// How many of the program's pages went with the disk (`stow::failed`).
+    pub(super) fn lost(&self) -> u64 {
+        let (mut at, mut lost) = (USER_MIN, 0);
+        loop {
+            // A part at a time, since interrupts are off while the lock is held.
+            let t = self.tables.lock();
+            for _ in 0..256 {
+                match t.next_used(at, USER_END) {
+                    Search::Found(found) => {
+                        lost += u64::from(t.stowed_number(found).is_some_and(stow::is_lost));
+                        at = found + PAGE_SIZE;
+                    }
+                    Search::GoOn(next) => {
+                        at = next;
+                        break;
+                    }
+                    Search::Nothing => return lost,
+                }
+            }
+            if at >= USER_END {
+                return lost;
+            }
+        }
+    }
+
+    /// Stow what some of the program's pages from `virt` on hold that are not in use (`mm::stow`): how many, and where to go on, if
+    /// there is more.
+    pub(super) fn stow_from(&self, virt: u64, scratch: &mut stow::Scratch) -> (u64, Option<u64>) {
+        // The lock is held, with interrupts off, while so many pages are compressed or so many entries are looked at.
+        const PAGES: usize = 8;
+        const LOOKS: usize = 256;
+        let mut t = self.tables.lock();
+        let (mut at, mut looks, mut count) = (virt.max(USER_MIN), 0, 0);
+        let mut cold = [(0, 0); PAGES];
+        while count < PAGES && looks < LOOKS {
+            let found = match t.next_used(at, USER_END) {
+                Search::Found(found) => found,
+                Search::GoOn(next) => {
+                    at = next;
+                    break;
+                }
+                Search::Nothing => {
+                    at = USER_END;
+                    break;
+                }
+            };
+            // One shootdown covers them all.
+            if count > 0 && found - cold[0].0 >= SHOOTDOWN_BATCH * PAGE_SIZE {
+                break;
+            }
+            looks += 1;
+            at = found + PAGE_SIZE;
+            if let Cold::At(phys) = t.cold(found) {
+                cold[count] = (found, phys);
+                count += 1;
+            }
+        }
+        let cold = &cold[..count];
+        let mut stowed = 0;
+        if let (Some((first, _)), Some((last, _))) = (cold.first(), cold.last()) {
+            let mut entries = [0; PAGES];
+            for (entry, (virt, _)) in entries.iter_mut().zip(cold) {
+                *entry = t.close(*virt);
+            }
+            self.forget(*first, (last - first) / PAGE_SIZE + 1);
+            for (entry, (virt, phys)) in entries.into_iter().zip(cold) {
+                stowed += 1;
+                match stow::put(*phys, scratch) {
+                    stow::Put::Zeroes => t.stowed(*virt, entry, None, false),
+                    stow::Put::Stored(number) => t.stowed(*virt, entry, Some(number), false),
+                    stow::Put::Kept(number) => t.stowed(*virt, entry, Some(number), true),
+                    stow::Put::Full => {
+                        t.put_back(*virt, entry);
+                        stowed -= 1;
+                    }
+                }
+            }
+        }
+        (stowed, (at < USER_END).then_some(at))
     }
 
     /// The program, or the kernel for it, is about to write to a page that other processes may have
@@ -659,7 +809,14 @@ impl AddressSpace {
     pub fn copy(&self, limit: u64) -> Result<Arc<AddressSpace>, MapNewError> {
         let new = AddressSpace::new_for(self.account).map_err(MapNewError::Map)?;
         let mut next = USER_MIN;
+        // The first stowed page, which comes back before the copying goes on there.
+        let mut stowed = None;
         while next < USER_END {
+            if let Some(virt) = stowed.take()
+                && !self.bring(virt)
+            {
+                return Err(MapNewError::NoMemory);
+            }
             let Some(start) = self.next_used(next, USER_END) else { break };
             // Always in this order. Nobody else has the new space.
             let mut from = self.tables.lock();
@@ -671,6 +828,10 @@ impl AddressSpace {
             while let Some(virt) = at {
                 match from.share(virt, &mut to) {
                     Ok(Share::Nothing) => {}
+                    Ok(Share::Stowed) => {
+                        stowed = Some(virt);
+                        break;
+                    }
                     Ok(Share::Done { flush: f }) => {
                         flush |= f;
                         new.pages.fetch_add(1, Ordering::Relaxed);
@@ -696,7 +857,7 @@ impl AddressSpace {
             if new.pages.load(Ordering::Relaxed) + to.table_pages() > limit {
                 return Err(MapNewError::Quota);
             }
-            next = end;
+            next = stowed.unwrap_or(end);
         }
         Ok(new)
     }
@@ -1201,13 +1362,37 @@ impl AddressSpace {
             return Err(UserCopyError::TooLong);
         }
         let end = user_range_end(addr, len as u64).ok_or(UserCopyError::BadRange)?;
-        let mut t = self.tables.lock();
         // Page by page, so that each is looked up once.
         let mut pages = [UserPage::Untouched; MAX_USER_COPY / PAGE_SIZE as usize + 1];
         let first = addr & !(PAGE_SIZE - 1);
-        for (state, page) in pages.iter_mut().zip((first..end).step_by(PAGE_SIZE as usize)) {
-            *state = t.page(page, write).ok_or(UserCopyError::NotMapped)?;
-        }
+        let mut t = loop {
+            let mut t = self.tables.lock();
+            let mut wait = None;
+            // Whether some page has to be made free before, which cannot be done with the lock held.
+            let mut needs = 0;
+            for (state, page) in pages.iter_mut().zip((first..end).step_by(PAGE_SIZE as usize)) {
+                *state = t.page(page, write).ok_or(UserCopyError::NotMapped)?;
+                needs += u64::from(!matches!(state, UserPage::At(_)) && (write || *state == UserPage::Stowed));
+            }
+            if needs > 0 && !frame::plenty(self.account) {
+                wait = Some(Wait::ForRoom(needs));
+            } else if needs > 0 {
+                for (state, page) in pages.iter_mut().zip((first..end).step_by(PAGE_SIZE as usize)).filter(|(s, _)| **s == UserPage::Stowed) {
+                    match t.bring(page) {
+                        Ok(phys) => *state = UserPage::At(phys),
+                        Err(away) => {
+                            wait = Some(Wait::For(away));
+                            break;
+                        }
+                    }
+                }
+            }
+            let Some(wait) = wait else { break t };
+            drop(t);
+            if !self.wait(wait) {
+                return Err(UserCopyError::NotMapped);
+            }
+        };
         let mut off = 0usize;
         for state in pages {
             if off == len {
@@ -1221,6 +1406,7 @@ impl AddressSpace {
                 UserPage::Shared(phys) => self.own(&mut t, virt & !(PAGE_SIZE - 1), phys),
                 UserPage::Untouched if write => t.touch(virt & !(PAGE_SIZE - 1)).ok_or(UserCopyError::NotMapped)?,
                 UserPage::Untouched => super::memobj::zero_page(),
+                UserPage::Stowed => unreachable!("brought back above"),
             };
             f(off, super::phys_to_virt(phys + in_page as u64), n);
             off += n;

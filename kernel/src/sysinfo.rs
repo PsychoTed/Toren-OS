@@ -362,6 +362,15 @@ fn memory(out: &mut Out) {
             .u64(st.charged.apps.saturating_mul(PAGE_SIZE))
             .u64(crate::mm::reserve().pages().saturating_mul(PAGE_SIZE)),
     );
+    let stowed = crate::mm::stow::stats();
+    if stowed.disk > 0 || stowed.stowed > 0 {
+        let pages = [stowed.disk, stowed.stowed, stowed.in_memory, stowed.on_disk].map(|n| n.saturating_mul(PAGE_SIZE));
+        let mut r = Rec::new(5);
+        pages.into_iter().chain([stowed.written, stowed.read]).for_each(|n| {
+            r.u64(n);
+        });
+        out.push(&mut r);
+    }
     for c in crate::mm::heap::slab_stats() {
         out.push(Rec::new(2).u64(c.size as u64).u64(c.slabs).u64(c.in_use).u64(c.capacity));
     }

@@ -372,7 +372,8 @@ pub const TRUSTED_PAGES: u64 = 16 * 1024;
 
 /// The page limit a process starts with. An ordinary program may have all the
 /// memory that the reserve leaves (ADR-0039, section 2), so its limit is all
-/// that there is, and the allocator says no before that.
+/// that there is, with the disk to swap to ([`Process::page_limit`]), and the
+/// allocator says no before that.
 pub fn default_page_limit(account: Account) -> u64 {
     match account {
         Account::Trusted => TRUSTED_PAGES.saturating_add(crate::display::frame_pages()),
@@ -417,7 +418,8 @@ impl Process {
 
     /// Most pages the process may hold (see the field).
     pub fn page_limit(&self) -> u64 {
-        self.page_limit.load(Ordering::Relaxed)
+        let swap = if self.space.account() == Account::Apps { frame::swap() } else { 0 };
+        self.page_limit.load(Ordering::Relaxed).saturating_add(swap)
     }
 
     /// Let the process hold up to `pages` pages. Only ever raises the limit,
@@ -737,15 +739,33 @@ pub fn map_startup(p: &Process, block: &[u8]) -> Result<u64, SpawnError> {
     if block.len() > PAGE_SIZE as usize {
         return Err(SpawnError::BadSegment);
     }
-    let page = frame::alloc_for(p.account()).ok_or(SpawnError::NoMemory)?;
+    let page = when_there_is_memory(p.account(), 1, || frame::alloc_for(p.account()).ok_or(SpawnError::NoMemory))?;
     // SAFETY: the page is newly allocated (zeroed) and ours, reached
     // writably through the HHDM; nothing else sees it yet.
     unsafe { core::ptr::copy_nonoverlapping(block.as_ptr(), mm::phys_to_virt(page.phys()), block.len()) };
-    p.space.map(p.place.startup, page, MapFlags::READ).map_err(|(e, page)| {
-        frame::free_block(page);
-        SpawnError::Map(e)
+    let mut page = Some(page);
+    when_there_is_memory(p.account(), 1, || {
+        // `map` gives it back when it fails.
+        let Some(given) = page.take() else { return Ok(()) };
+        p.space.map(p.place.startup, given, MapFlags::READ).map_err(|(e, back)| {
+            page = Some(back);
+            SpawnError::Map(e)
+        })
+    })
+    .inspect_err(|_| {
+        if let Some(page) = page.take() {
+            frame::free_block(page);
+        }
     })?;
     Ok(p.place.startup)
+}
+
+/// What `make` makes of `pages` pages for a new program. An ordinary one waits for memory that others can do without (`given_back`).
+/// `make` changes nothing when it fails.
+fn when_there_is_memory<T>(account: Account, pages: u64, make: impl FnMut() -> Result<T, SpawnError>) -> Result<T, SpawnError> {
+    use crate::mm::given_back::{Need, wait_for};
+    let short = |e: &SpawnError| account == Account::Apps && matches!(e, SpawnError::NoMemory | SpawnError::Map(mm::MapError::OutOfMemory));
+    wait_for(Need::Pages(pages), short, &ending, make)
 }
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
@@ -810,7 +830,19 @@ pub fn spawn_filled(
     fill: Option<Fill>,
 ) -> Result<Arc<Process>, SpawnError> {
     let Identity { name, personality, account } = identity;
-    check_image(segments, entry)?;
+    let pages = check_image(segments, entry)? + USER_STACK_PAGES;
+    let place = StackPlace::random();
+    let space = when_there_is_memory(account, pages, || fill_space(account, segments, place, fill))?;
+    let family = crate::mm::try_arc(AtomicI32::new(0)).map_err(|_| SpawnError::NoMemory)?;
+    let p = Process::new(name, personality, space, place, random_image(segments), family)?;
+    let arg = init(&p)?;
+    crate::sched::spawn_user(p.clone(), cpu, name, (entry, place.top, arg), start).map_err(SpawnError::Thread)?;
+    Ok(p)
+}
+
+/// The memory of a new program: its image and a stack.
+#[cfg_attr(not(feature = "selftest"), expect(clippy::arithmetic_side_effects, reason = "`check_image` has checked the range"))]
+fn fill_space(account: Account, segments: &[Segment], place: StackPlace, fill: Option<Fill>) -> Result<Arc<AddressSpace>, SpawnError> {
     let space = AddressSpace::new_for(account).map_err(SpawnError::Map)?;
     for (k, s) in segments.iter().enumerate() {
         // Kontrollerat i `check_image`: `i * PAGE_SIZE` och `vaddr + i *
@@ -831,7 +863,6 @@ pub fn spawn_filled(
             })?;
         }
     }
-    let place = StackPlace::random();
     for i in 1..=USER_STACK_PAGES {
         let page = frame::alloc_for(account).ok_or(SpawnError::NoMemory)?;
         space.map(place.top - i * PAGE_SIZE, page, MapFlags::RW).map_err(|(e, page)| {
@@ -839,11 +870,7 @@ pub fn spawn_filled(
             SpawnError::Map(e)
         })?;
     }
-    let family = crate::mm::try_arc(AtomicI32::new(0)).map_err(|_| SpawnError::NoMemory)?;
-    let p = Process::new(name, personality, space, place, random_image(segments), family)?;
-    let arg = init(&p)?;
-    crate::sched::spawn_user(p.clone(), cpu, name, (entry, place.top, arg), start).map_err(SpawnError::Thread)?;
-    Ok(p)
+    Ok(space)
 }
 
 /// Where the first thread of a copied process starts ([`copy`]).

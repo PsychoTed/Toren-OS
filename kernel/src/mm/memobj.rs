@@ -230,7 +230,7 @@ impl MemObject {
                 frames.extend((0..frame::LARGE_PAGE).map(|page| phys + page * super::PAGE_SIZE));
                 continue;
             }
-            match if ending { None } else { promise.take() } {
+            match if ending { None } else { super::stow::take(&mut promise) } {
                 // Zeroed by the allocator.
                 Some(page) => frames.push(page.into_raw()),
                 None => {

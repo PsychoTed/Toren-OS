@@ -43,7 +43,9 @@ SECTOR = gpt_disk.SECTOR
 GIB = 1 << 30
 SIZE = 3
 # Where Toren's partitions must be: the free places of the table, in this order.
-ESP, TOREN, SLOT_A, SLOT_B = 4, 6, 7, 8
+ESP, TOREN, SLOT_A, SLOT_B, SWAP = 4, 6, 7, 8, 9
+# What swapping gets of them, in MiB (ADR-0039).
+SWAP_SIZE = SIZE * 1024 // 8
 TABLE = 34 * SECTOR
 SELECTOR = "boot/selector/target/x86_64-unknown-uefi/release/selector.efi"
 START_DISK = "Start Toren OS from the disk"
@@ -190,12 +192,12 @@ def check(disk, before):
     if "No problems found" not in text:
         raise SystemExit(f"FAIL sgdisk: {text}")
     start = GIB // SECTOR
-    for number, mib in ((ESP, 64), (SLOT_A, 256), (SLOT_B, 256), (TOREN, SIZE * 1024 - 576)):
+    for number, mib in ((ESP, 64), (SLOT_A, 256), (SLOT_B, 256), (TOREN, SIZE * 1024 - 576 - SWAP_SIZE), (SWAP, SWAP_SIZE)):
         first, last, _ = gpt_disk.partition(disk, number)
         if first != start or (last + 1 - first) * SECTOR != mib << 20:
             raise SystemExit(f"FAIL partition {number} is at {first}..{last}, not {mib} MiB from {start}")
         start = last + 1
-    new = {n - 1 for n in (ESP, TOREN, SLOT_A, SLOT_B)}
+    new = {n - 1 for n in (ESP, TOREN, SLOT_A, SLOT_B, SWAP)}
     for slot, (old, now) in enumerate(zip(entries(before), entries(disk))):
         if (old != now) != (slot in new):
             raise SystemExit(f"FAIL entry {slot + 1} of the partition table")

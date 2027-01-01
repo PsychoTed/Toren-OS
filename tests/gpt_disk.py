@@ -52,6 +52,12 @@ Toren's own parser and writer (user/gpt.rs), so the two cross-check each other.
       A disk with one Toren TFS partition at 1 MiB exactly as large as the file POOL (an
       encrypted pool made by tfs-server's `write_unlock_test_pool`), POOL copied into it.
       For the unlock cases.
+  gpt_disk.py swap IMG
+      64 MiB for Toren TFS (1) and 1 GiB to swap to (2), all zero.
+  gpt_disk.py swapped IMG
+      Exit 0 if the swap partition has been written and shows nothing of what the programs of `test=swap` had in memory.
+  gpt_disk.py middle IMG N
+      Print a sector in the first part of partition N, for a fault there.
   gpt_disk.py stick IMG LOGS
       A USB stick laid out like the hardware test's (`make img-hwtest`): 1 EFI system
       "TOREN-TEST" (1 MiB, pseudo-random bytes), 2 basic data "TOREN-LOGS" holding the file
@@ -82,6 +88,7 @@ import tempfile
 SECTOR = 512
 TOREN = "74FEEB0D-DC47-4976-8AAB-AE87B2058072"
 SLOT = "02E84EFE-EA52-4D22-AFEC-5B3236523897"
+SWAP = "D1C43838-BBC4-45D1-B0FF-448DD7AC9694"
 MIB = 1 << 20
 
 
@@ -117,14 +124,15 @@ def outside_file(img, ns):
     return img + ".outside" + ("" if len(ns) == 1 else "-" + "-".join(map(str, sorted(ns))))
 
 
-def build(img, corrupt):
+def build(img, corrupt, swaps=False):
     with open(img, "wb") as f:
         f.truncate(64 << 20)
     sgdisk(
         "-o",
         "-n", "1:2048:+16M", "-t", "1:EF00", "-c", "1:EFI",
         "-n", "2:0:+16M", "-t", "2:0700", "-c", "2:Windows",
-        "-n", "3:0:0", "-t", f"3:{TOREN}", "-c", "3:Toren",
+        "-n", "3:0:+22M" if swaps else "3:0:0", "-t", f"3:{TOREN}", "-c", "3:Toren",
+        *(["-n", "4:0:0", "-t", f"4:{SWAP}", "-c", "4:Toren swap"] if swaps else []),
         img,
     )
     rng = random.Random(2026_12_16)
@@ -141,6 +149,33 @@ def build(img, corrupt):
             b = f.read(1)
             f.seek(SECTOR + 40)
             f.write(bytes([b[0] ^ 0xFF]))
+
+
+def swap(img):
+    with open(img, "wb") as f:
+        f.truncate(1090 * MIB)
+    sgdisk(
+        "-o",
+        "-n", "1:2048:+64M", "-t", f"1:{TOREN}", "-c", "1:Toren TFS",
+        "-n", "2:0:+1024M", "-t", f"2:{SWAP}", "-c", "2:Toren swap",
+        img,
+    )
+
+
+def swapped(img):
+    first, last, _ = partition(img, 2)
+    written = 0
+    with open(img, "rb") as f:
+        f.seek(first * SECTOR)
+        for _ in range((last + 1 - first) * SECTOR // MIB):
+            data = f.read(MIB)
+            written += data.count(0) < MIB // 2
+            # Each page of those programs begins with it. So does any other page that is not encrypted have runs of zeroes.
+            if b"NotSeen!" in data:
+                print("a page of a program is on the disk as it is")
+                return False
+    print(f"{written} MiB of the swap partition have been used")
+    return written > 0
 
 
 def unpack(images, name):
@@ -271,7 +306,7 @@ def installed(img, converted):
     check = subprocess.run(["sgdisk", "-v", img], capture_output=True, text=True).stdout
     listing = sgdisk("-p", img)
     count = sum(1 for line in listing.splitlines() if line.strip()[:1].isdigit())
-    ok = "No problems found" in check and count == 4
+    ok = "No problems found" in check and count == (4 if converted else 5)
     esp, slot = (36, 110) if converted else (64, 256)
     at = MIB // SECTOR
     for n, kind, size in ((1, "C12A7328-F81F-11D2-BA4B-00A0C93EC93B", esp), (3, SLOT, slot), (4, SLOT, slot)):
@@ -280,6 +315,11 @@ def installed(img, converted):
         at = last + 1
     first, last, toren = partition(img, 2)
     ok &= toren.upper() == TOREN and first == at and (last + 1) * SECTOR % MIB == 0
+    if ok and not converted:
+        # Swapping gets an eighth of a small disk (ADR-0039).
+        at = last + 1
+        first, last, swap = partition(img, 5)
+        ok = swap.upper() == SWAP and first == at and (last + 1 - first) * SECTOR == (os.path.getsize(img) // MIB - 2) // 8 * MIB
     # Nothing but the backup table is left after it.
     ok &= os.path.getsize(img) - (last + 1) * SECTOR <= MIB + 33 * SECTOR
     if not ok:
@@ -341,7 +381,9 @@ def to_old(img):
     size = (last + 1 - first) * SECTOR
     slot = partition(img, 3)[0] * SECTOR
     old, esp_bytes = f"{img}.old", 256 * MIB
-    moved = first * SECTOR - (MIB + esp_bytes)
+    # Nor did it have a partition for swapping, which is the last one.
+    swap_first, swap_last, _ = partition(img, 5)
+    moved = first * SECTOR - (MIB + esp_bytes) + (swap_last + 1 - swap_first) * SECTOR
     with open(old, "wb") as f:
         f.truncate(os.path.getsize(img) - moved)
     start = (MIB + esp_bytes) // SECTOR
@@ -479,6 +521,14 @@ def tfs_newer(img):
 
 def main():
     cmd, img = sys.argv[1], sys.argv[2]
+    if cmd == "swap":
+        swap(img)
+        return 0
+    if cmd == "swapped":
+        return 0 if swapped(img) else 1
+    if cmd == "middle":
+        print(partition(img, int(sys.argv[3]))[0] + 40 * MIB // SECTOR)
+        return 0
     if cmd == "build":
         build(img, "--corrupt-primary" in sys.argv[3:])
         return 0

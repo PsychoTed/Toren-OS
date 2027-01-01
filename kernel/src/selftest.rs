@@ -97,6 +97,8 @@ pub const TESTS: &[Test] = &[
     Test { id: "map_filled", run: crate::mm::copy_test::test_map_filled },
     Test { id: "on_demand", run: crate::mm::on_demand_test::test_on_demand },
     Test { id: "on_demand_smp", run: crate::mm::on_demand_test::test_on_demand_smp },
+    #[cfg(target_arch = "x86_64")]
+    Test { id: "stow", run: crate::mm::stow_test::test_stow },
     Test { id: "user_demand", run: crate::programs::test_user_demand },
     Test { id: "acpi_nvs_select", run: crate::acpi::test_nvs_select },
     Test { id: "boot_table", run: crate::boot_table::test_boot_table },

@@ -15,6 +15,7 @@ members = [
     "sdhci-driver",
     "gem-driver",
     "part-server",
+    "swap-service",
     "net-service",
     "sound-service",
     "vm-host",

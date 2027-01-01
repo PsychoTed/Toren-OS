@@ -184,6 +184,7 @@ pub fn test_lend_limits() -> bool {
         c.that("nothing to lend meanwhile", refused.get());
         c.that("given back by the program", a.unmap_range(at(0), wanted) == wanted);
         c.that("a copy waits too", copy_waits(&server, &asked, tables));
+        c.that("with a disk to swap to", waits_with_swap(&server, &asked, tables));
         drop(given_back::ask_instead(before));
     }
     c.that("the same room again", more(10_000, N).is_ok());
@@ -203,6 +204,33 @@ pub fn test_lend_limits() -> bool {
     c.that("nothing counts as lent", given_back::kept_now() == lent);
     c.that("the pages came back", kept_frames() == kept && frame::promised() == promised && frame::accounts_add_up());
     c.0
+}
+
+/// With a disk to swap to there is room for a large memory object, but not in memory, where all of it has to be. What is lent is given back
+/// for it, and it is not tried again and again before.
+fn waits_with_swap(server: &AddressSpace, asked: &crate::ipc::Notification, tables: u64) -> bool {
+    const PAGES: u64 = 8 * N;
+    let _ = asked.take_bits();
+    if !(0..PAGES / N).all(|i| server.map_to_lend(at(10_000 + i * N), N, at(FROM), tables).is_ok()) {
+        return false;
+    }
+    frame::with_swap(frame::stats().0, || {
+        let wanted = frame::room_for_fixed(Account::Apps) + PAGES / 2;
+        // Like `tfs-server`, a part at a time and no more than what is wanted.
+        let given = core::cell::Cell::new(0);
+        let lender = || {
+            if asked.take_bits() == 4 && given.get() < PAGES && frame::spare() < given_back::wanted() {
+                given.set(given.get() + server.unmap_range(at(10_000 + given.get()), N));
+            }
+            false
+        };
+        let mut tries = 0;
+        let made = given_back::wait_for(given_back::Need::Fixed(wanted), |_| true, &lender, || {
+            tries += 1;
+            if frame::room_for_fixed(Account::Apps) >= wanted { Ok(()) } else { Err(()) }
+        });
+        made.is_ok() && tries < 10 && server.unmap_range(at(10_000), PAGES) == PAGES - given.get()
+    })
 }
 
 /// A program of 6,000 pages, of which it can write to 2,000, is copied when 1,000 are free and 2,000 lent. That is enough, although the

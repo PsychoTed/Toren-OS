@@ -12,6 +12,7 @@ use crate::blockproto::{
 use libtoren::wire::{HEADER_SIZE, MAX_MESSAGE, u32_at, u64_at};
 use libtoren::{
     Deadline, Endpoint, Handle, Message, OwnedHandle, clock_get, flags, mem_create, rights,
+    when_there_is_memory,
 };
 use tfs::dev::{BlockDevice, IoError, check_blocks, check_range};
 
@@ -219,23 +220,25 @@ pub fn call(
         .ok()
         .and_then(|now| now.checked_add(REQUEST_TIMEOUT_NS))
         .map_or(Deadline::Never, Deadline::At);
-    endpoint
-        .call(&mut message, deadline)
-        .map_err(|_| blockproto::ERR_IO)
-        .and_then(|()| {
-            for handle in message.caps() {
-                let _ = handle.close();
+    // Without a window to pass on a request can be sent again.
+    let sent = match cap {
+        None => when_there_is_memory(|| endpoint.call(&mut message, deadline)),
+        Some(_) => endpoint.call(&mut message, deadline),
+    };
+    sent.map_err(|_| blockproto::ERR_IO).and_then(|()| {
+        for handle in message.caps() {
+            let _ = handle.close();
+        }
+        let packet = blockproto::decode(message.bytes()).map_err(|_| blockproto::ERR_IO)?;
+        match packet.op {
+            OK if packet.payload.len() <= out.len() => {
+                out[..packet.payload.len()].copy_from_slice(packet.payload);
+                Ok(packet.payload.len())
             }
-            let packet = blockproto::decode(message.bytes()).map_err(|_| blockproto::ERR_IO)?;
-            match packet.op {
-                OK if packet.payload.len() <= out.len() => {
-                    out[..packet.payload.len()].copy_from_slice(packet.payload);
-                    Ok(packet.payload.len())
-                }
-                FAILURE => Err(u32_at(packet.payload, 0).unwrap_or(blockproto::ERR_IO)),
-                _ => Err(blockproto::ERR_IO),
-            }
-        })
+            FAILURE => Err(u32_at(packet.payload, 0).unwrap_or(blockproto::ERR_IO)),
+            _ => Err(blockproto::ERR_IO),
+        }
+    })
 }
 
 /// `DESCRIBE` (the disk and its partitions from the `from`th on) for `lsblk`: the driver's

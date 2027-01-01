@@ -39,6 +39,14 @@ pub const TOREN_SLOT: Guid = guid(
     0x4D22,
     [0xAF, 0xEC, 0x5B, 0x32, 0x36, 0x52, 0x38, 0x97],
 );
+/// Where an installed Toren keeps memory that programs do not use (ADR-0039; chosen 2027-01-01, random version 4 GUID). What is in
+/// it is encrypted with a key that is never written down, and means nothing after a restart.
+pub const TOREN_SWAP: Guid = guid(
+    0xD1C4_3838,
+    0xBBC4,
+    0x45D1,
+    [0xB0, 0xFF, 0x44, 0x8D, 0xD7, 0xAC, 0x96, 0x94],
+);
 pub const EFI_SYSTEM: Guid = guid(
     0xC12A_7328,
     0xF81F,
@@ -77,6 +85,7 @@ pub const MS_RESERVED: Guid = guid(
 const TYPE_NAMES: &[(Guid, &str)] = &[
     (TOREN_TFS, "Toren TFS"),
     (TOREN_SLOT, "Toren system"),
+    (TOREN_SWAP, "Toren swap"),
     (EFI_SYSTEM, "EFI system"),
     (MS_BASIC_DATA, "Microsoft basic data"),
     (MS_RESERVED, "Microsoft reserved"),
@@ -920,6 +929,37 @@ pub struct Layout {
     pub toren: Range,
     /// The two system slots; `None` in the old layout.
     pub slots: Option<[Range; 2]>,
+    /// Right after the Toren partition, if there is one.
+    pub swap: Option<Range>,
+}
+
+impl Layout {
+    /// The last sector of all of them.
+    pub fn last(&self) -> u64 {
+        self.swap.unwrap_or(self.toren).1
+    }
+
+    /// The same with `bytes` of the Toren partition, whole MiB, for swapping instead. Without, if the Toren partition would be too small.
+    pub fn with_swap(self, size: u64, bytes: u64) -> Layout {
+        let sectors = bytes / ALIGN * ALIGN / size;
+        let (first, last) = self.toren;
+        match (last + 1 - first).checked_sub(sectors) {
+            Some(left) if sectors > 0 && left * size >= MIN_TOREN_BYTES => Layout {
+                toren: (first, last - sectors),
+                swap: Some((last + 1 - sectors, last)),
+                ..self
+            },
+            _ => self,
+        }
+    }
+}
+
+/// How much of `place` bytes on a disk the installer takes for swapping on a computer with `memory` bytes (ADR-0039): twice the
+/// memory below 2 GiB, as much as the memory up to 16 GiB, and not more than an eighth of the place.
+pub fn swap_bytes(memory: u64, place: u64) -> u64 {
+    const GIB: u64 = 1 << 30;
+    let wanted = if memory < 2 * GIB { 2 * memory } else { memory };
+    wanted.min(16 * GIB).min(place / 8) / ALIGN * ALIGN
 }
 
 /// The partitions in `area`, one after the other. The area is 1 MiB aligned.
@@ -940,6 +980,7 @@ fn layout(size: u64, (first, last): Range, esp: u64, slot: Option<u64>) -> Optio
         esp,
         toren: (at, last),
         slots,
+        swap: None,
     })
 }
 
@@ -995,8 +1036,12 @@ pub fn installed_layout(
     let mut is_old = false;
     let mut slots = [None; 2];
     let mut slot_count = 0usize;
+    let mut swap = None;
     entries(dev, table, 0, buf, |e| {
         let range = (e.first, e.last);
+        if e.kind == TOREN_SWAP && e.first == last + 1 {
+            swap = Some(range);
+        }
         if e.kind == TOREN_SLOT {
             if let Some(place) = slots.get_mut(slot_count) {
                 *place = Some(range);
@@ -1033,6 +1078,7 @@ pub fn installed_layout(
         esp,
         toren,
         slots: Some([a, b]),
+        swap: None,
     };
     let area = (esp.0, toren.1);
     let aligned = (esp.0 * size).is_multiple_of(ALIGN);
@@ -1040,7 +1086,7 @@ pub fn installed_layout(
         .into_iter()
         .any(|(esp, slot)| layout(size, area, esp, Some(slot)) == Some(found));
     let sound = table.status == 0 || converted_layout(size, sectors) == Some(found);
-    Ok((aligned && known && sound).then_some(found))
+    Ok((aligned && known && sound).then_some(Layout { swap, ..found }))
 }
 
 /// The table status bits an interrupted [`convert`] can leave.
@@ -1108,14 +1154,17 @@ pub fn convert<D: Sectors>(
     Ok(())
 }
 
+/// How many partitions an installation has at most.
+pub const PARTS: usize = 5;
+
 /// Free space that Toren can be installed in, beside the partitions of an intact table.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Room {
     /// The largest free space, or the one that was asked for, 1 MiB aligned.
     pub area: Range,
     /// Free places in the entry array, 0-based, for the start partition, the Toren partition,
-    /// slot A and slot B.
-    pub entries: [u32; 4],
+    /// slot A, slot B and the swap partition.
+    pub entries: [u32; 5],
 }
 
 /// Why there is no [`Room`].
@@ -1187,11 +1236,11 @@ pub fn room(
     let mut used = [(0u64, 0u64); MAX_USED];
     let mut count = 0usize;
     let mut toren = false;
-    let mut free = [0u32; 4];
+    let mut free = [0u32; PARTS];
     let mut free_count = 0usize;
     let mut next = 0u32;
     entries(dev, table, 0, buf, |e| {
-        while next < e.slot && free_count < 4 {
+        while next < e.slot && free_count < PARTS {
             free[free_count] = next;
             free_count += 1;
             next += 1;
@@ -1204,7 +1253,7 @@ pub fn room(
         }
         true
     })?;
-    while next < table.slots && free_count < 4 {
+    while next < table.slots && free_count < PARTS {
         free[free_count] = next;
         free_count += 1;
         next += 1;
@@ -1212,7 +1261,7 @@ pub fn room(
     if toren {
         return Ok(Err(NoRoom::Installed));
     }
-    if free_count < 4 {
+    if free_count < PARTS {
         return Ok(Err(NoRoom::Full));
     }
     let used = &used[..count];
@@ -1252,15 +1301,24 @@ pub fn add<D: Sectors>(
     table: &Table,
     room: &Room,
     layout: &Layout,
-    guids: [Guid; 4],
+    guids: [Guid; PARTS],
     mut flush: impl FnMut(&mut D) -> Result<(), &'static str>,
 ) -> Result<(), &'static str> {
     const CHANGED: &str = "the partition table changed since it was read";
     let mut buf = [0u8; MAX_SECTOR];
     let now = read_with(dev, &mut buf)?;
     let still = self::room(dev, &now, false, Some(room.area.0), &mut buf)?;
-    let inside = layout.esp.0 >= room.area.0 && layout.toren.1 <= room.area.1;
-    let asked = layout_in(dev.sector_size(), (layout.esp.0, layout.toren.1));
+    let inside = layout.esp.0 >= room.area.0 && layout.last() <= room.area.1;
+    let asked = layout_in(dev.sector_size(), (layout.esp.0, layout.toren.1))
+        .filter(|_| {
+            layout
+                .swap
+                .is_none_or(|(first, last)| first == layout.toren.1 + 1 && last > first)
+        })
+        .map(|asked| Layout {
+            swap: layout.swap,
+            ..asked
+        });
     if now != *table || still != Ok(*room) || !inside || asked != Some(*layout) {
         return Err(CHANGED);
     }
@@ -1271,9 +1329,13 @@ pub fn add<D: Sectors>(
         (TOREN_TFS, layout.toren, "Toren TFS"),
         (TOREN_SLOT, a, SLOT_NAMES[0]),
         (TOREN_SLOT, b, SLOT_NAMES[1]),
+        (TOREN_SWAP, layout.swap.unwrap_or_default(), SWAP_NAME),
     ];
     let entry = |slot: u32| {
         let i = room.entries.iter().position(|&e| e == slot)?;
+        if i == PARTS - 1 && layout.swap.is_none() {
+            return None;
+        }
         let (kind, (first, last), name) = new[i];
         Some(
             NewEntry {
@@ -1392,14 +1454,14 @@ pub fn half_added(
             if o == n {
                 continue;
             }
-            let kinds = [EFI_SYSTEM, TOREN_TFS, TOREN_SLOT];
+            let kinds = [EFI_SYSTEM, TOREN_TFS, TOREN_SLOT, TOREN_SWAP];
             if o.iter().any(|&x| x != 0) || !kinds.iter().any(|k| n[..16] == *k) {
                 return Ok(None);
             }
             added += 1;
         }
     }
-    if added > 4 {
+    if added > PARTS {
         return Ok(None);
     }
     if header(dev, buf, last)?.is_some_and(|b| b.toren.is_some()) {
@@ -1563,6 +1625,8 @@ pub fn half_edited(
 
 /// The GPT names of the two slots.
 pub const SLOT_NAMES: [&str; 2] = ["Toren system A", "Toren system B"];
+/// And of the swap partition.
+pub const SWAP_NAME: &str = "Toren swap";
 
 /// The descriptors of an ISO 9660 file system begin at 32 KiB.
 const ERASED_START: u64 = 64 * 1024;
@@ -2713,7 +2777,7 @@ mod tests {
         super::room(img, &table, half, None, &mut buf).unwrap()
     }
 
-    const GUIDS: [Guid; 4] = [[21; 16], [22; 16], [23; 16], [24; 16]];
+    const GUIDS: [Guid; PARTS] = [[21; 16], [22; 16], [23; 16], [24; 16], [25; 16]];
 
     #[test]
     fn the_largest_free_space_is_found_and_aligned() {
@@ -2721,13 +2785,13 @@ mod tests {
             let mut img = beside(size);
             let found = find_room(&mut img).unwrap();
             assert_eq!(found.area, (500 * MIB / size, 3499 * MIB / size - 1));
-            assert_eq!(found.entries, [3, 5, 6, 7]);
+            assert_eq!(found.entries, [3, 5, 6, 7, 8]);
             // The space after the last partition, when the one between is taken.
             let at = |mib: u64| mib * MIB / size;
             img.put(3, MS_BASIC_DATA, at(500), at(3400));
             let found = find_room(&mut img).unwrap();
             assert_eq!(found.area, (at(4001), at(6143) - 1));
-            assert_eq!(found.entries, [5, 6, 7, 8]);
+            assert_eq!(found.entries, [5, 6, 7, 8, 9]);
             img.put(5, MS_BASIC_DATA, at(4500), at(4600));
             assert_eq!(find_room(&mut img), Err(NoRoom::Small));
         }
@@ -2817,7 +2881,9 @@ mod tests {
             let room = find_room(&mut img).unwrap();
             // Not all of it: 2 GiB.
             let area = (room.area.0, room.area.0 + 2048 * MIB / size - 1);
-            let layout = layout_in(size, area).unwrap();
+            let layout = layout_in(size, area).unwrap().with_swap(size, 256 * MIB);
+            assert_eq!(layout.swap, Some((area.1 + 1 - 256 * MIB / size, area.1)));
+            assert_eq!(layout.toren.1 + 1, area.1 + 1 - 256 * MIB / size);
             try_add(&mut img, &table, &room, &layout).unwrap();
             let after = raw_entries(&mut img);
             for (slot, (old, new)) in before.iter().zip(&after).enumerate() {
@@ -2829,9 +2895,24 @@ mod tests {
             assert_eq!(img.at(0), mbr);
             assert_eq!(img.at(1)[56..72], [7; 16]);
             assert_eq!(installed(&mut img), (0, Some(layout)));
-            assert_eq!(read(&mut img).unwrap().used, 8);
+            assert_eq!(read(&mut img).unwrap().used, 9);
             assert_eq!(find_room(&mut img), Err(NoRoom::Installed));
         }
+    }
+
+    #[test]
+    fn how_much_is_for_swapping() {
+        const GIB: u64 = 1 << 30;
+        assert_eq!(swap_bytes(GIB, 1000 * GIB), 2 * GIB);
+        assert_eq!(swap_bytes(8 * GIB, 1000 * GIB), 8 * GIB);
+        assert_eq!(swap_bytes(64 * GIB, 1000 * GIB), 16 * GIB);
+        assert_eq!(swap_bytes(8 * GIB, 32 * GIB), 4 * GIB);
+        // The Toren partition keeps what it needs.
+        let all = install_layout(512, 3 * GIB / 512).unwrap();
+        assert!(all.with_swap(512, GIB).swap.is_some());
+        assert_eq!(all.with_swap(512, 2 * GIB), all);
+        assert_eq!(all.with_swap(512, MIB - 1), all);
+        assert_eq!(all.with_swap(512, GIB).last(), all.toren.1);
     }
 
     #[test]
@@ -2862,7 +2943,9 @@ mod tests {
             let mut img = beside(size);
             let old = raw_entries(&mut img);
             let room = find_room(&mut img).unwrap();
-            let layout = layout_in(size, room.area).unwrap();
+            let layout = layout_in(size, room.area)
+                .unwrap()
+                .with_swap(size, 64 * MIB);
             // The last sector of an array is the 32nd, or the 4th.
             let writes = 2 * (16384 / size as usize + 1);
             for left in 0..=writes {

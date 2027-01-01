@@ -89,6 +89,10 @@ const CONF_CAP: &str = "block-conf";
 /// The partition server's sixth endpoint: single partitions of the disk that Toren runs from, for the disk manager's engine
 /// (ADR-0078, [`manage_disks`]).
 const MANAGE_CAP: &str = "block-manage";
+/// The partition server's seventh endpoint: the swap partition (ADR-0039). Only `swap-service` gets a sender ([`start_swap`]).
+const SWAP_CAP: &str = "block-swap";
+/// The boot module that carries stowed memory between the kernel and that partition.
+const SWAP_SERVICE: &str = "swap-service";
 /// The boot module that installs an update file (docs/INSTALLER.md, "Update files").
 const UPDATER: &str = "updater";
 /// The program that reads foreign file systems through it (user/fsread).
@@ -203,6 +207,8 @@ static SLOT: Mutex<Option<ForeignDisk>> = Mutex::new(None);
 static CONF: Mutex<Option<ForeignDisk>> = Mutex::new(None);
 /// Its endpoint for the disk manager.
 static MANAGE: Mutex<Option<ForeignDisk>> = Mutex::new(None);
+/// The same for its swap partition.
+static SWAP: Mutex<Option<ForeignDisk>> = Mutex::new(None);
 
 /// A new read-only endpoint for the partition server, with the kernel's sender (SEND to call, GRANT
 /// to pass the window; transferable, so the user shell can hand it to `fsread`). `None` in the
@@ -308,6 +314,7 @@ struct Served {
     slot: Option<(TryArc<Endpoint>, Table, u32)>,
     conf: Option<(TryArc<Endpoint>, Table, u32)>,
     manage: Option<(TryArc<Endpoint>, Table, u32)>,
+    swap: Option<(TryArc<Endpoint>, Table, u32)>,
     works: Option<TryArc<Notification>>,
     /// `FOUND_*`.
     found: u64,
@@ -323,6 +330,7 @@ impl Served {
         publish_foreign(&SLOT, self.slot);
         publish_foreign(&CONF, self.conf);
         publish_foreign(&MANAGE, self.manage);
+        publish_foreign(&SWAP, self.swap);
         *OWN.lock() = Some(self.way);
         *WORKS.lock() = self.works;
         (self.block, self.holder)
@@ -345,7 +353,7 @@ fn start_partition_server(controller: &Arc<Controller>, at: usize, managed: bool
         Grant { name, object: Object::Endpoint(endpoint.clone()), rights: rights::RECEIVE, under: None, flags: 0 }
     };
     let mut grants = Vec::new();
-    grants.try_reserve_exact(9).ok()?;
+    grants.try_reserve_exact(10).ok()?;
     grants.push(Grant {
         name: DISK_CAP,
         object: Object::Endpoint(controller.endpoint.clone()),
@@ -354,15 +362,16 @@ fn start_partition_server(controller: &Arc<Controller>, at: usize, managed: bool
         flags: 0,
     });
     grants.push(receive(BLOCK_CAP, &block));
-    let mut served = Served { block, holder, foreign: None, fat: None, slot: None, conf: None, manage: None, works: None, found: 0, way: (controller.clone(), at) };
+    let mut served = Served { block, holder, foreign: None, fat: None, slot: None, conf: None, manage: None, swap: None, works: None, found: 0, way: (controller.clone(), at) };
     let mut args = alloc::string::String::from(if managed { "manage" } else { partition_mode() });
     let mut found = None;
     // All or none (the install boot).
-    if !managed && let (Some(foreign), Some(fat), Some(manage)) = (foreign_endpoint(), foreign_endpoint(), foreign_endpoint()) {
+    if !managed && let (Some(foreign), Some(fat), Some(manage), Some(swap)) = (foreign_endpoint(), foreign_endpoint(), foreign_endpoint(), foreign_endpoint()) {
         grants.push(receive(FOREIGN_CAP, &foreign.0));
         grants.push(receive(FAT_CAP, &fat.0));
         grants.push(receive(MANAGE_CAP, &manage.0));
-        (served.foreign, served.fat, served.manage) = (Some(foreign), Some(fat), Some(manage));
+        grants.push(receive(SWAP_CAP, &swap.0));
+        (served.foreign, served.fat, served.manage, served.swap) = (Some(foreign), Some(fat), Some(manage), Some(swap));
         // Started from a GPT partition: perhaps a new version on trial.
         let slot = crate::limine::boot_partition().and_then(|guid| Some((guid, foreign_endpoint()?, foreign_endpoint()?)));
         if let (Some((guid, slot, conf)), Some(works)) = (slot, Notification::create()) {
@@ -527,7 +536,25 @@ pub fn start() -> Result<(), Error> {
     STARTING.store(false, Ordering::Release);
     let service = result?;
     *SERVICE.lock() = Some(service);
+    start_swap();
     Ok(())
+}
+
+/// Start the program that keeps stowed memory on the disk, if the disk that Toren runs from is inside the computer. It ends again when that disk has no
+/// swap partition.
+#[inline(never)]
+fn start_swap() {
+    // None in the installer's boots, and a USB disk can be pulled out.
+    let guard = SWAP.lock();
+    let Some(partition) = guard.as_ref().filter(|_| !usb_disk() && !READ_ONLY_BOOT.load(Ordering::Relaxed)) else { return };
+    let Ok(service) = module(SWAP_SERVICE) else { return };
+    let (endpoint, holder, send) = (partition.endpoint.clone(), partition.holder, partition.send);
+    drop(guard);
+    let disk = Grant { name: SWAP_CAP, object: Object::Endpoint(endpoint), rights: rights::SEND | rights::GRANT, under: Some((holder, send)), flags: 0 };
+    let swap = Grant { name: "swap", object: Object::Swap, rights: rights::SEND, under: None, flags: 0 };
+    if let Err(e) = crate::programs::start_module(service, "", &[disk, swap]) {
+        crate::println!("Memory: {SWAP_SERVICE} not started: {e:?}");
+    }
 }
 
 /// The disk, if any: the file service gets SEND (and GRANT, to pass its data window) on the partition server's endpoint. Until
@@ -883,6 +910,19 @@ fn say_controller(kind: &str, (s, b, d, f): (u16, u8, u8, u8), what: core::fmt::
     crate::println!("Disk: {kind} {s:04x}:{b:02x}:{d:02x}.{f} {what}");
 }
 
+/// The first `count` disks of `controller`, until the right one is found (or all, for the disk manager). `None`: no memory for the list.
+#[inline(never)] // a whole `Served` must not be in the frame below a driver's start (`start_controllers`)
+fn add_disks(controller: &Arc<Controller>, count: usize, disks: &mut Vec<Served>, managed: bool) -> Option<()> {
+    for at in 0..count {
+        disks.try_reserve(1).ok()?;
+        disks.extend(start_partition_server(controller, at, managed));
+        if !managed && decided(disks) {
+            break;
+        }
+    }
+    Some(())
+}
+
 /// Start the driver for `bus` on each such controller in turn, and a partition server for each of its disks,
 /// until the disk is found ([`decided`]). None of them formats a real disk;
 /// `tfs-server` never formats one behind them (no `FLAG_AUTO_FORMAT`). `None`: out of memory.
@@ -938,12 +978,9 @@ fn start_controllers(bus: DiskBus, disks: &mut Vec<Served>, managed: Option<&Opt
                 let count = (count.take_bits().count_ones() as usize).clamp(1, senders.len());
                 say_controller(kind, address, format_args!("driver serves {count} disk(s)"));
                 let controller = Arc::new(Controller { address: Some(address), endpoint, holder, disks: senders, count, driver: Some(process.clone()) });
-                for at in 0..count {
-                    disks.try_reserve(1).ok()?;
-                    disks.extend(start_partition_server(&controller, at, managed.is_some()));
-                    if managed.is_none() && decided(disks) {
-                        return Some(());
-                    }
+                add_disks(&controller, count, disks, managed.is_some())?;
+                if managed.is_none() && decided(disks) {
+                    return Some(());
                 }
             }
             Some(ExitStatus::Exited(AHCI_NO_DISK)) => say_controller(kind, address, format_args!("has {empty}")),
@@ -1341,7 +1378,8 @@ fn start_installer<'a>(installer: &'static crate::limine::Module, typed: &str, w
         true => "disk=usb ",
         false => "",
     };
-    let args = alloc::format!("{mode}{disk}argon2-kib={budget} lang={lang} keymap={keymap} {card}{code} {typed}");
+    let memory = crate::mm::stats().phys_total >> 20;
+    let args = alloc::format!("{mode}{disk}argon2-kib={budget} memory-mib={memory} lang={lang} keymap={keymap} {card}{code} {typed}");
     let mut grants = alloc::vec::Vec::new();
     grants.try_reserve_exact(INSTALL_CAPS.len() + 2).map_err(|_| Error::NoMemory)?;
     grants.extend(with);

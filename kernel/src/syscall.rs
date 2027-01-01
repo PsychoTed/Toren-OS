@@ -102,6 +102,8 @@ pub const SYS_PROCESS_CLONE: u64 = 57;
 pub const SYS_WALL_CLOCK_SET: u64 = 58;
 /// ABI `protection-set`, ADR-0075.
 pub const SYS_PROTECTION_SET: u64 = 65;
+/// ABI `swap`, ADR-0039.
+pub const SYS_SWAP: u64 = 66;
 /// Change the access to memory from `mem_map` (ABI 0.48).
 pub const SYS_MEM_PROTECT: u64 = 50;
 /// Give up system calls for good, for this process and every copy (ABI 0.82, ADR-0063 step 6).
@@ -219,6 +221,7 @@ pub fn dispatch(nr: u64, args: [u64; 6], given_up: u64) -> (u64, u64) {
         }
         SYS_WALL_CLOCK_SET => wall_clock_set(args),
         SYS_PROTECTION_SET => protection_set(args),
+        SYS_SWAP => swap(args),
         SYS_MEM_MAP => mem_map(args),
         SYS_MEM_UNMAP => mem_unmap(args[0], args[1]),
         SYS_THREAD_CREATE => match crate::process::spawn_thread(args[0], args[1], args[2]) {
@@ -359,6 +362,39 @@ fn protection_set([handle, which, value, rest @ ..]: [u64; 6]) -> (u64, u64) {
         },
         _ => (INVALID_ARGUMENT, 0),
     }
+}
+
+/// `swap(swap, operation, value)`: for the program that keeps stowed memory on a disk (`mm::stow`).
+///
+/// 1: the disk has room for `value` pages. 2 and 3, each from a thread of its own: what it did last is done; wait for the next pages to
+/// write, which are in the caller's memory from `value` on then (2), or for the next pages to read, and take those that it was told
+/// last from `value` (3). The answer is the first page on the disk, and above 32 bits how many. 4: the disk does not work.
+#[inline(never)]
+fn swap([handle, operation, value, rest @ ..]: [u64; 6]) -> (u64, u64) {
+    use crate::cap::{Object, rights};
+    use crate::mm::{PAGE_SIZE, stow};
+    let Ok(handle) = u32::try_from(handle) else { return (INVALID_HANDLE, 0) };
+    let Some(p) = crate::sched::current_process() else { return (NOT_SUPPORTED, 0) };
+    match p.caps().object(handle, rights::SEND) {
+        Ok(Object::Swap) => {}
+        Ok(_) => return (CAP_DENIED, 0),
+        Err(e) => return (crate::ipc::cap_code(e), 0),
+    }
+    let whole = |pages| user_pages(value, PAGE_SIZE.saturating_mul(pages)).is_some();
+    // `whole` has seen that the address does not pass the end.
+    let at = |page: usize| value.saturating_add(PAGE_SIZE.saturating_mul(page as u64));
+    let work = match operation {
+        _ if rest != [0; 3] => return (INVALID_ARGUMENT, 0),
+        1 => return (if stow::attach(value, &p).is_ok() { OK } else { NOT_SUPPORTED }, 0),
+        2 if whole(stow::MOST_WRITTEN as u64) => stow::next_write(|i, page| p.space().copy_to_user(at(i), page).is_ok()),
+        3 if whole(stow::MOST_READ as u64) => stow::next_read(|i, page| p.space().copy_from_user(at(i), page).is_ok()),
+        4 if value == 0 => {
+            stow::failed();
+            return (OK, 0);
+        }
+        _ => return (INVALID_ARGUMENT, 0),
+    };
+    work.map_or((PEER_DEAD, 0), |work| (OK, work.pages << 32 | work.first))
 }
 
 /// `false`: the choice does not hold before the next start.
@@ -851,7 +887,7 @@ fn mem_create(pages: u64, source: u64) -> (u64, u64) {
         p.space().lend(source, pages, p.page_limit())
     } else if p.account() == crate::mm::frame::Account::Apps {
         let short = |e: &CreateError| matches!(e, CreateError::NoMemory);
-        crate::mm::given_back::wait_for(crate::mm::given_back::Need::Pages(pages), short, &|| p.status().is_some(), || p.space().create_object(pages, p.page_limit()))
+        crate::mm::given_back::wait_for(crate::mm::given_back::Need::Fixed(pages), short, &|| p.status().is_some(), || p.space().create_object(pages, p.page_limit()))
     } else {
         p.space().create_object(pages, p.page_limit())
     };

@@ -383,7 +383,7 @@ fn usage(kind: &[u8; 16]) -> Use {
         gpt::MS_BASIC_DATA => Use::Data,
         gpt::LINUX_FS => Use::Linux,
         gpt::TOREN_TFS => Use::Toren,
-        gpt::TOREN_SLOT => Use::System,
+        gpt::TOREN_SLOT | gpt::TOREN_SWAP => Use::System,
         gpt::MS_RECOVERY => Use::Recovery,
         _ => Use::Other,
     }

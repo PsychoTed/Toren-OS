@@ -35,6 +35,10 @@ pub mod on_demand_test;
 pub mod pool;
 pub mod slab;
 pub mod stack;
+#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+pub mod stow;
+#[cfg(all(feature = "selftest", target_arch = "x86_64"))]
+pub mod stow_test;
 pub mod tryarc;
 
 use crate::arch;
@@ -411,7 +415,7 @@ pub struct Stats {
 pub fn stats() -> Stats {
     let (total, free) = frame::stats();
     let promised = frame::promised();
-    let free = free.saturating_sub(promised);
+    let free = free.min(frame::unpromised());
     let (heap_size, heap_used) = heap::stats();
     let (page_tables, huge_pages) = arch::paging::stats();
     Stats { phys_total: total * PAGE_SIZE, phys_free: free * PAGE_SIZE, phys_promised: promised * PAGE_SIZE, heap_size, heap_used, page_tables, huge_pages, charged: frame::charged() }

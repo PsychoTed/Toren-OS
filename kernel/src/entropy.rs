@@ -125,6 +125,15 @@ pub fn fill(out: &mut [u8]) -> Quality {
     state.quality
 }
 
+/// A new key, or none if the generator had no hardware source: nobody could rely on a key that was made from little. The caller wipes it.
+pub fn key() -> Option<[u8; 32]> {
+    let mut random = [0; 32];
+    let quality = fill(&mut random);
+    let key = Blake2s256::digest(random).into();
+    wipe(&mut random);
+    (quality == Quality::Hardware).then_some(key)
+}
+
 /// A random value for address-space layout (DOS-228); not for keys, since it does not say how the
 /// generator was seeded.
 pub fn random_u64() -> u64 {
@@ -134,7 +143,7 @@ pub fn random_u64() -> u64 {
 }
 
 /// Overwrites `v` with zeros in a way the compiler keeps.
-fn wipe<T: Copy + Default>(v: &mut [T]) {
+pub fn wipe<T: Copy + Default>(v: &mut [T]) {
     for x in v.iter_mut() {
         // SAFETY: `x` is a valid, aligned, exclusive reference.
         unsafe { core::ptr::write_volatile(x, T::default()) };

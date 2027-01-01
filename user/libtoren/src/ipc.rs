@@ -215,7 +215,16 @@ impl ReplyToken {
         call(47, [self.id, 0, 0, 0, 0, 0])
     }
 
+    /// Like [`Self::reply`], for a server that others cannot do without: see [`crate::when_there_is_memory`].
+    pub fn reply_in_time(&mut self, mut message: Message<'_>) -> Result<(), Error> {
+        crate::when_there_is_memory(|| self.try_reply(&mut message))
+    }
+
     pub fn reply(&mut self, mut message: Message<'_>) -> Result<(), Error> {
+        self.try_reply(&mut message)
+    }
+
+    fn try_reply(&mut self, message: &mut Message<'_>) -> Result<(), Error> {
         if self.used || message.len > self.capacity {
             return Err(Error::InvalidArgument);
         }

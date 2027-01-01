@@ -29,13 +29,14 @@ pub const LARGE_WINDOW_PAGES: u64 = 224;
 /// (`tfs-server` or `installer`); 2: the read-only foreign endpoint's client (`fsread`); 3:
 /// the FAT/exFAT write endpoint's client (`block-fat`); 4: the system slot's client (`updater`); 5: the disk
 /// manager's (`block-manage`).
-pub const SLOTS: u32 = 6;
+pub const SLOTS: u32 = 7;
 pub const SLOT_SCRATCH: u32 = 0;
 pub const SLOT_MAIN: u32 = 1;
 pub const SLOT_FOREIGN: u32 = 2;
 pub const SLOT_FAT: u32 = 3;
 pub const SLOT_SYSTEM: u32 = 4;
 pub const SLOT_MANAGE: u32 = 5;
+pub const SLOT_SWAP: u32 = 6;
 
 /// A call's badge is the number of the disk, from 1 (0: the first). With this bit too it may write the GPT metadata zones
 /// of that disk, whatever the boot: the *table key* (ADR-0078). The kernel gives it to the disk manager's engine alone,

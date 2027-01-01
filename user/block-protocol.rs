@@ -34,6 +34,9 @@
 //! running system was not started from, and nothing else. `OPEN` takes the window; `READ`, `WRITE`
 //! and `FLUSH` are as on the main endpoint, but `WRITE` only works between `BEGIN` and `OFFER`,
 //! with which the server itself changes the start menu.
+//!
+//! The swap endpoint (`block-swap`, ADR-0039), for `swap-service`: the swap partition, and nothing else. `OPEN` takes the window;
+//! `READ` and `WRITE` are as on the main endpoint. Nothing there means anything after a restart, so there is no `FLUSH`.
 
 use libtoren::wire::{DecodeError, Packet, header};
 
@@ -70,7 +73,7 @@ pub const DISCARD: u32 = 5;
 pub const DESCRIBE: u32 = 6;
 /// Install mode only (the driver's `install` argument, docs/INSTALLER.md): `u64` sectors, the
 /// disk size the user confirmed, and optionally `u64` the last sector that Toren may use (else it
-/// gets the whole disk). Overwrites the partition table with zeros and flushes. Only after it, or
+/// gets the whole disk), and then `u64` how many MiB of that are for swapping. Overwrites the partition table with zeros and flushes. Only after it, or
 /// after `PLACE`, may `OPEN` (with a `PART_*` payload) serve one of the new partitions.
 pub const ERASE: u32 = 7;
 /// Install mode, after `ERASE`: write the new GPT with the EFI system partition, the Toren
@@ -106,7 +109,7 @@ pub const CONF_SET: u32 = 13;
 pub const SPACE: u32 = 14;
 /// Install mode: install beside what is there (docs/INSTALLER.md, mode B), from the free space's
 /// first sector to the `u64` last one, on the disk whose table still has the `u32` checksum that
-/// `SPACE` gave; then `u32` 0, and optionally `u64` another first sector, whole MiB and in any free space. No
+/// `SPACE` gave; then `u32` how many MiB of it are for swapping, and optionally `u64` another first sector, whole MiB and in any free space. No
 /// partition table entry changes before `TABLE`. If an earlier
 /// installation was cut off while it wrote the table's second copy, that copy is first made like the
 /// valid one. Empty reply. `ERR_RANGE` when the table changed or the space is too small.

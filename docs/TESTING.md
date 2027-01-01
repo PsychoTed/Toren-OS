@@ -323,7 +323,8 @@ kernel lean, not to stop needed work. For the driver ABI work, John revised the 
 512 KiB soft and 640 KiB hard on 2026-12-13, and to 768 KiB hard on 2026-12-22, so that virtual machines (the driver VM,
 which brings Wi-Fi) fit in the ordinary kernel. On 2026-12-29 John raised the hard limit to 850 KiB for now: the kernel was at 756,
 and protection between two threads of a core (DOS-267) and lending a graphics card ([ADR-0071](adr/0071-graphics-sound-and-other-devices.md))
-need room. The soft limit stayed. Review the release kernel's size after the
+need room. On 2027-01-01 he raised it to 950 KiB: compressed memory and encrypted swap
+([ADR-0039](adr/0039-shared-memory-model-and-swap.md)) take the kernel to 864. The soft limit stayed. Review the release kernel's size after the
 first successful USB boot on real hardware.
 
 | Metric | What | Current limits |

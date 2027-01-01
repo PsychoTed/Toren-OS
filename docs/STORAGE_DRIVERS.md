@@ -491,7 +491,7 @@ part-server: user/gpt.rs + user/block-serve.rs, no DMA grant
   nothing is decided from it.
 * **No extra copy.** A client's window is passed on to the driver
   (`ATTACH` into a slot: 0 the partition server's own scratch window for
-  the table, 1 `block`, 2 `block-ro`, 3 `block-fat`, 4 `block-slot`, 5 `block-manage`), so data is copied once, between the DMA buffer and the
+  the table, 1 `block`, 2 `block-ro`, 3 `block-fat`, 4 `block-slot`, 5 `block-manage`, 6 `block-swap`), so data is copied once, between the DMA buffer and the
   client's window, as before. The cost is one IPC round trip more per
   request; it counts in the 0.6 performance gate.
 * **Per-partition write rights.** `block` reads and writes the Toren

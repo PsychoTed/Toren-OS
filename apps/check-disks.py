@@ -53,6 +53,8 @@ SECTOR = 512
 MODEL = "QEMU NVMe"
 TABLE = 34 * SECTOR
 DATA = "Files, "
+# On the disk that Toren runs from: its files, and the swap partition.
+OWN = [3, 4]
 # The lines of the view (`toren_ask::disk`).
 WHICH, EMPTY, DELETE, FORMAT, NEW, REPAIR = range(6)
 
@@ -63,8 +65,8 @@ class Disks:
     def __init__(self, out):
         self.own, self.windows, self.empty = (out / f"{name}.raw" for name in ("own", "windows", "empty"))
         self.log = out / "writes.log"
-        gpt_disk.build(str(self.own), False)
-        self.outside = gpt_disk.outside_sha(self.own)
+        gpt_disk.build(str(self.own), False, swaps=True)
+        self.outside = gpt_disk.outside_sha(self.own, OWN)
         gpt_disk.windows_room(self.windows)
         with open(self.empty, "wb") as file:
             file.truncate(1 << 30)
@@ -87,7 +89,7 @@ class Disks:
         for disk in disks or self.before:
             if not beside.same(disk, self.before[disk]):
                 raise SystemExit(f"FAIL {disk.name} changed {when}")
-        if gpt_disk.outside_sha(self.own) != self.outside:
+        if gpt_disk.outside_sha(self.own, OWN) != self.outside:
             raise SystemExit(f"FAIL something beside Toren changed on its own disk {when}")
 
 
@@ -240,7 +242,8 @@ def changes(iso, out, pictures):
     with Window(iso, devices=disks.options()) as pc:
         pc.pictures = pictures
         pc.open_disks()
-        pc.guard(b"at the start")
+        # Three of them for the swap partition, which is in use like the files.
+        pc.guard(b"at the start", least=30)
         disks.unchanged("while the forbidden was tried")
         pc.press("Toren’s files", "ListItem")
         nodes = pc.says("Toren runs from this")
@@ -367,7 +370,7 @@ def trouble(iso, out, pictures):
         pc.open(APP)
         pc.home()
         pc.guard(b"at the start", count=3)
-        pc.says("virtio-blk, Partitions: 2")
+        pc.says("virtio-blk, Partitions: 3")
         text = subprocess.run(["sgdisk", "-v", disks.own], capture_output=True, text=True).stdout
         if "No problems found" not in text:
             raise SystemExit(f"FAIL {text}")

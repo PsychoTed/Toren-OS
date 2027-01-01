@@ -352,6 +352,73 @@ fn hoard() -> ! {
     exit(0)
 }
 
+/// Use `mib` MiB, more with the other programs than the computer has, and see that each page is what it was: in order, and then here and
+/// there with changes (`test=swap`). One page in four cannot be compressed, and each says what the disk must not show.
+/// With `stays`: only that, and then it sleeps and never comes back to its memory.
+fn swap_probe(mib: u64, stays: bool) -> ! {
+    const WORDS: usize = 512;
+    let pages = mib * 256;
+    if syscall(SYS_MEM_MAP, SHARED, pages * 4096, MAP_WRITE | MAP_ON_DEMAND) != (0, pages) {
+        fail(160, b"mem_map");
+    }
+    // SAFETY: mapped above, and used by nothing else.
+    let memory = unsafe { core::slice::from_raw_parts_mut(SHARED as *mut [u64; WORDS], pages as usize) };
+    let next = |x: &mut u64| {
+        *x ^= *x << 13;
+        *x ^= *x >> 7;
+        *x ^= *x << 17;
+        *x
+    };
+    let word = |page: usize, round: u64, at: usize, x: &mut u64| match at {
+        0..8 => u64::from_le_bytes(*b"NotSeen!"),
+        8 => page as u64,
+        9 => round,
+        _ if page % 4 == 3 || at % 16 < page % 11 => next(x),
+        _ => round,
+    };
+    let seed = |page: usize, round: u64| (page as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ round;
+    let fill = |page: usize, round: u64, to: &mut [u64; WORDS]| {
+        let mut x = seed(page, round);
+        for (at, to) in to.iter_mut().enumerate() {
+            *to = word(page, round, at, &mut x);
+        }
+    };
+    let is_right = |page: usize, what: &[u64; WORDS]| {
+        let (round, mut x) = (what[9], seed(page, what[9]));
+        what.iter().enumerate().all(|(at, is)| *is == word(page, round, at, &mut x))
+    };
+    for (page, to) in memory.iter_mut().enumerate() {
+        fill(page, 0, to);
+    }
+    if stays {
+        let (_, never) = syscall(SYS_NOTIFY_CREATE, 0, 0, 0);
+        loop {
+            syscall(SYS_NOTIFY_WAIT, never, NEVER, 0);
+        }
+    }
+    if !memory.iter().enumerate().all(|(page, what)| what[9] == 0 && is_right(page, what)) {
+        fail(161, b"a page is not what it was");
+    }
+    let mut x = 0x2545_F491_4F6C_DD1D;
+    for round in 1..=pages / 4 {
+        // Most of them in an eighth, as programs do.
+        let at = next(&mut x);
+        let of = if at >> 60 < 13 { pages / 8 } else { pages };
+        let page = (at % of) as usize;
+        if !is_right(page, &memory[page]) {
+            fail(162, b"a page is not what was written last");
+        }
+        if at >> 63 == 0 {
+            fill(page, round, &mut memory[page]);
+        }
+    }
+    if !memory.iter().enumerate().all(|(page, what)| is_right(page, what)) {
+        fail(163, b"a page is not what it was at the end");
+    }
+    write(b"elftest: swap OK\n");
+    exit(0)
+}
+
 /// `mem_map` with bit 2: the arguments, what the kernel does with a buffer there, two threads that
 /// touch the same new pages at once, and a last access that must fault (but for `end`).
 fn demand_probe(last: &[u8]) -> ! {
@@ -822,6 +889,13 @@ extern "C" fn start(startup: *const u8) -> ! {
     }
     if args == b"hoard" {
         hoard();
+    }
+    if let Some(mib) = args.strip_prefix(b"swap ") {
+        let (mib, stays) = mib.strip_suffix(b" stay").map_or((mib, false), |mib| (mib, true));
+        match core::str::from_utf8(mib).ok().and_then(|mib| mib.parse().ok()) {
+            Some(mib) => swap_probe(mib, stays),
+            None => fail(160, b"arguments"),
+        }
     }
     if let Some(last) = args.strip_prefix(b"demand ") {
         demand_probe(last);

@@ -56,7 +56,7 @@ Not a decided order, only what is missing for somebody who wants to use Toren ev
 1. **Trust in the disk:** the release gate of 0.6, and snapshots of the user's files. The TFS library has them, but Toren has no command or schedule for them.
 2. **Updates without a stick:** the owner's key, the first update from slot to slot on a real computer, then over the network.
 3. **A lock screen.** Today an unlocked computer is open until it is turned off.
-4. **Memory:** compressed memory and encrypted swap ([ADR-0039](adr/0039-shared-memory-model-and-swap.md)) are designed, not built.
+4. **Memory:** compressed memory and encrypted swap are built ([MEMORY.md](MEMORY.md), "Stowed pages"), and not tried on a real computer. Left of [ADR-0039](adr/0039-shared-memory-model-and-swap.md): telling the user when memory is short.
 5. **Copy and paste** between Toren's own apps and Linux programs. Today it works only between the programs of one `linux` command.
 6. **A browser that can be recommended:** see the next section.
 7. **Graphics cards**, for video, games and large screens.
@@ -67,9 +67,9 @@ Not a decided order, only what is missing for somebody who wants to use Toren ev
 * **The browser and the kernel.** Web pages in Chromium and virtual machines have a core for themselves ([ADR-0075](adr/0075-the-threads-of-a-core.md)), and the kernel is protected against Spectre v2 from Linux and Windows
   programs ([ADR-0076](adr/0076-foreign-code-is-marked-by-toren.md)). Both were required before a browser runs foreign code. Left is Firefox, which runs web pages without its
   sandbox on Toren (DOS-306, [#1144](https://github.com/PsychoTed/Toren-OS/issues/1144)). Chromium runs already, and the app library lets the user install browsers.
-* **The kernel's size.** 756 KiB on `main` (CI, 2026-12-28), over the soft limit of 512. The hard limit was raised from 768 to 850 KiB for now
-  (decided by John 2026-12-29, `tests/budget.txt`), so there are 94 KiB left. The review of its size freed 84 KiB on 2026-12-25, and the IOMMU, lent
-  devices and sound have used them since.
+* **The kernel's size.** 864 KiB (2027-01-01), over the soft limit of 512. The hard limit was raised from 850 to 950 KiB (decided by John 2027-01-01,
+  `tests/budget.txt`), so there are 86 KiB left. The review of its size freed 84 KiB on 2026-12-25, and the IOMMU, lent devices, sound, compressed memory
+  and swap have used them since.
 * **Decisions still marked as proposals.** Many ADRs whose code is on `main` still say "Proposal" ([list](adr/README.md)).
   That was so until 2026-12-29, when John approved 25 of them together. What is left is to [review them one by one](adr/README.md#status-to-review).
 

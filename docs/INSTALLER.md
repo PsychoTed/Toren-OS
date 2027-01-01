@@ -275,10 +275,17 @@ Step 2 of [ADR-0058](adr/0058-updates-without-erasing-the-disk.md), built 2026-1
 | Slot A | 3 | 256 MiB | 110 MiB | A complete system: its own Limine and menu, the kernel, the programs, the driver VM |
 | Slot B | 4 | 256 MiB | 110 MiB | The same, or nothing |
 | Toren TFS | 2 | the rest | unchanged | Files, settings, keys |
+| Toren swap | 5 (other numbers: "Beside another system") | as below | none | Memory that programs do not use, encrypted |
 
 On the disk they lie in the order of the table, from 1 MiB on. The Toren partition is number 2 because it was that before, and
 its entry in the partition table is never changed. The slots have a partition type of their own,
 `02E84EFE-EA52-4D22-AFEC-5B3236523897`. A smaller disk than about 1.6 GiB is refused.
+
+**The swap partition** ([ADR-0039](adr/0039-shared-memory-model-and-swap.md), [MEMORY.md](MEMORY.md) "Stowed pages") has the type
+`D1C43838-BBC4-45D1-B0FF-448DD7AC9694` and lies after Toren TFS. It is as large as the memory, twice that below 2 GiB of memory, at most 16 GiB, and at
+most an eighth of what Toren gets of the disk. The plan shows its size. A USB disk and a memory card (SD, eMMC) get none: they are slow, wear out and can be pulled
+out. What is in it is encrypted with a key that is gone after a restart, also when the files are not encrypted. A Toren that was installed before this has none, and
+neither an update nor Disks makes one: that takes a new installation.
 
 **Two images** (`make esp-image`) are built into the installer: the selector (FAT32, 36 MiB) and the system (FAT32, 109 MiB,
 the same for both slot sizes; the slot's last MiB is kept for the manifest of step 3). Toren still never writes into a FAT:

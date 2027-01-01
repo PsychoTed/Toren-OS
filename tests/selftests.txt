@@ -90,6 +90,7 @@ spawn_ipi
 spawn_oom
 spawn_smp
 stacks
+stow
 system_log
 table_quota
 thread_exit_race

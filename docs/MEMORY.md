@@ -390,6 +390,41 @@ Linux runtime uses it to load a part of a file while other threads of the progra
 - **Pages of memory objects** are not shared this way and not in the copy.
 - Self-tests: `copy`, `copy_limits`, `copy_smp`, `copy_read_only`, `copy_read_only_smp` and `user_copy`.
 
+## Stowed pages: compressed memory and the swap partition (ABI `swap`)
+
+On a disk with a swap partition, programs can together be promised the memory of the computer and the room on that partition
+([ADR-0039](adr/0039-shared-memory-model-and-swap.md), section 6). `kernel/src/mm/stow.rs` keeps the promise.
+
+**Without a swap partition nothing is stowed.** Strict commit means that every page somebody was promised already has its place in memory.
+Compressing some of them would make free memory that nobody could be given.
+
+- **What.** Pages that ordinary programs have for themselves: not code or data shared with a copy of the program, not memory objects, and
+  nothing of the kernel or of the programs that Toren itself needs. So nothing on the way to the disk ever waits for the disk.
+- **When.** A thread of the kernel (`stow`) works when fewer pages are free than what each part of the system may need at once. First it asks
+  `tfs-server` for what it keeps of files ("Pages that a program lends" above). Then it goes round the programs' pages: one
+  that was used since the last time stays, and another is compressed.
+- **Compressed.** LZ4 (`lz4_flex`, its safe decoder), several pages in one page of memory (a *group*). A page that cannot be made half as large is a group by
+  itself, and gains nothing until it is on the disk. The page table entry holds the place instead of an address: not present, with the
+  address bits inverted, so that no processor open to L1TF reads anything through it.
+- **On the disk.** When the groups take more than a fifth of the memory, or somebody waits for a page, the oldest groups are written, up to 448 KiB at
+  a time. Each is encrypted with ChaCha20-Poly1305. The key is made when the disk is attached, and exists only in the
+  kernel. After a restart nobody can read the partition, whoever has the disk. Each write has a new nonce (a counter) that the kernel
+  remembers with the tag, so a page that was changed, moved or is older than the last write is refused.
+- **Who carries it.** `swap-service` has the call `swap` (66) and the partition server's endpoint `block-swap`, which is the swap partition and nothing else. It sees
+  only encrypted pages. It is a program that Toren itself needs, and has all its memory from the start.
+- **Back.** The program touches the page, or the kernel does for it: the kernel reads the group if it is on the disk, and gives the
+  program its page back with the access it had.
+- **A promise is kept.** `mm/frame.rs` counts what can be stowed and what cannot, and promises no more than that there is always a page to be had: who needs one waits
+  until the thread has made it free. It waits before it takes a lock.
+- **The disk fails, or gives back something else.** Then nobody is promised more than there is from then on. A program that needs a page that was on the disk ends, as if it
+  had used an address that it does not have. Such a program may sleep for hours, and keep what others were promised. So if there is less memory than what
+  was promised, the program that had most on the disk ends at once, or the largest if none had anything there, and so on until there is enough. The
+  others and the system go on.
+- **`process_clone`** brings the program's pages back first, since both will have them.
+
+`mem` shows how much room there is, how much is used and how much programs have there. The QEMU cases `swap`, `swap-nvme` and `swap-fails` run programs
+that need 600 MiB in a computer with 512, and look on the disk for what the programs had in memory.
+
 ## Changing access (`mem_protect`, ABI 0.48)
 
 A program can take access to its own pages away and give it back: guard pages, memory that is reserved
@@ -435,9 +470,8 @@ VRAM pools later, and programs will ask for properties, not for hardware.
 - **Memory encryption (AMD SME/SEV, Intel TME):** `security` displays whether the CPU supports it. SME requires that
   firmware has enabled it and a C-bit in each page table entry. TME is enabled in firmware and is then
   invisible to the OS.
-- **Shared memory model, compressed memory and swap:** decided in
-  [ADR-0039](adr/0039-shared-memory-model-and-swap.md). The reserve and the end of the fixed limit per program are
-  done (above). Compressed RAM, and then disk swap encrypted with a per-boot key, off on SD/eMMC, are not.
+- **Of the shared memory model** ([ADR-0039](adr/0039-shared-memory-model-and-swap.md)): `mem_reserve`, telling programs and the
+  user that memory is short, and pages that a program keeps out of the swap partition.
 - **Per-CPU slab caches** (multiple cores exist since 0.3, see "Per core").
 - **Pointer authentication and memory tagging** (ARM PAC/MTE) do not exist in Pi 5's Cortex-A76.
 
@@ -505,7 +539,7 @@ chooses pool. Open question: how is "preferably" (requirement vs. preference) ex
 - **Strict memory accounting by default** via memory budget capabilities: a program granted memory has
   received it for real. Trade-off: slightly more reserved than used. Exceptions may be needed for the Linux layer.
 - **Compressed memory first, then encrypted swap to disk** (John, 2026-12-20; this replaced "instead of
-  swap to disk"): [ADR-0039](adr/0039-shared-memory-model-and-swap.md).
+  swap to disk"): "Stowed pages" above.
 - **Memory pressure signal** so that programs can release caches before anything must be stopped.
 
 ## Security (target state beyond what exists)

@@ -22,6 +22,7 @@
 //!   `boot=`);
 //! * `block-manage`: RECEIVE, single partitions of the disk that Toren runs from, for the disk manager's engine (only in
 //!   `serve` mode, ADR-0078);
+//! * `block-swap`: RECEIVE, the swap partition, for `swap-service` (only in `serve` mode, ADR-0039);
 //! * `found`: SEND, the notification with which this server says what is on the disk, before it
 //!   serves (`serve::FOUND_LOOKED` and the others; not in the installer's boots). The kernel starts
 //!   one server for each disk until it has found the one to use, and lets go of the others;
@@ -83,7 +84,7 @@ mod target {
     use libtoren::wire::{HEADER_SIZE, u32_at, u64_at};
     use libtoren::{
         Deadline, Endpoint, Error, Handle, Message, Notification, OwnedHandle, clock_get,
-        debug_write, flags, mem_create, rights,
+        debug_write, flags, mem_create, rights, when_there_is_memory,
     };
 
     libtoren::entry!(run);
@@ -123,6 +124,7 @@ mod target {
             slot: start.capability("block-slot").map(Endpoint),
             conf: start.capability("block-conf").map(Endpoint),
             manage: start.capability("block-manage").map(Endpoint),
+            swap: start.capability("block-swap").map(Endpoint),
         };
         let boot = partition
             .zip(start.capability("boot"))
@@ -472,7 +474,12 @@ mod target {
             .ok()
             .and_then(|now| now.checked_add(REQUEST_TIMEOUT_NS))
             .map_or(Deadline::Never, Deadline::At);
-        match endpoint.call(&mut message, deadline) {
+        // Without a window to pass on a request can be sent again.
+        let sent = match cap {
+            None => when_there_is_memory(|| endpoint.call(&mut message, deadline)),
+            Some(_) => endpoint.call(&mut message, deadline),
+        };
+        match sent {
             Ok(()) => {}
             // The window could not be passed on (not transferable, wrong kind): the client's
             // mistake, not the disk's.

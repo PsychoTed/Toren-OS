@@ -62,7 +62,9 @@ MEMORY = "2G"
 DESKTOP = "session --desktop gui-control-server".replace("-", "/")
 NO_APPS = "not all apps that come with Toren are installed"
 # The free places of the table, in the order in which they are used.
-SHARED, ESP, TOREN, SLOT_A, SLOT_B = 4, 6, 7, 8, 9
+SHARED, ESP, TOREN, SLOT_A, SLOT_B, SWAP = 4, 6, 7, 8, 9, 10
+# What swapping gets of Toren's part, in MiB (ADR-0039).
+SWAP_SIZE = SIZE * 1024 // 8
 
 
 def first_choice(iso, entry, to):
@@ -326,7 +328,7 @@ def check_disk(disk, before):
         raise SystemExit(f"FAIL sgdisk: {text}")
     mib = 1 << 20
     first = beside.GIB
-    for number, size in ((ESP, 64), (SLOT_A, 256), (SLOT_B, 256), (TOREN, SIZE * 1024 - 576), (SHARED, None)):
+    for number, size in ((ESP, 64), (SLOT_A, 256), (SLOT_B, 256), (TOREN, SIZE * 1024 - 576 - SWAP_SIZE), (SWAP, SWAP_SIZE), (SHARED, None)):
         start, end, _ = gpt_disk.partition(disk, number)
         if start * 512 != first or size not in (None, (end + 1 - start) * 512 // mib):
             raise SystemExit(f"FAIL partition {number} is at {start}..{end}, not {size} MiB from {first}")
