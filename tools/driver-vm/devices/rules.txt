@@ -1,0 +1,13 @@
+# What device-list.py changes in Linux's own tables, and why. A line: the list, the driver, `only`, and the devices that stay: a
+# maker, or a maker and a range of products. Lists and drivers without a line here are taken as Linux has them.
+
+# Only the cards that driver-vm-firmware has firmware for.
+network brcmfmac only 14e4:43a3 14e4:43ba-43bc 14e4:aa52 14e4:43c3-43c5 14e4:43d3 14e4:43d9 14e4:aa31 14e4:43e9 14e4:43ec 14e4:440d 14e4:4417
+
+# Toren has to stop a sound controller itself before anybody else gets its memory, and knows how for these two makers'. The other makers'
+# are mostly sound over HDMI, which belongs to the graphics card.
+sound snd_hda_intel only 8086 1022
+sound snd_intel8x0 only 8086 1022
+
+# Linux's table names every card of NVIDIA's. The guest has firmware for Turing only: TU102, TU104, TU106 and TU117, then TU116.
+graphics nouveau only 10de:1e00-1fff 10de:2180-21ff

@@ -90,6 +90,10 @@ jobs:
           grep -v '^#\|^release ' tools/driver-vm/guest.txt > dist/guest.sha256
           cat dist/SHA256SUMS.txt
           (cd dist && sha256sum --check --strict guest.sha256 && rm guest.sha256)
+      - name: Do the lists say what these drivers drive?
+        run: |
+          tools/driver-vm/device-list.py network build/driver-vm/guest --check
+          tools/driver-vm/device-list.py sound build/driver-vm/sound-guest --check
       - name: Build the same guest with an imitated access point, and one that attacks Toren
         run: tools/driver-vm/build-test-guest.sh build/driver-vm
       - name: Test in Toren (Linux starts, network cards on USB and PCI, a Wi-Fi network, an attack)
