@@ -50,14 +50,18 @@ filesystems=home;
 """
 
 
-def make_disk(folder):
-    """A disk with the app on it, as the library leaves it."""
+def make_disk(folder, entry=None):
+    """A disk with the app on it, as the library leaves it, and with this desktop file."""
     apps, empty, pool = folder / "apps", folder / "empty", folder / "pool.raw"
     app = apps / "linux" / APP / "1"
     (app / "files/bin").mkdir(parents=True)
     (apps / "runtimes/org.example.Platform/1/1/files").mkdir(parents=True)
     empty.mkdir()
     (app / "metadata").write_text(METADATA)
+    if entry:
+        entries = app / "files/share/applications"
+        entries.mkdir(parents=True)
+        (entries / f"{APP}.desktop").write_text(entry)
     for program in ("rights", "window"):
         subprocess.run(["rustc", "--edition=2024", "-O", "--target", "x86_64-unknown-linux-musl", "-C", "strip=symbols",
                         "-o", app / "files/bin" / program, ROOT / f"linux/tests/programs/{program}.rs"], check=True)
@@ -88,12 +92,7 @@ class Session:
         toren.wait_serial(b"net-service: online as", 120)
         toren.shell("session --desktop gui-control-server")
         toren.wait_serial(b"gui-launcher: ready", 90)
-        # The menu opens on the terminal. The installed apps are the group below, and this is the only one.
-        for key in ("meta_l", "left", "down", "right"):
-            mark = len(toren.transcript)
-            toren.key(key)
-            toren.wait_menu(after=mark)
-        assert toren.menu_line().endswith(f"app:{APP}"), toren.menu_line()
+        toren.select_program(APP)
         self.start = self.mark = len(toren.transcript)
         toren.key("ret")
         toren.app = "powerbox"
@@ -153,12 +152,10 @@ class Session:
         self.toren.wait(lambda _: self.has(name) == on)
 
     def open_list(self):
-        """The last entry of the Settings group, which is the fourth with an installed app."""
+        """The last entry of the Settings group."""
         toren = self.toren
-        for key in ("meta_l", "left", "down", "down", "down", "right", "down", "down", "down"):
-            mark = len(toren.transcript)
-            toren.key(key)
-            toren.wait_menu(after=mark)
+        toren.open_group("settings")
+        toren.press_in_menu("end")
         mark = len(toren.transcript)
         toren.key("ret")
         toren.wait(lambda nodes: nodes[0].name == "App permissions", after=mark)
@@ -167,10 +164,7 @@ class Session:
     def open_list_from_settings(self, picture=None):
         """The first entry of that group opens the Settings app."""
         toren = self.toren
-        for key in ("meta_l", "left", "down", "down", "down", "right"):
-            mark = len(toren.transcript)
-            toren.key(key)
-            toren.wait_menu(after=mark)
+        toren.open_group("settings")
         toren.app = "settings"
         mark = len(toren.transcript)
         toren.key("ret")

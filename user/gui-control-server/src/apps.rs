@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! The installed apps, generated at build time from `apps/*/app.conf`
-//! (ADR-0036): the launcher's app list and the Programs group of the Apps
-//! menu. Adding an app adds a manifest; this source does not change.
+//! (ADR-0036): the launcher's app list, which the Apps menu shows too
+//! (`programs.rs`). Adding an app adds a manifest; this source does not change.
 #![forbid(unsafe_code)]
 
 use crate::menu_tree::{Row, app};
@@ -15,6 +15,8 @@ pub struct App {
     pub id: &'static str,
     /// The menu and dock label (a message ID in the desktop's texts).
     pub label: &'static str,
+    /// What it is, as its maker says: a freedesktop.org main category.
+    pub category: Option<&'static str>,
     /// The grant bits its manifest asks for (docs/ABI.md, "Session
     /// launcher"); the kernel gives no more. [`GRANT_HOME`] is not for the
     /// kernel: the powerbox acts on it.
@@ -87,19 +89,13 @@ pub fn request(index: usize, without_internet: bool, out: &mut [u8; 28]) -> Opti
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::menu_tree::Target;
 
     #[test]
-    fn the_terminal_comes_first_and_every_app_has_a_menu_row() {
+    fn the_terminal_comes_first_and_every_app_has_a_name() {
         assert_eq!(APPS[0].id, "terminal");
         assert_eq!(APPS[0].grants, 0);
         assert_eq!(APPS[files().unwrap() as usize].id, "files");
         for app in APPS {
-            let mut rows = PROGRAM_ROWS.iter().chain(SETUP_ROWS);
-            assert!(rows.any(|row| matches!(
-                row,
-                Row::Entry { label, target: Target::App(id), .. } if *id == app.id && *label == app.label
-            )));
             assert_ne!(
                 crate::i18n::text(app.label),
                 app.label,

@@ -7,7 +7,8 @@
 //! - `tfs-secrets`, for `vm-host` alone: only [`SECRETS_ROOT`] (ADR-0048);
 //! - `tfs-apps`, for the worker that starts installed apps from the desktop (ADR-0065): it reads
 //!   [`INSTALLED_ROOT`], makes and opens the apps' own folders in [`LINUX_APPS_ROOT`], and keeps what the user lets each
-//!   do ([`RIGHTS`]).
+//!   do ([`RIGHTS`]) and where in the menu it is ([`GROUP`]),
+//!   and which of them are pinned to the dock ([`PINS`]).
 //!
 //! The powerbox's own sender on `tfs-powerbox` (badge 0, ADR-0037) is an ordinary client that
 //! may also use the powerbox's private directory ([`POWERBOX_ROOT`]), where it keeps the grants
@@ -92,6 +93,12 @@ pub const REMOVED: &[u8] = b".old";
 /// The file in an app's folder in [`LINUX_APPS_ROOT`] or [`WINDOWS_APPS_ROOT`] with what the user lets it do (ADR-0065,
 /// "What an app may do"). The app itself gets only folders beside it.
 pub const RIGHTS: &[u8] = b"rights";
+
+/// The file beside [`RIGHTS`] with the group of the Apps menu that the user has moved the app to. It gives no rights.
+pub const GROUP: &[u8] = b"group";
+
+/// The file in [`APPS_ROOT`] with the installed programs that the user has pinned to the dock. It gives no rights.
+pub const PINS: &[u8] = b".dock";
 
 /// Installed programs (ADR-0065). Whoever installs has the whole folder as a tree, and only one at a time does.
 pub const INSTALLED_ROOT: &[u8] = b"/apps";
@@ -265,7 +272,7 @@ pub fn hidden(access: Access, path: &[u8]) -> Option<&'static [u8]> {
 /// can hand on a folder that nobody changes, says in [`DRAW`] which of them draw with the graphics card, and hands on the folder of one app in
 /// [`LINUX_APPS_ROOT`], which it can make. It keeps the Windows programs in [`WINDOWS_APPS_ROOT`] itself, since
 /// nothing installs them for it, and so has that as a whole. It can clear one of those in [`LOOSE`] or [`REMOVED`]. What the
-/// user lets an app do is in the file [`RIGHTS`] beside the app's own folders, for the worker to read and to write. It makes the
+/// user lets an app do is in the file [`RIGHTS`] beside the app's own folders, for the worker to read and to write, and so is [`GROUP`]. It makes the
 /// apps' folders in [`DOWNLOADS`] and hands them on. That can be any folder right in there, as only [`OWNERS`] says which are the
 /// apps', and it keeps that itself.
 fn check_apps(op: u32, path: &[u8]) -> Option<bool> {
@@ -289,21 +296,23 @@ fn check_apps(op: u32, path: &[u8]) -> Option<bool> {
     let in_windows = path.strip_prefix(&windows_path[..windows_len]);
     let windows = in_windows.is_some();
     // None of the other folders there.
-    let is_rights =
-        |path: Option<&[&[u8]]>| matches!(path, Some([app, RIGHTS]) if !app.starts_with(b"."));
+    let is_choice = |path: Option<&[&[u8]]>| matches!(path, Some([app, RIGHTS | GROUP]) if !app.starts_with(b"."));
     // Toren's own apps have theirs beside the folders of the installed ones.
     let (apps, apps_len) = parts(APPS_ROOT)?;
     let in_apps = path.strip_prefix(&apps[..apps_len]);
     let folders = [own.last(), windows_path[..windows_len].last()];
     let is_torens = |name: &[u8]| !name.contains(&b'.') && !folders.contains(&Some(&name));
-    let torens_rights = matches!(in_apps, Some([app, RIGHTS]) if is_torens(app));
+    let torens_choice = matches!(in_apps, Some([app, RIGHTS | GROUP]) if is_torens(app));
     let for_torens = matches!(in_apps, Some([app]) if is_torens(app));
     let owners = one_app && path[own_len] == OWNERS;
     let (downloads, downloads_len) = parts(DOWNLOADS)?;
     let in_downloads = path.strip_prefix(&downloads[..downloads_len]);
     let for_app = matches!(in_downloads, Some([_]));
     Some(match op {
-        READ | WRITE => is_rights(path.strip_prefix(own)) || is_rights(in_windows) || torens_rights,
+        READ | WRITE => {
+            let is_pins = in_apps == Some(&[PINS]);
+            is_choice(path.strip_prefix(own)) || is_choice(in_windows) || torens_choice || is_pins
+        }
         CLEAR => {
             one_app && matches!(path[own_len..], [LOOSE, _])
                 || matches!(in_windows, Some([REMOVED, _]))
@@ -680,14 +689,21 @@ mod tests {
             (b"/user/apps/weather/data/rights", false),
             (b"/user/apps/weather/other", false),
             (b"/user/apps/.weather/rights", false),
+            (b"/user/apps/.dock", true),
+            (b"/user/apps/.dock/x", false),
+            (b"/user/apps/linux/.dock", false),
             (b"/user/apps/windows/rights", false),
             (b"/user/rights", false),
         ] {
-            for op in [READ, WRITE] {
-                assert_eq!(ok(Access::Apps, op, &[path]), fits, "op {op} {path:?}");
-            }
-            for op in [REMOVE, LIST] {
-                assert!(!ok(Access::Apps, op, &[path]), "op {op} {path:?}");
+            // So is where the user has it in the menu.
+            let group = String::from_utf8_lossy(path).replace("rights", "group");
+            for path in [path, group.as_bytes()] {
+                for op in [READ, WRITE] {
+                    assert_eq!(ok(Access::Apps, op, &[path]), fits, "op {op} {path:?}");
+                }
+                for op in [REMOVE, LIST] {
+                    assert!(!ok(Access::Apps, op, &[path]), "op {op} {path:?}");
+                }
             }
         }
         // Cleared are only the folders of programs that are not installed or that were removed, and by nobody else.

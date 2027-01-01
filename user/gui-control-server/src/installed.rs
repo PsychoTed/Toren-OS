@@ -2,8 +2,9 @@
 //! The installed Linux programs that the Apps menu shows (ADR-0065).
 #![forbid(unsafe_code)]
 
+use crate::apps::APPS;
 use crate::slots::{NoRoom, Slots};
-use toren_gui_proto::installed::{ID, NAME, Name, Outcome, own_id};
+use toren_gui_proto::installed::{ID, Kind, NAME, Name, Outcome, WINDOWS, own_id};
 
 /// The most apps in the menu.
 pub const MOST: usize = 256;
@@ -18,6 +19,8 @@ struct App {
     opens: bool,
     /// What it asks for, and what it had of that when the list was made (`toren_gui_proto::installed::rights`).
     rights: [u8; 2],
+    /// The group of the menu that it is in.
+    kind: Kind,
     icon: Icon,
 }
 
@@ -30,6 +33,48 @@ pub enum Icon {
     Missing,
     /// The number of its picture, which stays the same picture as long as the desktop runs.
     At(u8),
+    /// The one in the build, for one of Toren's own apps in [`APPS`].
+    Own(u8),
+}
+
+/// The installed programs in the dock, by their places in a [`List`], in the order that they stand in.
+#[derive(Clone, Copy)]
+pub struct Docked {
+    places: [u16; MOST],
+    len: usize,
+}
+
+impl Docked {
+    pub const EMPTY: Self = Self {
+        places: [0; MOST],
+        len: 0,
+    };
+
+    pub fn places(&self) -> &[u16] {
+        &self.places[..self.len]
+    }
+
+    pub fn has(&self, index: usize) -> bool {
+        self.places().iter().any(|&own| usize::from(own) == index)
+    }
+
+    /// This one is there from now on, last, or not any more.
+    pub fn set(&mut self, index: usize, on: bool) {
+        let own = |place: &u16| usize::from(*place) == index;
+        match (self.places().iter().position(own), on) {
+            (Some(at), false) => {
+                self.places[at..self.len].rotate_left(1);
+                self.len -= 1;
+            }
+            (None, true) => {
+                if let Some(place) = self.places.get_mut(self.len) {
+                    *place = index as u16;
+                    self.len += 1;
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 /// The apps in the order of their names.
@@ -38,10 +83,21 @@ pub struct List {
     used: usize,
     apps: [App; MOST],
     len: usize,
+    /// The groups that the user has chosen for Toren's own apps.
+    own: [Option<Kind>; APPS.len()],
+    pub docked: Docked,
 }
 
 const _: () =
-    assert!(TEXT <= u16::MAX as usize && ID <= u8::MAX as usize && NAME <= u8::MAX as usize);
+    assert!(TEXT <= u16::MAX as usize && ID <= u8::MAX as usize && NAME + 10 <= u8::MAX as usize);
+
+/// Whether one of Toren's own apps has this name too.
+fn is_torens(name: &Name) -> bool {
+    let lower = |name: &'static str| name.chars().flat_map(char::to_lowercase);
+    let name = name.as_str().chars().flat_map(char::to_lowercase);
+    APPS.iter()
+        .any(|app| lower(crate::i18n::text(app.label)).eq(name.clone()))
+}
 
 impl List {
     pub const EMPTY: Self = Self {
@@ -53,13 +109,18 @@ impl List {
             name: 0,
             opens: false,
             rights: [0; 2],
+            kind: Kind::Program,
             icon: Icon::Unknown,
         }; MOST],
         len: 0,
+        own: [None; APPS.len()],
+        docked: Docked::EMPTY,
     };
 
     pub fn clear(&mut self) {
         (self.used, self.len) = (0, 0);
+        self.own = [None; APPS.len()];
+        self.docked = Docked::EMPTY;
     }
 
     /// `opens`: it opens files. `rights`: what it asks for, and what it has of that. `false`: there is no room for more.
@@ -85,12 +146,22 @@ impl List {
                 return false;
             }
         }
+        // They stand in the same list, and the user is to know which is which.
+        let more = match is_torens(name) {
+            true if id.starts_with(WINDOWS) => " (Windows)",
+            true => " (Linux)",
+            false => "",
+        };
+        if push(more.as_bytes()).is_none() {
+            return false;
+        }
         *app = App {
             at: at as u16,
             id: id.len() as u8,
             name: (end - at - id.len()) as u8,
             opens,
             rights,
+            kind: Kind::Program,
             icon: Icon::Unknown,
         };
         self.used = end;
@@ -116,7 +187,8 @@ impl List {
     pub fn copy(&mut self, other: &Self) {
         self.text.copy_from_slice(&other.text);
         self.apps.copy_from_slice(&other.apps);
-        (self.used, self.len) = (other.used, other.len);
+        (self.used, self.len, self.own) = (other.used, other.len, other.own);
+        self.docked = other.docked;
     }
 
     /// Take over what `other` knows of the icons of the apps that are here too.
@@ -128,11 +200,37 @@ impl List {
         }
     }
 
+    /// The app with this id.
+    pub fn exactly(&self, id: &str) -> Option<usize> {
+        (0..self.len).find(|&index| self.id(index) == id)
+    }
+
     /// The app with this id, or the first program of the Windows program that is called so.
     pub fn find(&self, id: &str) -> Option<usize> {
-        let all = || 0..self.len;
-        let same = all().find(|&index| self.id(index) == id);
-        same.or_else(|| all().find(|&index| own_id(self.id(index)) == id))
+        let first = || (0..self.len).find(|&index| own_id(self.id(index)) == id);
+        self.exactly(id).or_else(first)
+    }
+
+    pub fn kind(&self, index: usize) -> Kind {
+        let app = self.apps[..self.len].get(index);
+        app.map_or(Kind::Program, |app| app.kind)
+    }
+
+    pub fn set_kind(&mut self, index: usize, kind: Kind) {
+        if let Some(app) = self.apps[..self.len].get_mut(index) {
+            app.kind = kind;
+        }
+    }
+
+    /// The group that the user has chosen for the app in [`APPS`].
+    pub fn own_kind(&self, app: usize) -> Option<Kind> {
+        self.own.get(app).copied().flatten()
+    }
+
+    pub fn set_own_kind(&mut self, app: usize, kind: Option<Kind>) {
+        if let Some(own) = self.own.get_mut(app) {
+            *own = kind;
+        }
     }
 
     pub fn icon(&self, index: usize) -> Icon {
@@ -493,6 +591,25 @@ mod tests {
             started.tried_home(ticket);
             assert!(started.ask_about_home().is_some(), "{ticket}");
         }
+    }
+
+    #[test]
+    fn an_app_with_the_name_of_one_of_torens_says_what_it_is() {
+        let mut list = Box::new(List::EMPTY);
+        let own = crate::i18n::text(APPS[0].label);
+        for (id, text) in [
+            ("a.b", own.to_uppercase()),
+            ("windows.a/A", own.to_string()),
+            ("a.c", format!("{own} 2")),
+        ] {
+            assert!(list.add(id, &name(&text), false, [0; 2]));
+        }
+        let names: Vec<_> = (0..3).map(|app| list.name(app)).collect();
+        let linux = format!("{} (Linux)", own.to_uppercase());
+        assert_eq!(
+            names,
+            [linux, format!("{own} (Windows)"), format!("{own} 2")]
+        );
     }
 
     #[test]

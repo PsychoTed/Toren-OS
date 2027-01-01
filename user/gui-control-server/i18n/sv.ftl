@@ -1,24 +1,12 @@
 # Skrivbordet (gui-control-server): startmenyns träd, ADR-0031 avsnitt 2.
 
 menu-group-programs = Program
-menu-group-linux = Installerade
+menu-group-games = Spel
+menu-group-tools = Verktyg
 menu-group-setup = Installera Toren
 menu-group-places = Platser
 menu-group-settings = Inställningar
 menu-group-power = Ström
-
-# Program categories (freedesktop main categories, ADR-0036).
-menu-heading-audiovideo = Ljud och video
-menu-heading-development = Utveckling
-menu-heading-education = Utbildning
-menu-heading-game = Spel
-menu-heading-graphics = Grafik
-menu-heading-network = Internet
-menu-heading-office = Kontor
-menu-heading-science = Vetenskap
-menu-heading-settings = Inställningar
-menu-heading-system = System
-menu-heading-utility = Tillbehör
 
 menu-app-terminal = Terminal
 
@@ -50,6 +38,14 @@ menu-remove-files = Allt på dess C: försvinner
 menu-remove-confirm = Ta bort
 menu-start-wine = Starta med Wine
 menu-start-proton = Starta med Proton
+menu-move-to = Flytta till
+menu-not-moved = { $app } kunde inte flyttas
+dock-pin = Fäst i panelen
+dock-unpin = Lossa från panelen
+dock-not-pinned = { $app } kunde inte fästas i panelen
+dock-full = Panelen har inte plats för { $app }
+dock-close = Stäng fönstret
+dock-close-all = Stäng alla dess fönster
 menu-remove-ask = Ta bort programmet
 menu-proton-question = Hämta Proton?
 menu-proton-why = Det ritar med Direct3D

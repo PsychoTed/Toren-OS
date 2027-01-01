@@ -90,6 +90,7 @@ mod target {
     mod app_rights;
     mod apps;
     mod clock;
+    mod dock_pins;
     mod fetch;
     mod graphics;
     mod info;
@@ -97,6 +98,7 @@ mod target {
     mod launch;
     mod linux;
     mod logs;
+    mod menu_groups;
     mod net;
     #[cfg(feature = "test-theme-reader")]
     mod reader_test;

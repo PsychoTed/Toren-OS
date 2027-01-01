@@ -241,6 +241,8 @@ jobs:
           python3 apps/crash-notice.py build/toren-x86_64.iso
           # An installed Linux app loses the internet and gets it back while it runs (ADR-0065).
           python3 apps/app-rights.py build/toren-x86_64.iso
+          # It stands among Toren's own programs in the Apps menu, and the user can move each of them.
+          python3 apps/menu-groups.py build/toren-x86_64.iso
       # GUI-123: maximize and full screen on a 3840x2160 screen (BIOS; the
       # boot entry asks Limine for 4K, as user.yml's 4K wallpaper check).
       - name: Run Halo Deal full screen at 4K

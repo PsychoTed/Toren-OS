@@ -108,6 +108,15 @@ impl OpenFiles {
         }
     }
 
+    /// The `IN_*` that somebody wants to hear of what is done with this open file.
+    pub fn wanted_of(&self, open: OpenFile) -> u32 {
+        let file = self.opens.get(&open).and_then(|open| open.file.as_ref());
+        file.map_or(0, |file| {
+            let folder = file.place.as_ref().map(|(folder, _)| *folder);
+            self.watches.wanted_of(file.node, folder)
+        })
+    }
+
     /// The node has lost its last name. It is gone when nobody has it open.
     fn without_name(&mut self, node: Node) {
         if !self.watches.is_watched(node) {
@@ -175,6 +184,9 @@ impl Watching for OpenFiles {
                     if let Some(file) = &mut open.file {
                         file.place = Some((to.0, to.1.into()));
                     }
+                }
+                if from.0 != to.0 {
+                    self.watches.grow();
                 }
                 let cookie = self.watches.next_move();
                 for (place, events) in [(from, raw::IN_MOVED_FROM), (to, raw::IN_MOVED_TO)] {

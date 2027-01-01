@@ -100,8 +100,11 @@ installed system and for the current session when running from RAM.
 
 ### Dock
 
-Terminal is pinned by default. Choose up to six installed apps by ID, in
-display order. Use the compact list syntax without spaces in the shell.
+Terminal is pinned by default. Right click an entry to pin its program, to
+unpin it or to close its window; the Apps menu pins too. Toren's own apps are
+in a setting, up to eleven by ID, in display order. Installed Linux and Windows
+programs come after them (ADR-0036 section 4). Use the compact list syntax
+without spaces in the shell.
 
 ```text
 settings set desktop.dock.pins calculator,terminal,echo-grid,halo-deal,ion-weave

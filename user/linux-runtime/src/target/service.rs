@@ -112,8 +112,8 @@ pub struct Service {
     pub picks: Option<PickKey>,
     /// What the app's folder in the user's Downloads is called, if it has one.
     pub downloads: Option<String>,
-    /// The processes know that a program watches files.
-    watched: bool,
+    /// What the processes know of who watches files ([`Group::watched`]).
+    watched: u64,
     /// A file that the user wants to open with the app, which runs.
     document: Option<Document>,
     /// Of the keyboard, for windows.
@@ -234,7 +234,7 @@ pub fn run(startup: &Startup<'_>, requests: Handle) -> ! {
         bus,
         picks,
         downloads: None,
-        watched: false,
+        watched: 0,
         document: None,
         layout,
     };
@@ -663,8 +663,8 @@ impl Service {
             }
         }
         // Those who ask see it in the answer. Others would not tell what they do with their files.
-        let watched = self.group.has_watches();
-        if watched && !self.watched {
+        let watched = self.group.watched();
+        if watched != 0 && watched != self.watched {
             for place in self.places.values() {
                 let _ = place.wake.signal(WATCHED);
             }

@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! Dock layout and hit testing share one list. Pins name apps, never slots.
+//! Dock layout and hit testing share one list. Pins name apps, never slots. Toren's own come first, and then the installed ones.
 //!
 //! Each window has an entry of its own as long as there is room. With more windows than that, those of the same program
 //! share one (ADR-0074), so that every window can still be reached from here.
 use crate::slots::{NoRoom, Slots};
-use crate::{apps::APPS, rect::Rect};
+use crate::{apps::APPS, installed::MOST, rect::Rect};
 use toren_settings::{MAX_PINS, Pins};
 
 pub const HEIGHT: u32 = 32;
@@ -17,6 +17,8 @@ const NARROW: u32 = 24;
 pub enum Entry {
     /// An idle shortcut, by launch index in this image.
     App(usize),
+    /// The same for an installed program, by its place in the list that the menu has.
+    Installed(usize),
     /// Running instances stay individually addressable.
     Window(usize),
     /// Several windows of one program: the one in front.
@@ -29,6 +31,14 @@ impl Default for Entry {
     }
 }
 
+/// What the user wants to have there, also when it does not run.
+#[derive(Clone, Copy)]
+pub struct Pinned<'a> {
+    pub own: Pins,
+    /// Installed programs, by their places in the list that the menu has.
+    pub installed: &'a [u16],
+}
+
 /// What the dock is made from.
 #[derive(Clone, Copy)]
 pub struct Windows<'a> {
@@ -36,6 +46,8 @@ pub struct Windows<'a> {
     pub apps: &'a [Option<usize>],
     /// The icon of each window of an installed app.
     pub pictures: &'a [Option<u8>],
+    /// The installed program of each window, by its place in the list that the menu has.
+    pub installed: &'a [Option<u16>],
     /// Every slot, the window in front last.
     pub order: &'a [usize],
 }
@@ -52,9 +64,10 @@ pub enum Change {
 
 impl Windows<'_> {
     /// Whether two windows have the same icon, and so the same entry when there is no room for one each.
-    fn alike(&self, one: usize, other: usize) -> bool {
+    pub fn alike(&self, one: usize, other: usize) -> bool {
         self.apps.get(one) == self.apps.get(other)
             && self.pictures.get(one) == self.pictures.get(other)
+            && self.installed.get(one) == self.installed.get(other)
     }
 
     /// After a click on the entry of a group whose window `front` has the focus: the one that has been behind the
@@ -83,8 +96,8 @@ pub struct Entries {
 impl Entries {
     /// Have room for this many windows.
     pub fn make_room(&mut self, windows: usize) -> Result<(), NoRoom> {
-        self.list.make_room(windows + MAX_PINS)?;
-        self.new.make_room(windows + MAX_PINS)?;
+        self.list.make_room(windows + MAX_PINS + MOST)?;
+        self.new.make_room(windows + MAX_PINS + MOST)?;
         self.minimized.make_room(windows)?;
         self.left.make_room(windows)
     }
@@ -92,7 +105,7 @@ impl Entries {
     /// Follow the windows.
     pub fn update(
         &mut self,
-        pins: Pins,
+        pins: Pinned<'_>,
         windows: Windows<'_>,
         listed: impl Fn(usize) -> bool,
         minimized: impl Fn(usize) -> bool,
@@ -108,8 +121,17 @@ impl Entries {
         let most = (room / NARROW).max(1) as usize;
         let mut len = self.collect(pins, windows, &listed, false);
         if len > most {
-            // One that does not fit even so is reached with Alt+Tab.
-            len = self.collect(pins, windows, &listed, true).min(most);
+            len = self.collect(pins, windows, &listed, true);
+            // What runs comes before what only could, the last of which goes first. A window that does not fit even so is reached
+            // with Alt+Tab.
+            let idle = |entry: &Entry| matches!(entry, Entry::App(_) | Entry::Installed(_));
+            while len > most
+                && let Some(at) = self.new[..len].iter().rposition(idle)
+            {
+                self.new[at..len].rotate_left(1);
+                len -= 1;
+            }
+            len = len.min(most);
         }
         let stride = ENTRY.min(room / len.max(1) as u32);
         let same = (len, stride) == (self.len, self.stride) && self.new[..len] == self.list[..len];
@@ -129,7 +151,7 @@ impl Entries {
     /// The new list, and how long it is.
     fn collect(
         &mut self,
-        pins: Pins,
+        pins: Pinned<'_>,
         windows: Windows<'_>,
         listed: impl Fn(usize) -> bool,
         grouped: bool,
@@ -164,7 +186,7 @@ impl Entries {
                 len += 1;
             }
         };
-        for id in pins.ids() {
+        for id in pins.own.ids() {
             let Some(index) = APPS.iter().position(|a| a.id == id) else {
                 continue;
             };
@@ -172,6 +194,14 @@ impl Entries {
             match (0..left.len()).find(own) {
                 Some(slot) => push(take(left, slot)),
                 None => push(Entry::App(index)),
+            }
+        }
+        for &place in pins.installed {
+            let own =
+                |&slot: &usize| left[slot] && windows.installed.get(slot) == Some(&Some(place));
+            match (0..left.len()).find(own) {
+                Some(slot) => push(take(left, slot)),
+                None => push(Entry::Installed(place.into())),
             }
         }
         for slot in 0..left.len() {
@@ -232,7 +262,12 @@ mod tests {
         let windows = Windows {
             apps,
             pictures: &vec![None; apps.len()],
+            installed: &vec![None; apps.len()],
             order: &order,
+        };
+        let pins = Pinned {
+            own: pins,
+            installed: &[],
         };
         let change = entries.update(pins, windows, &open, |_| false, width);
         assert_eq!(change, Change::Entries);
@@ -317,6 +352,7 @@ mod tests {
             let windows = Windows {
                 apps: &apps,
                 pictures: &[],
+                installed: &[],
                 order: &order,
             };
             let next = windows.next(*order.last().unwrap(), |_| true);
@@ -328,6 +364,39 @@ mod tests {
             seen.len(),
             apps.iter().filter(|app| **app == Some(2)).count()
         );
+    }
+
+    #[test]
+    fn installed_programs_have_a_place_and_give_way_to_windows() {
+        let mut entries = Entries::default();
+        entries.make_room(4).unwrap();
+        let pins = Pinned {
+            own: Pins::DEFAULT,
+            installed: &[7, 3, 9],
+        };
+        let windows = Windows {
+            apps: &[None; 4],
+            pictures: &[None; 4],
+            installed: &[None, Some(3), Some(3), Some(5)],
+            order: &[0, 1, 2, 3],
+        };
+        let mut all = |width| {
+            entries.update(pins, windows, |slot| slot != 0, |_| false, width);
+            entries.iter().collect::<Vec<_>>()
+        };
+        let wide = [
+            Entry::App(0),
+            Entry::Installed(7),
+            Entry::Window(1),
+            Entry::Installed(9),
+            Entry::Window(2),
+            Entry::Window(3),
+        ];
+        assert_eq!(all(640), wide);
+        let least = 2 * PAD + NARROW;
+        let narrow = [Entry::App(0), Entry::Group(2), Entry::Window(3)];
+        assert_eq!(all(least + 2 * NARROW), narrow);
+        assert_eq!(all(least), narrow[1..2]);
     }
 
     #[test]

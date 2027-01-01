@@ -2,24 +2,12 @@
 # Desktop (gui-control-server): Baum des Startmenüs, ADR-0031 Abschnitt 2.
 
 menu-group-programs = Programme
-menu-group-linux = Installiert
+menu-group-games = Spiele
+menu-group-tools = Werkzeuge
 menu-group-setup = Toren installieren
 menu-group-places = Orte
 menu-group-settings = Einstellungen
 menu-group-power = Energie
-
-# Program categories (freedesktop main categories, ADR-0036).
-menu-heading-audiovideo = Audio und Video
-menu-heading-development = Entwicklung
-menu-heading-education = Bildung
-menu-heading-game = Spiele
-menu-heading-graphics = Grafik
-menu-heading-network = Internet
-menu-heading-office = Büro
-menu-heading-science = Wissenschaft
-menu-heading-settings = Einstellungen
-menu-heading-system = System
-menu-heading-utility = Zubehör
 
 menu-app-terminal = Terminal
 
@@ -51,6 +39,14 @@ menu-remove-files = Auch alles auf seinem C:
 menu-remove-confirm = Entfernen
 menu-start-wine = Mit Wine starten
 menu-start-proton = Mit Proton starten
+menu-move-to = Verschieben nach
+menu-not-moved = { $app } konnte nicht verschoben werden
+dock-pin = An das Dock anheften
+dock-unpin = Vom Dock lösen
+dock-not-pinned = { $app } konnte nicht angeheftet werden
+dock-full = Im Dock ist kein Platz für { $app }
+dock-close = Fenster schließen
+dock-close-all = Alle Fenster schließen
 menu-remove-ask = Programm entfernen
 menu-proton-question = Proton holen?
 menu-proton-why = Es zeichnet mit Direct3D
