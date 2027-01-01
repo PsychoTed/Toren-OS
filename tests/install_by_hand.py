@@ -330,7 +330,8 @@ def pull_out(pc, out):
 def allow_less(pc):
     """More protection holds at once. Less is saved only once the user has allowed it, with the password, behind Ctrl+Alt+Del."""
     pc.type("security")
-    pc.wait(rb"web pages and virtual machines, not other programs")
+    # One core.
+    pc.wait(rb"virtual machines only, this computer has too few cores for web pages")
     pc.wait(PROMPT)
     pc.type("settings set security.threads one")
     pc.wait(rb"boot setting threads is now one")

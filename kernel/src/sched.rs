@@ -51,7 +51,7 @@
 
 //! **Two threads of one core** (SMT, DOS-267, ADR-0075) share its caches and predictors, so what runs on both at the same time must
 //! belong together, as far as the user has chosen ([`Threads`]). Every thread has a [`Group`]: its process, or itself while it runs a guest. With
-//! `Guard` all programs that have not locked themselves in are one group. Under the scheduler's lock,
+//! `Guard` all programs that have not locked themselves in are one group, and with at most [`FEW`] cores those that have are in it too. Under the scheduler's lock,
 //! the threads that are `current` on CPUs of one core are always of one group, apart from kernel threads, which go with
 //! any. A CPU that finds nothing of the group idles. So that nobody waits for ever, a group that has had the core for
 //! [`TURN_NS`] gives way when a CPU's turn comes to a thread of another one: the CPU asks for the core (`Core::wanted`), and
@@ -1283,7 +1283,30 @@ fn siblings_apart(cpu: usize) -> u16 {
 }
 
 fn group_of(t: &Thread) -> Group {
-    if t.group == ANYONE || t.guarded || sharing() != Threads::Guard { t.group } else { COMMON }
+    let guarded = t.guarded && (t.group & ALONE != 0 || !FEW_CORES.load(Ordering::Relaxed));
+    if t.group == ANYONE || guarded || sharing() != Threads::Guard { t.group } else { COMMON }
+}
+
+/// With [`Threads::Guard`]: this many cores or fewer are too few to give one to each web page (ADR-0075). Virtual machines have one even so.
+const FEW: usize = 2;
+static FEW_CORES: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// Count the cores, once all CPUs have started.
+pub fn count_cores() {
+    let first_of_its_core = |cpu: usize| arch::smp::siblings(cpu) & ((1 << cpu) - 1) == 0;
+    let cores = arch::smp::cpus().filter(|&(cpu, _)| first_of_its_core(cpu)).count();
+    give_pages_cores(cores > FEW);
+}
+
+/// Whether a program that has locked itself in has a core for itself with [`Threads::Guard`].
+pub fn pages_have_cores() -> bool {
+    !FEW_CORES.load(Ordering::Relaxed)
+}
+
+/// Returns what was so before.
+pub fn give_pages_cores(give: bool) -> bool {
+    // Under the lock: one decision of the scheduler sees one rule.
+    with(|_, _| !FEW_CORES.swap(!give, Ordering::Relaxed))
 }
 
 /// The current process has locked itself in, with this thread as its only one.
@@ -1648,7 +1671,17 @@ pub fn core_counts() -> [u64; 3] {
 /// The current thread belongs to `group` from now on, which is no process's.
 #[cfg(feature = "selftest")]
 pub fn join_test_group(group: u32, guarded: bool) {
-    let group = 1 << 60 | u64::from(group);
+    join(1 << 60 | u64::from(group), guarded);
+}
+
+/// The current thread counts as one that runs a virtual machine.
+#[cfg(feature = "selftest")]
+pub fn join_as_guest() {
+    join(ALONE | 1 << 60, true);
+}
+
+#[cfg(feature = "selftest")]
+fn join(group: Group, guarded: bool) {
     with(|s, c| {
         let t = s.at(c[arch::cpu_index()].current);
         (t.group, t.guarded) = (group, guarded);

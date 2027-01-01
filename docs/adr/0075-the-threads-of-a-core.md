@@ -1,6 +1,6 @@
 # ADR-0075: What the two threads of a core may do at the same time
 
-- **Status:** Decided (John, 2026-12-29): three levels for the user, with `guard` as the one that nothing chosen means
+- **Status:** Decided (John, 2026-12-29): three levels for the user, with `guard` as the one that nothing chosen means. **Amended (John, 2027-01-01):** with at most two cores `guard` covers virtual machines only, see [the amendment](#amendment-2027-01-01-too-few-cores-for-web-pages)
 - **Type:** Security boundary, performance
 - **Supplements:** [ADR-0044](0044-virtual-machine-capability.md) section 6
 - **Date:** 2026-12-29
@@ -29,7 +29,7 @@ Four ways, strongest first, chosen by the user, because the cost in speed is lar
 |---|---|---|
 | `one` | One thread of each core works, and the others rest | Programs and the kernel from each other, on every processor |
 | `apart` | Both work, but only on the same program at the same time | Programs from each other. **Not** the kernel, which runs beside a program |
-| `guard` | Both work. What runs foreign code has a core for itself, and all other programs share freely | All others from a web page or a virtual machine, and those from each other. **Not** the kernel, and not ordinary programs from each other |
+| `guard` | Both work. What runs foreign code has a core for itself (web pages only with more than two cores, see the amendment), and all other programs share freely | All others from a web page or a virtual machine, and those from each other. **Not** the kernel, and not ordinary programs from each other |
 | `shared` | Both work, on anything | Nothing. The fastest |
 
 **Without a choice it is `guard`,** on every processor, also one that leaks. The first proposal was `one` where it leaks and `apart` elsewhere. John turned that
@@ -113,6 +113,32 @@ The kinds of work: `chain`, where each step waits for the last, is the most that
 - **A list of browsers,** or a mark from whoever starts them: must be kept up to date, and would keep a whole browser apart, also the parts that run no foreign code.
 - **Core scheduling with the kernel included** (every system call stops the other thread): costs an interrupt between CPUs at nearly every
   entry. Linux has never had it in its main version.
+
+## Amendment 2027-01-01: too few cores for web pages
+
+**With `guard` and at most two cores, a program that has locked itself in shares cores like all other programs.** Virtual machines still have a core for themselves, and with
+more than two cores nothing changes. The kernel counts cores, not CPUs, once at the start. `apart` and `one` are as before, and the user can choose either on any computer.
+John decided this on measured numbers, from a choice between today's rule, the whole browser as one group, and this.
+
+The reason is video. The ThinkPad (Core i5-3230M, two cores with two threads each, Toren in KVM) played a film of 1710 pictures in Firefox, as YouTube sends it, without a graphics card. Dropped pictures, in each run:
+
+| | 1440p | 720p |
+|---|---|---|
+| `guard` as it was | 1094, 1059, and a picture that stands still for over 30 s | 139, 112 |
+| The browser and its services as one group | 508 to 828, and one that stands still for 11 to 24 s | 93 to 105 |
+| `shared` | 133, 167 | 89, 45 |
+| This rule | 160, 189 | 74 |
+| Linux Mint on the same computer, not in a virtual machine | 0 | 0 |
+
+A page's process and the decoder are two locked-in groups, and all else is a third, on two cores. Most of a page's Linux calls are questions to Toren's own services, which are in the third. So the page's core
+changes hands thousands of times a second, and a CPU was idle 16 to 21 % of the time though a thread was ready.
+
+**What is given up:** on a computer with at most two cores a web page can watch what runs on the same core at the same time. On a processor that leaks (L1TF, MDS, TAA, MMIO Stale Data) it may
+read data from it, as it could from the kernel already. Both threads work that way in Linux and Windows unless the user turns one off. The page is still locked in, and the barrier between programs is unchanged. `security` and Settings say it.
+
+**Turned down after measurement:** handing the core over at once to a thread that needs little time (1700 dropped), and keeping only programs that make new code apart, which exempts the decoder (1359 dropped).
+
+**The lasting way** is a page that asks other programs fewer questions. Then its core need not change hands, and the rule can be measured again with two cores.
 
 ## Sources
 
