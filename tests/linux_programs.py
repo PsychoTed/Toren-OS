@@ -448,6 +448,8 @@ def main():
         size = len(text(log))
         time.sleep(2)
     failed = 0
+    # As on Toren, whatever it is for who runs the tests.
+    os.umask(0o022)
     # Where the programs run on the host. Toren gives them a folder too.
     folder = Path(tempfile.mkdtemp())
     folder.chmod(0o777)
