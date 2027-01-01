@@ -151,12 +151,14 @@ first_config = $(if $(TEXT_FIRST),$(text_config),cat)
 USER_RUSTFLAGS := -C relocation-model=pic --cfg curve25519_dalek_backend="serial"
 export LIBCRUX_DISABLE_SIMD256 := 1
 export LIBCRUX_DISABLE_SIMD128 := 1
-# The installer (user/installer) carries the ESP image, so it is built after it, on its own.
+# The installer (user/installer) carries the start partition's image and the digest of the system's, so it is built after them, on its own.
 INSTALLER := installer
 SELECTOR_IMAGE := build/selector.img
 SELECTOR_SPARSE := build/selector.sparse
 SYSTEM_IMAGE := build/system.img
 SYSTEM_SPARSE := build/system.sparse
+# The system that the last built installer knows: one `make` for two ISOs builds only one installer.
+INSTALLED_SYSTEM := build/system.image
 # The kernel and the programs as they go on a disk or an ISO, without symbols, and the symbols of
 # each build (docs/TESTING.md, "Crash logs").
 PACKED := build/packed
@@ -313,9 +315,11 @@ update-file: esp-image
 installer: esp-image
 	TOREN_SELECTOR_IMAGE=$(abspath $(SELECTOR_SPARSE)) TOREN_SYSTEM_IMAGE=$(abspath $(SYSTEM_SPARSE)) RUSTFLAGS='$(SSE_RUSTFLAGS)' cargo build --locked --manifest-path user/Cargo.toml --release --target $(SSE_TARGET) -p $(INSTALLER)
 	python3 -I tools/system_size.py $(SYSTEM_IMAGE) $(SYSTEM_SPARSE) $(call user_program,$(INSTALLER))
+	cp $(SYSTEM_SPARSE) $(INSTALLED_SYSTEM)
+	truncate -s %4096 $(INSTALLED_SYSTEM)
 
-# The installer with a system for large slots only, for the case `install-nvme` (tests/run.sh), as the file TEST_INSTALLER. The
-# system is a small one, in an image of that size.
+# The installer with a system for large slots only, for the case `install-nvme` (tests/run.sh), and that system: the files
+# `installer` and `system.image` in the folder TEST_INSTALLER. The system is a small one, in an image of that size.
 test-large-installer:
 	rm -rf build/large-slot && mkdir -p build/large-slot/boot/limine
 	cp build/limine-disk.conf build/large-slot/boot/limine/limine.conf
@@ -323,7 +327,10 @@ test-large-installer:
 	python3 -I tools/esp_sparse.py build/system-large.img build/system-large.sparse
 	TOREN_SELECTOR_IMAGE=$(abspath $(SELECTOR_SPARSE)) TOREN_SYSTEM_IMAGE=$(abspath build/system-large.sparse) RUSTFLAGS='$(SSE_RUSTFLAGS)' cargo build --locked --manifest-path user/Cargo.toml --release --target $(SSE_TARGET) -p $(INSTALLER)
 	tools/strip-programs.sh build/large-slot build/large-slot/symbols $(call user_program,$(INSTALLER))
-	cp build/large-slot/$(INSTALLER) "$(TEST_INSTALLER)"
+	mkdir -p "$(TEST_INSTALLER)"
+	cp build/large-slot/$(INSTALLER) "$(TEST_INSTALLER)/installer"
+	cp build/system-large.sparse "$(TEST_INSTALLER)/system.image"
+	truncate -s %4096 "$(TEST_INSTALLER)/system.image"
 	rm -rf build/large-slot build/system-large.img build/system-large.sparse
 
 kernel-selftest:
@@ -373,8 +380,9 @@ define make_iso
 	$(if $(DRIVER_VM),cp $(DRIVER_VM)/driver-vm-licenses.txt $(2)/licenses/driver-vm.txt)
 	$(if $(X11),cp $(addprefix $(X11)/,$(X11_PROGRAMS)) $(2)/boot/user/)
 	$(if $(X11),cp $(X11)/x11-licenses.txt $(2)/licenses/x11.txt)
+	# Whole pages, both of these: the installer reads them where the boot loader puts them (kernel/src/fs.rs).
+	cp $(INSTALLED_SYSTEM) $(2)/boot/user/system.image
 	$(if $(LINUX_APPS),cp $(LINUX_APPS_BUNDLE) $(2)/boot/user/linux-apps.bundle)
-	# A whole number of pages: the installer reads it where the boot loader puts it (kernel/src/fs.rs).
 	$(if $(LINUX_APPS),truncate -s %4096 $(2)/boot/user/linux-apps.bundle)
 	$(if $(LINUX_APPS),cp tools/app-bundle/licenses.txt $(2)/licenses/linux-apps.txt)
 	$(call pack_iso,$(2),$(3))

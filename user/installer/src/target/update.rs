@@ -24,6 +24,7 @@ use super::write::{self, Images};
 use super::*;
 use crate::blockproto::{UPDATE_CONVERT, UPDATE_NONE, UPDATE_SLOTS};
 use crate::boot_slots::{LOCATOR_AT, Locator, Numbers};
+use crate::slot::TOO_LARGE;
 use alloc::vec::Vec;
 use tfs::keys::read_area;
 use tfs::pool::{Pool, PoolError};
@@ -157,6 +158,11 @@ fn old_settings(block: Handle) -> Result<Option<Settings>, &'static str> {
     Ok(read.ok().map(|len| Settings::parse(&file[..len])))
 }
 
+const FINISH_FIRST: &str = "the new system is too large for this disk's system partitions, and an \
+                            earlier update of this disk was cut off. Your files are still there. \
+                            To finish that update, write the earlier version of Toren to a stick \
+                            again, and start the update from it";
+
 /// How the new system gets onto the disk.
 enum Plan {
     /// Into the slot that is not the usual one, on trial. `u64`: where the menu is.
@@ -201,7 +207,7 @@ pub fn update(block: Handle, expected: &str, typed: &str) -> u32 {
         return 1;
     }
     let Some(images) = write::images() else {
-        return 3;
+        return 1;
     };
     let ready = check_files(block)
         .and_then(|()| look(block, disk.update))
@@ -217,7 +223,11 @@ pub fn update(block: Handle, expected: &str, typed: &str) -> u32 {
             } else {
                 numbers(block)?
             };
-            write::check_slot(block, slot, &images, numbers.0)?;
+            write::check_slot(block, slot, &images, numbers.0).map_err(|why| {
+                // This disk does not start, but its files are whole.
+                let unfinished = found.from == From::CutOff && why == TOO_LARGE;
+                if unfinished { FINISH_FIRST } else { why }
+            })?;
             Ok((found, plan, numbers))
         });
     let (mut found, plan, numbers) = match ready {

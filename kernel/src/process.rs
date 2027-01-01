@@ -361,9 +361,9 @@ pub struct Fault {
 
 /// The most threads in one process. All programs together, and one with its copies, have fewer on a small computer (`sched::limit`).
 pub const MAX_THREADS_PER_PROCESS: u32 = 1024;
-/// The largest program image, with the first stack: 128 MiB. The installer carries a whole system,
-/// which can fill a system slot of at most 110 MiB (docs/INSTALLER.md). `tools/system_size.py` has
-/// the same number (`IMAGE_MAX`).
+/// The largest program image, with the first stack: 128 MiB. It was raised for the
+/// installer when that carried a whole system, which is a boot file of its own since 2027-01-01
+/// (docs/INSTALLER.md). `tools/system_size.py` has the same number (`IMAGE_MAX`).
 pub const MAX_IMAGE_PAGES: u64 = 32 * 1024;
 /// What a program of `Account::Trusted` may have: 64 MiB, and more only where
 /// the kernel says so ([`Process::raise_page_limit`]). The reserve

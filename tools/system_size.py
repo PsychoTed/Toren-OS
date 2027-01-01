@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: MIT OR Apache-2.0
 """Check that the system still fits where it has to (make installer).
 
-The installer carries the whole system (user/installer), so it grows with every program. Two limits:
+The installer (user/installer) writes the system, which is a file of its own beside it (`system.image`). Two limits:
 
 * the kernel starts no program image above IMAGE_MAX (`MAX_IMAGE_PAGES` in kernel/src/process.rs);
 * the system has to fit in the image for a system slot (`tools/slot_image.py` chooses between two sizes).
