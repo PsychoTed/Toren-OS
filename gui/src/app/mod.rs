@@ -521,6 +521,17 @@ pub trait App {
         None
     }
 
+    /// What the user has copied or cut here, which the system tells the app's other windows: a path as in [`toren_gui_proto::clip`], and
+    /// whether it was cut. Only an app with the home may say any.
+    fn clip(&self) -> Option<(String, bool)> {
+        None
+    }
+
+    /// The user has copied or cut something in another window, or there is nothing any more.
+    fn clip_changed(&self, _clip: Option<(String, bool)>) -> Option<Self::Message> {
+        None
+    }
+
     /// The answer to [`Task::OpenHome`], once each time.
     fn home_opened(&self, _result: Result<Home, PickError>) -> Option<Self::Message> {
         None
@@ -750,6 +761,8 @@ pub struct Ui<A: App> {
     held: Vec<(u16, KeyEvent)>,
     /// What the window last heard about itself ([`App::activity`]).
     activity: Activity,
+    /// What the app's other windows know of [`App::clip`].
+    clip: Option<(String, bool)>,
     pick: Pick,
     /// The toolkit's own texts, when the window has the app's title bar. An
     /// app that had one when the window opened keeps it: the desktop draws
@@ -850,6 +863,7 @@ impl<A: App> Ui<A> {
             activity: Activity::INITIAL,
             timers: timer::Timers::new(),
             pick: Pick::None,
+            clip: None,
             header,
             state: WindowState::Normal,
             hot: None,
@@ -1277,6 +1291,26 @@ impl<A: App> Ui<A> {
         if let Some(message) = self.app.shortcut(name, bytes) {
             self.send(message);
         }
+    }
+
+    /// What the app's other windows are to hear: `Some(None)` if there is nothing any more.
+    #[allow(clippy::option_option, reason = "nothing new, and nothing any more")]
+    pub fn take_clip(&mut self) -> Option<Option<(String, bool)>> {
+        let clip = self.app.clip();
+        if clip == self.clip {
+            return None;
+        }
+        self.clip.clone_from(&clip);
+        Some(clip)
+    }
+
+    /// What another window of the app has ([`App::clip_changed`]).
+    pub fn set_clip(&mut self, clip: Option<(String, bool)>) {
+        if let Some(message) = self.app.clip_changed(clip) {
+            self.send(message);
+        }
+        // They know it.
+        self.clip = self.app.clip();
     }
 
     /// The answer to [`Task::OpenInApp`] ([`App::opened_in_app`]). Ignored

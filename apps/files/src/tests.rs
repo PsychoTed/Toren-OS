@@ -1834,6 +1834,37 @@ fn shortcut_to(id: &str) -> Vec<u8> {
 }
 
 #[test]
+fn what_is_cut_in_one_window_is_pasted_in_another() {
+    let disk = Disk::with(&["a.txt", "b/", "c->", "d/"]);
+    let (mut from, mut to) = (open(&disk), open(&disk));
+    assert_eq!(from.ui.take_clip(), None);
+    for (name, path) in [("a.txt", "a.txt"), ("b", "b/")] {
+        from.select(name);
+        from.chord(CONTROL, X);
+        let clip = from.ui.take_clip().unwrap();
+        assert_eq!(clip, Some((path.into(), true)));
+        assert_eq!(from.ui.take_clip(), None);
+        to.ui.set_clip(clip);
+        // It has nothing to say about it itself.
+        assert_eq!(to.ui.take_clip(), None);
+        if to.folder().is_empty() {
+            to.select("d");
+            to.tap(ENTER);
+        }
+        to.chord(CONTROL, V);
+        assert_eq!(to.ui.take_clip(), Some(None));
+        from.ui.set_clip(None);
+        assert!(from.ui.app().clip.is_none() && from.ui.take_clip().is_none());
+    }
+    assert_eq!(disk.paths(), ["c", "d", "d/a.txt", "d/b"]);
+    // A link stays in its own window.
+    from.select("c");
+    from.chord(CONTROL, X);
+    assert_eq!(from.ui.take_clip(), None);
+    assert!(from.ui.app().clip.is_some());
+}
+
+#[test]
 fn a_shortcut_starts_its_program_and_shows_its_picture() {
     let disk = on_the_desktop();
     let mut window = desktop(&disk, 800, 600);

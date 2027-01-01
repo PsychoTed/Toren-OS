@@ -1029,6 +1029,15 @@ mod target {
                 {
                     installed.look()?;
                 }
+                // What is cut or copied in a window of Files is for the others too. One that there is no room for hears it later.
+                for connection in slots.iter_mut().flatten() {
+                    let client = &mut connection.client;
+                    if let Some(clip) = compositor.clip_for(client)
+                        && let Ok(memory) = super::shortcut::of_clip(clip)
+                    {
+                        let _ = compositor.give_clip(client, memory);
+                    }
+                }
                 // Something with a program in Files. Nothing is started or asked behind the secure attention view.
                 let mut started = None;
                 if let Some(wanted) = compositor.picker().take_wanted()
