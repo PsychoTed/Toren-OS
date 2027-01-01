@@ -1363,7 +1363,7 @@ mod target {
     /// The pool's device: one type for both, so TFS is compiled once.
     enum Device {
         Ram(MemDevice),
-        Disk(ReadsAhead<WritesTogether<Behind<TwoHands>>>),
+        Disk(Box<ReadsAhead<WritesTogether<Behind<TwoHands>>>>),
     }
 
     impl BlockDevice for Device {
@@ -1414,7 +1414,7 @@ mod target {
             0
         };
         let disk = WritesTogether::new(Behind::new(TwoHands(disk), behind), together);
-        Device::Disk(ReadsAhead::new(disk, most))
+        Device::Disk(Box::new(ReadsAhead::new(disk, most)))
     }
 
     /// The pool on the disk behind `block`, or `None` (with a console line saying why) when
