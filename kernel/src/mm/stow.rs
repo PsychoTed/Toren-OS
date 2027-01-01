@@ -846,12 +846,17 @@ fn end_one() {
     }
 }
 
+/// Of a swap partition, at most this many times the memory is used.
+pub const MOST_TIMES: u64 = 4;
+
 /// The swap service has a disk with room for `pages` pages, and does what `next_write` and `next_read` say from now on. Once.
 pub fn attach(pages: u64, service: &Arc<Process>) -> Result<(), ()> {
-    // Each group has a number that fits in an entry of the page tables, and a place in the lists.
-    let pages = pages.min(u64::from(NONE / 4));
+    let memory = frame::stats().0;
+    // Each group has a number that fits in an entry of the page tables, and a place in the lists. The records stay in memory: with
+    // `MOST_TIMES` they take at most 7 % of it, however large a partition somebody made.
+    let pages = pages.min(u64::from(NONE / 4)).min(memory * MOST_TIMES);
     // There are at most as many groups as the disk and the memory have pages, and each has a record.
-    let records = (pages + frame::stats().0).div_ceil(PER_CHUNK as u64);
+    let records = (pages + memory).div_ceil(PER_CHUNK as u64);
     let promised = pages.checked_sub(records).filter(|left| *left > 0).ok_or(())?;
     let mut out = Vec::new();
     out.try_reserve_exact(BYTES).map_err(|_| ())?;

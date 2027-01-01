@@ -20,6 +20,8 @@ fn open(language: &'static str, disks: Vec<Disk>) -> Test {
 fn own() -> Disk {
     let mut disk = windows();
     disk.parts[1].runs = true;
+    // A little less than 2 GiB, as a computer with so much says.
+    disk.swap = 1950;
     disk
 }
 
@@ -185,5 +187,58 @@ fn every_page_fits_in_every_language() {
         damaged.room = toren_setup::Room::Damaged;
         let mut test = open(language, [damaged].into());
         test.fits("disks-9-damaged");
+        let mut test = open(language, [own()].into());
+        test.click(&say("free"));
+        test.click(&say("act-new"));
+        test.click(&say("for-swap"));
+        test.fits("disks-10-swap");
     }
+}
+
+#[test]
+fn toren_gets_a_swap_partition_that_suits_the_memory() {
+    let mut test = open("en", [windows()].into());
+    test.click("Free");
+    test.click("New partition");
+    assert!(test.has("For Linux") && !test.has("For Toren’s memory"));
+    let mut test = open("en", [own()].into());
+    test.click("Free");
+    test.click("New partition");
+    test.click("For Toren’s memory");
+    assert!(test.has("GiB (empty: all): 2") && test.has("Toren begins to use it at once"));
+    test.click("For Linux");
+    assert!(!test.has("GiB (empty: all): 2"));
+    test.click("For Toren’s memory");
+    test.click("OK");
+    test.click("Next");
+    phase(&test, Phase::Asks, "");
+    test.click("Change the disk");
+    let changes = test.order().changes;
+    let [
+        Change::New {
+            area,
+            format: Format::Swap,
+            name,
+        },
+    ] = &changes[..]
+    else {
+        panic!("{changes:?}");
+    };
+    assert!(name.is_empty());
+    assert_eq!(own().bytes(*area), 2 << 30);
+    // Nothing typed is not the whole disk.
+    let mut test = open("en", [own()].into());
+    test.click("Free");
+    test.click("New partition");
+    test.click("For Toren’s memory");
+    test.press(14);
+    test.click("OK");
+    test.click("Next");
+    phase(&test, Phase::Asks, "");
+    test.click("Change the disk");
+    let changes = test.order().changes;
+    let [Change::New { area, .. }] = &changes[..] else {
+        panic!("{changes:?}");
+    };
+    assert_eq!(own().bytes(*area), 2 << 30);
 }

@@ -99,6 +99,8 @@ numbered! {
         System = 6,
         /// Windows' recovery tools.
         Recovery = 7,
+        /// What programs have in memory and do not use (ADR-0039).
+        Swap = 8,
     }
 }
 
@@ -134,6 +136,8 @@ numbered! {
         Windows = 2,
         /// Left empty for Linux.
         Linux = 3,
+        /// No files: Toren's swap partition ([`Disk::swap`]).
+        Swap = 4,
     }
 }
 
@@ -246,6 +250,9 @@ pub struct Disk {
     pub free: Vec<Range>,
     /// What is free after [`Change::Empty`].
     pub whole: Range,
+    /// How large a swap partition suits the computer, in MiB. 0: there cannot be a new one. It is for the disk inside the computer that
+    /// Toren runs from, when that has none.
+    pub swap: u32,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -597,6 +604,7 @@ impl Disk {
                 write_range(out, *free);
             }
             write_range(out, self.whole);
+            out.u32(self.swap);
         })
     }
 
@@ -627,6 +635,7 @@ impl Disk {
                 })?,
                 free: read_list(from, PARTS_MAX + 1, read_range)?,
                 whole: read_range(from)?,
+                swap: from.u32()?,
             })
         })
     }

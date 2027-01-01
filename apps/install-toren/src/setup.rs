@@ -704,13 +704,34 @@ impl<S: System> Setup<S> {
         });
     }
 
+    /// The size that suits the computer's memory, if the person typed none and there is more room than that.
+    fn suggest_size(&mut self, format: Format) {
+        let Some(item) = self.chosen_item() else {
+            return;
+        };
+        let Some(plan) = &self.plan else { return };
+        let size = u64::from(plan.disk.swap).div_ceil(GIB / MIB);
+        let suggested = size.to_string();
+        let typed = self.fields.get(Field::Part);
+        if format == Format::Swap && typed.is_empty() && size * GIB < plan.disk.bytes(item.area) {
+            self.fields.set(Field::Part, &suggested);
+        } else if format != Format::Swap && self.format == Format::Swap && typed == suggested {
+            self.fields.clear(Field::Part);
+        }
+    }
+
     fn apply(&mut self) {
         let (Some(act), Some(item)) = (self.act, self.chosen_item()) else {
             return;
         };
-        let bytes = gib(self.fields.get(Field::Part));
+        let mut bytes = gib(self.fields.get(Field::Part));
         let name = self.fields.get(Field::Name).trim().to_string();
         let Some(plan) = &mut self.plan else { return };
+        if act == Act::New && self.format == Format::Swap && bytes.is_none() {
+            // More would seldom be of use.
+            let suits = (u64::from(plan.disk.swap) * MIB).next_multiple_of(GIB);
+            bytes = Some(suits.min(plan.disk.bytes(item.area)));
+        }
         let area = item.area;
         if act != Act::Format && bytes.is_some_and(|bytes| bytes > plan.disk.bytes(area)) {
             self.trouble = Some(ids::SIZE_TOO_LARGE);
@@ -1027,7 +1048,7 @@ fn unfit(
     let kind = match format {
         Format::ExFat => Kind::ExFat,
         Format::Fat32 => Kind::Fat32,
-        Format::Windows | Format::Linux => return None,
+        Format::Windows | Format::Linux | Format::Swap => return None,
     };
     if !fat_format::name_fits(kind, name) {
         return Some(match kind {
@@ -1162,6 +1183,7 @@ impl<S: System> App for Setup<S> {
             }
             Msg::Act(act) => self.begin_act(act),
             Msg::Format(format) => {
+                self.suggest_size(format);
                 self.format = format;
                 self.trouble = None;
             }

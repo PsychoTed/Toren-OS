@@ -161,6 +161,8 @@ mod target {
         interrupts: u64,
         /// The last command completed before its interrupt was seen.
         owed: bool,
+        /// The last command got an error as the disk's answer.
+        answered: bool,
         /// How long to wait for an owed interrupt before the next command:
         /// `LATE_IRQ_NS` in the selftest, which counts every interrupt, 0
         /// otherwise. The driver finds completions from the device's own
@@ -184,6 +186,7 @@ mod target {
                 requests: 0,
                 interrupts: 0,
                 owed: false,
+                answered: false,
                 late_irq_ns: if mode == Mode::Selftest {
                     LATE_IRQ_NS
                 } else {
@@ -357,6 +360,8 @@ mod target {
                     "ahci: command {ata:#04x} failed: PxIS={status:#010x} PxTFD={tfd:#06x} PxSERR={:#010x}\n",
                     self.reg(l::P_SERR)
                 ));
+                // Only an error of the command itself, and nothing wrong on the way to the disk.
+                self.answered = status & l::IS_ERRORS == l::IS_TASK_FILE && tfd & l::TFD_ICRC == 0;
                 return Err("device reported an error");
             }
             if self.reg(l::P_CI) & 1 != 0 {
@@ -528,6 +533,26 @@ mod target {
                 l::ATA_FLUSH_CACHE
             };
             self.command(ata, 0, 0, 0, false)
+        }
+
+        /// As AHCI 1.3.1, 6.2.2.1, says after an error: the port is stopped, cleared and started again. Only the link could reset
+        /// a disk that is busy then, and that one does not go on.
+        fn goes_on(&mut self) -> bool {
+            if !core::mem::take(&mut self.answered) {
+                return false;
+            }
+            let command = self.reg(l::P_CMD);
+            self.set(l::P_CMD, command & !l::CMD_ST);
+            if wait_for(STOP_TIMEOUT_NS, || self.reg(l::P_CMD) & l::CMD_CR == 0) != Ok(true) {
+                return false;
+            }
+            self.set(l::P_SERR, self.reg(l::P_SERR));
+            self.clear_status();
+            if self.reg(l::P_TFD) & (l::TFD_BSY | l::TFD_DRQ) != 0 {
+                return false;
+            }
+            self.set(l::P_CMD, self.reg(l::P_CMD) | l::CMD_ST);
+            true
         }
 
         fn fail(&self) {

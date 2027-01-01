@@ -412,7 +412,9 @@ Compressing some of them would make free memory that nobody could be given.
   kernel. After a restart nobody can read the partition, whoever has the disk. Each write has a new nonce (a counter) that the kernel
   remembers with the tag, so a page that was changed, moved or is older than the last write is refused.
 - **Who carries it.** `swap-service` has the call `swap` (66) and the partition server's endpoint `block-swap`, which is the swap partition and nothing else. It sees
-  only encrypted pages. It is a program that Toren itself needs, and has all its memory from the start.
+  only encrypted pages. It is a program that Toren itself needs, and has all its memory before it offers the disk. On a disk without a swap partition it waits
+  until the app Disks has made one (docs/INSTALLER.md, "Disks in the running system"). Of a large partition it uses four times the memory: each page there has a record of 56 bytes
+  that stays in memory.
 - **Back.** The program touches the page, or the kernel does for it: the kernel reads the group if it is on the disk, and gives the
   program its page back with the access it had.
 - **A promise is kept.** `mm/frame.rs` counts what can be stowed and what cannot, and promises no more than that there is always a page to be had: who needs one waits

@@ -5,7 +5,8 @@
 //! service (`disk-protocol.rs`), reached through [`Device`]: the client's window is passed on to
 //! the driver, so data is copied once, between the device and the window. This process parses
 //! the untrusted partition table and holds no DMA grant; the driver parses nothing. Fails
-//! closed: after one device error every later request gets `ERR_IO`.
+//! closed: after one device error every later request gets `ERR_IO`. Blocks that the disk cannot read are no such error (`ERR_UNREADABLE`), but
+//! where the partition table is they are.
 //!
 //! The partition layer runs here, before serving (`gpt.rs`): the client sees only the disk's
 //! Toren TFS partition, with block numbers relative to it, and every request is range-checked
@@ -56,12 +57,12 @@ use crate::disk_protocol::{
 };
 use crate::gpt::{self, Kind, Layout, Table};
 use crate::protocol::{
-    self, BEGIN, BLOCK, CONF_GET, CONF_SET, CREATE, DATA_BASIC, DATA_LINUX, DELETE, DISCARD, EMPTY,
-    ERASE, ERR_BUSY, ERR_DENIED, ERR_IO, ERR_MALFORMED, ERR_NO_VOLUME, ERR_RANGE, ERR_READ_ONLY,
-    FAILURE, FLAG_AUTO_FORMAT, FLAG_FLUSH, FLAG_READ_ONLY, FLUSH, FREE, LABEL, MEND, MOUNTED,
-    OFFER, OK, OPEN, PART_DATA, PART_ESP, PART_OLD_ESP, PART_SLOT_A, PART_SLOT_B, PART_TOREN,
-    PLACE, READ, SPACE, START, TABLE, UPDATE_CONVERT, UPDATE_NONE, UPDATE_REPAIR, UPDATE_SLOTS,
-    WINDOW_BYTES, WRITE,
+    self, AWAIT, BEGIN, BLOCK, CONF_GET, CONF_SET, CREATE, DATA_BASIC, DATA_LINUX, DATA_SWAP,
+    DELETE, DISCARD, EMPTY, ERASE, ERR_BUSY, ERR_DENIED, ERR_IO, ERR_MALFORMED, ERR_NO_VOLUME,
+    ERR_RANGE, ERR_READ_ONLY, ERR_UNREADABLE, FAILURE, FLAG_AUTO_FORMAT, FLAG_FLUSH,
+    FLAG_READ_ONLY, FLUSH, FREE, LABEL, MEND, MOUNTED, OFFER, OK, OPEN, PART_DATA, PART_ESP,
+    PART_OLD_ESP, PART_SLOT_A, PART_SLOT_B, PART_TOREN, PLACE, READ, SPACE, START, TABLE,
+    UPDATE_CONVERT, UPDATE_NONE, UPDATE_REPAIR, UPDATE_SLOTS, WINDOW_BYTES, WRITE,
 };
 use crate::target::report;
 use crate::volume_label;
@@ -122,6 +123,8 @@ pub trait Device {
     /// Read `count` sectors from `sector` into window `slot` at byte `offset`.
     fn read(&mut self, sector: u64, count: u64, slot: u32, offset: u64)
     -> Result<(), &'static str>;
+    /// Asked after a read that failed: whether the disk only cannot read some of the sectors, and takes more requests.
+    fn goes_on(&self) -> bool;
     /// Write `count` sectors from window `slot` at byte `offset`.
     fn write(
         &mut self,
@@ -868,9 +871,11 @@ fn serve_loop(
 ) -> Result<(), &'static str> {
     let [request, reply] = buffers;
     let mut sources = Sources::new(endpoint, others, works, name);
+    // Waits for a swap partition (`AWAIT`).
+    let mut waits: Option<ReplyToken> = None;
     loop {
         let mut message = Message::new(request).map_err(|_| "message buffer")?;
-        let (source, mut token) = match sources.next(&mut message)? {
+        let (source, token) = match sources.next(&mut message)? {
             Event::Call(Source::Main, token) if state.mode == Mode::Manage => {
                 (Source::Manage, token)
             }
@@ -903,6 +908,17 @@ fn serve_loop(
             }
             _ => None,
         };
+        if let (Source::Swap, Some((AWAIT, _, 0)), false, None) =
+            (source, decoded, window.is_some(), &waits)
+            && !state.failed
+            && swap_partition(disk, state, request, name) == Err(ERR_NO_VOLUME)
+        {
+            report(format_args!(
+                "{name}: no swap partition: programs share the memory there is\n"
+            ));
+            waits = Some(token);
+            continue;
+        }
         let capacity = token.capacity().max(HEADER_SIZE);
         let out = &mut reply[HEADER_SIZE..capacity];
         let result = match (source, decoded) {
@@ -1061,16 +1077,35 @@ fn serve_loop(
             }
             Err(_) => (FAILURE, 0),
         };
-        let mut answer = Message::new(reply).map_err(|_| "message buffer")?;
-        if HEADER_SIZE + len <= token.capacity() {
-            let size =
-                protocol::encode(answer.buffer_mut(), op, len).map_err(|_| "reply encoding")?;
-            answer.set_len(size).map_err(|_| "reply length")?;
+        send(token, reply, op, len)?;
+        let changed = source == Source::Manage
+            && matches!(decoded, Some((CREATE | DELETE | EMPTY | MEND, _, _)));
+        if changed
+            && op == OK
+            && waits.is_some()
+            && swap_partition(disk, state, request, name).is_ok()
+            && let Some(token) = waits.take()
+        {
+            send(token, reply, OK, 0)?;
         }
-        match token.reply_in_time(answer) {
-            Ok(()) | Err(Error::PeerDead) => {}
-            Err(_) => return Err("reply failed"),
-        }
+    }
+}
+
+/// The reply whose `len` bytes after the header are in the buffer.
+fn send(
+    mut token: ReplyToken,
+    reply: &mut [u8; MAX_MESSAGE],
+    op: u32,
+    len: usize,
+) -> Result<(), &'static str> {
+    let mut answer = Message::new(reply).map_err(|_| "message buffer")?;
+    if HEADER_SIZE + len <= token.capacity() {
+        let size = protocol::encode(answer.buffer_mut(), op, len).map_err(|_| "reply encoding")?;
+        answer.set_len(size).map_err(|_| "reply length")?;
+    }
+    match token.reply_in_time(answer) {
+        Ok(()) | Err(Error::PeerDead) => Ok(()),
+        Err(_) => Err("reply failed"),
     }
 }
 
@@ -1275,6 +1310,20 @@ fn partitions(
             let (kind, called) = match kind {
                 DATA_BASIC => (gpt::MS_BASIC_DATA, "Basic data partition"),
                 DATA_LINUX => (gpt::LINUX_FS, "Linux filesystem"),
+                // One, on the disk that Toren runs from, where `swap_partition` finds it.
+                DATA_SWAP if state.mode == Mode::Serve && state.blocks > 0 => {
+                    let mut has = false;
+                    let listed = gpt::entries(&mut Raw(disk), &table, 0, scratch, |e| {
+                        has |= e.kind == gpt::TOREN_SWAP;
+                        !has
+                    });
+                    device(state, listed, name)?;
+                    if has {
+                        return Err(ERR_DENIED);
+                    }
+                    (gpt::TOREN_SWAP, gpt::SWAP_NAME)
+                }
+                DATA_SWAP => return Err(ERR_DENIED),
                 _ => return Err(ERR_MALFORMED),
             };
             let mut inside = false;
@@ -1503,7 +1552,7 @@ fn block_io(
     } else {
         disk.write(sector, count, slot, offset)
     };
-    device(state, done, name)
+    moved(disk, state, op, done, name)
 }
 
 /// Where the partition with this number is, and its GUID.
@@ -1702,6 +1751,12 @@ fn swap_request(
         return Err(ERR_IO);
     }
     match (op, payload.len(), window.take()) {
+        (AWAIT, 0, None) => match swap_partition(disk, state, scratch, name) {
+            Ok(_) => Ok(0),
+            // `serve_loop` keeps the first one that waits.
+            Err(ERR_NO_VOLUME) => Err(ERR_BUSY),
+            Err(why) => Err(why),
+        },
         (OPEN, 0, Some(window)) if out.len() >= OPENED => {
             state.swap = None;
             let (first, blocks) = match swap_partition(disk, state, scratch, name) {
@@ -2045,7 +2100,7 @@ fn fat_writable(
     let size = disk.sector_size() as usize;
     let boot = &mut scratch[..size];
     let read = disk.read_buf(first, boot);
-    device(state, read, name)?;
+    moved(disk, state, READ, read, name)?;
     if !gpt::fat_boot_sector(boot) {
         return Err(ERR_DENIED);
     }
@@ -2170,7 +2225,7 @@ fn foreign_io(
     } else {
         disk.read(at, count, slot, offset)
     };
-    device(state, done, name)
+    moved(disk, state, op, done, name)
 }
 
 /// `READ`, `WRITE`, `FLUSH` and `DISCARD` after `OPEN`.
@@ -2216,7 +2271,7 @@ fn request_op(
             } else {
                 disk.write(sector, sectors, SLOT_MAIN, offset)
             };
-            device(state, done, name)
+            moved(disk, state, op, done, name)
         }
         FLUSH if payload.is_empty() => {
             if state.failed {
@@ -2403,7 +2458,7 @@ fn label(
     let (kind, label) = match looked {
         Ok(found) => found,
         Err(error) => {
-            device(state, Err(error), name)?;
+            moved(disk, state, READ, Err(error), name)?;
             return Err(ERR_IO);
         }
     };
@@ -2423,6 +2478,20 @@ fn attach(disk: &mut impl Device, state: &mut State, slot: u32, window: Handle) 
     }
     state.windows[slot as usize] = attached?;
     Ok(())
+}
+
+/// The result of a `READ` or `WRITE` of what a partition holds, not of the partition table. Blocks that cannot be read do not stop the disk.
+fn moved(
+    disk: &impl Device,
+    state: &mut State,
+    op: u32,
+    done: Result<(), &'static str>,
+    name: &str,
+) -> Result<usize, u32> {
+    if op == READ && done.is_err() && disk.goes_on() {
+        return Err(ERR_UNREADABLE);
+    }
+    device(state, done, name)
 }
 
 /// A device result: the first error stops the device for good.
