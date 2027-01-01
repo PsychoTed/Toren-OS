@@ -7,6 +7,7 @@
 //! | `<id>/about` | the file that it came as: SHA-256, and the name in a line of its own. The program cannot reach it |
 //! | `<id>/engine` | what it runs in, if that is not Wine because of what it draws with, or the user has chosen: the [`Engine`]'s number |
 //! | `<id>/rights` | what the user lets it do, if that is not what programs may do at first (`app_rights.rs`) |
+//! | `<id>/desktop` | the shortcuts that its installer wanted on the desktop and that have been there, a line for each |
 //! | `<id>/data/` | what it sees as its home, with Wine's folder and in that its `C:` |
 //! | `<id>/cache/` | as other apps have it |
 //! | `.old/` | those that the user removed, until their files are gone. |
@@ -42,6 +43,9 @@ const OPENS: &str = ".opens";
 const DATA: &str = "data";
 const ABOUT: &str = "about";
 const ENGINE: &str = "engine";
+const HAD_DESKTOP: &str = "desktop";
+/// So many shortcuts a program can put on the desktop, ever. An installer makes one or two, and the desktop is the user's.
+const MOST_ON_DESKTOP: usize = 8;
 const DRIVE: &str = "drive_c";
 /// The name beside [`PREFIX`] of a `C:` that is about to take its place.
 const TAKEN: &str = ".wine-new";
@@ -52,6 +56,8 @@ const DOWNLOADS: &str = "downloads";
 const SHARED: &str = "ProgramData/Microsoft/Windows/Start Menu/Programs";
 const USERS: &str = "users";
 const OWN: &str = "AppData/Roaming/Microsoft/Windows/Start Menu/Programs";
+/// Where they put them if they are to be on the desktop.
+const DESKTOP: &str = "Desktop";
 /// The most of a file in one message to write it: before it come the message's own head, the file and the place in it.
 const PIECE: usize = MAX_MESSAGE - HEADER_SIZE - 16;
 /// Read by everybody, written by the owner, as on Linux.
@@ -65,6 +71,9 @@ pub(super) struct Programs {
     tree: OwnedHandle,
     root: u64,
 }
+
+/// What to do with the path of a shortcut. `true`: there is no need to look at more.
+type Each<'a> = &'a mut dyn FnMut(&str) -> Result<bool, Failed>;
 
 /// Something in a folder.
 struct Entry {
@@ -396,19 +405,54 @@ impl Programs {
         self.rename(data, TAKEN, data, PREFIX)
     }
 
-    /// The shortcut in the Start menu, or in a folder there, at `number`, of all that the program has: the path in its `C:`.
+    /// The program's shortcut at `number`, the path in its `C:`: first those in the Start menu, and then those that are only on the
+    /// desktop.
     #[inline(never)]
     fn shortcut(&self, program: &str, mut number: u32) -> Result<Option<Arguments>, Failed> {
-        let drive = text(format_args!("{program}/{DATA}/{PREFIX}/{DRIVE}"))?;
-        let Some(drive) = self.walk(self.root, drive.as_str())? else {
+        let Some(drive) = self.drive(program)? else {
             return Ok(None);
         };
-        let shared = text(format_args!("{SHARED}"))?;
-        if let found @ Some(_) = self.shortcut_in(drive.node, shared, &mut number)? {
-            return Ok(found);
+        let mut found = None;
+        let mut pass = |path: &str| {
+            if number == 0 {
+                found = Some(text(format_args!("{path}"))?);
+                return Ok(true);
+            }
+            number -= 1;
+            Ok(false)
+        };
+        if !self.in_menu(drive, &mut pass)? {
+            self.on_desktop(drive, &mut |path| {
+                // One to a place that is not in the `C:` starts nothing.
+                let is_more = self.entry_of(drive, path)?.is_none()
+                    && self.program_of(drive, path)?.is_some();
+                if is_more { pass(path) } else { Ok(false) }
+            })?;
         }
-        let Some(users) = self.look(drive.node, USERS)? else {
-            return Ok(None);
+        Ok(found)
+    }
+
+    fn drive(&self, program: &str) -> Result<Option<u64>, Failed> {
+        let drive = text(format_args!("{program}/{DATA}/{PREFIX}/{DRIVE}"))?;
+        Ok(self
+            .walk(self.root, drive.as_str())?
+            .map(|drive| drive.node))
+    }
+
+    /// Give `each` the shortcuts of the Start menu and of the folders right in it, until it says `true`. Whether it did.
+    fn in_menu(&self, drive: u64, each: Each) -> Result<bool, Failed> {
+        Ok(self.shortcuts_in(drive, SHARED, true, each)?
+            || self.for_users(drive, OWN, true, each)?)
+    }
+
+    /// The same for the desktop. The folder of all users is that of a user called `Public`.
+    fn on_desktop(&self, drive: u64, each: Each) -> Result<bool, Failed> {
+        self.for_users(drive, DESKTOP, false, each)
+    }
+
+    fn for_users(&self, drive: u64, own: &str, deep: bool, each: Each) -> Result<bool, Failed> {
+        let Some(users) = self.look(drive, USERS)? else {
+            return Ok(false);
         };
         for index in 0.. {
             let Some((_, user)) = self.at(users.node, index)? else {
@@ -417,68 +461,124 @@ impl Programs {
             if user.as_str().is_empty() {
                 continue;
             }
-            let own = text(format_args!("{USERS}/{}/{OWN}", user.as_str()))?;
-            if let found @ Some(_) = self.shortcut_in(drive.node, own, &mut number)? {
-                return Ok(found);
+            let own = text(format_args!("{USERS}/{}/{own}", user.as_str()))?;
+            if self.shortcuts_in(drive, own.as_str(), deep, each)? {
+                return Ok(true);
             }
         }
-        Ok(None)
+        Ok(false)
     }
 
-    /// `number` counts down for each that is passed.
-    fn shortcut_in(
-        &self,
-        drive: u64,
-        menu: Arguments,
-        number: &mut u32,
-    ) -> Result<Option<Arguments>, Failed> {
-        let Some(folder) = self.walk(drive, menu.as_str())? else {
-            return Ok(None);
+    /// `deep`: also those in the folders there.
+    fn shortcuts_in(&self, drive: u64, path: &str, deep: bool, each: Each) -> Result<bool, Failed> {
+        let Some(folder) = self.walk(drive, path)? else {
+            return Ok(false);
         };
         for index in 0.. {
             let Some((kind, name)) = self.at(folder.node, index)? else {
                 break;
             };
             // A path that is too long for a line is none that could start.
-            let path = text(format_args!("{}/{}", menu.as_str(), name.as_str()));
-            let Some(path) = path.ok().filter(|_| !name.as_str().is_empty()) else {
+            let own = text(format_args!("{path}/{}", name.as_str()));
+            let Some(own) = own.ok().filter(|_| !name.as_str().is_empty()) else {
                 continue;
             };
-            if kind == protocol::KIND_DIR {
-                if let found @ Some(_) = self.shortcut_here(drive, &path, number)? {
-                    return Ok(found);
-                }
-            } else if is_shortcut(name.as_str()) {
-                if *number == 0 {
-                    return Ok(Some(path));
-                }
-                *number -= 1;
+            let is_found = if kind == protocol::KIND_DIR {
+                deep && self.shortcuts_in(drive, own.as_str(), false, each)?
+            } else {
+                is_shortcut(name.as_str()) && each(own.as_str())?
+            };
+            if is_found {
+                return Ok(true);
             }
         }
-        Ok(None)
+        Ok(false)
     }
 
-    fn shortcut_here(
-        &self,
-        drive: u64,
-        menu: &Arguments,
-        number: &mut u32,
-    ) -> Result<Option<Arguments>, Failed> {
-        let Some(folder) = self.walk(drive, menu.as_str())? else {
+    /// The shortcut in the Start menu to the same program as this one on the desktop: the one with its name, or else the first one
+    /// that starts the same file.
+    #[inline(never)]
+    fn entry_of(&self, drive: u64, path: &str) -> Result<Option<Arguments>, Failed> {
+        let mut found = None;
+        let by_name = self.in_menu(drive, &mut |entry| {
+            let is_same = file_of(entry).eq_ignore_ascii_case(file_of(path));
+            if is_same {
+                found = Some(text(format_args!("{entry}"))?);
+            }
+            Ok(is_same)
+        })?;
+        if by_name {
+            return Ok(found);
+        }
+        let Some(program) = self.program_of(drive, path)? else {
             return Ok(None);
         };
-        for index in 0.. {
-            let Some((_, name)) = self.at(folder.node, index)? else {
-                break;
-            };
-            if is_shortcut(name.as_str()) {
-                if *number == 0 {
-                    return Ok(text(format_args!("{}/{}", menu.as_str(), name.as_str())).ok());
-                }
-                *number -= 1;
+        self.in_menu(drive, &mut |entry| {
+            let own = self.program_of(drive, entry)?;
+            let is_same = own.is_some_and(|own| own.path().eq_ignore_ascii_case(program.path()));
+            if is_same {
+                found = Some(text(format_args!("{entry}"))?);
             }
+            Ok(is_same)
+        })?;
+        Ok(found)
+    }
+
+    /// Which program the shortcut at `path` starts.
+    fn program_of(&self, drive: u64, path: &str) -> Result<Option<windows_icon::Place>, Failed> {
+        match self.walk(drive, path)? {
+            Some(link) => self.target(link.node),
+            None => Ok(None),
         }
-        Ok(None)
+    }
+
+    /// Whether the installer has put the program with this id ([`Self::next`]) on the desktop too, and it has not been on Toren's yet.
+    #[inline(never)]
+    pub(super) fn wants_desktop(&self, id: &str) -> Result<bool, Failed> {
+        let (program, path) = shortcut_of(id)?;
+        let Some(drive) = self.drive(program)? else {
+            return Ok(false);
+        };
+        let mut had = [0; PIECE];
+        let had = self.had_desktop(program, &mut had)?;
+        if had.lines().any(|own| own == path) || had.lines().count() >= MOST_ON_DESKTOP {
+            return Ok(false);
+        }
+        self.on_desktop(drive, &mut |own| {
+            Ok(own == path
+                || self
+                    .entry_of(drive, own)?
+                    .is_some_and(|entry| entry.as_str() == path))
+        })
+    }
+
+    /// The shortcuts that have been on Toren's desktop, a line for each.
+    fn had_desktop<'a>(&self, program: &str, out: &'a mut [u8]) -> Result<&'a str, Failed> {
+        let path = text(format_args!("{program}/{HAD_DESKTOP}"))?;
+        let Some(file) = self.walk(self.root, path.as_str())? else {
+            return Ok("");
+        };
+        let len = self.head(file.node, out)?;
+        Ok(core::str::from_utf8(&out[..len]).unwrap_or_default())
+    }
+
+    /// The program with this id gets its shortcut on Toren's desktop now, and [`Self::wants_desktop`] says no from now on.
+    #[inline(never)]
+    pub(super) fn set_on_desktop(&self, id: &str) -> Result<(), Failed> {
+        if !self.wants_desktop(id)? {
+            return Err(Failed::File(protocol::ERR_NOT_FOUND));
+        }
+        let (program, path) = shortcut_of(id)?;
+        let folder = self.folder(self.root, program)?;
+        let (file, end) = match self.look(folder, HAD_DESKTOP)? {
+            Some(file) => {
+                let mut had = [0; PIECE];
+                (file.node, self.head(file.node, &mut had)?)
+            }
+            None => (self.create(folder, HAD_DESKTOP, protocol::KIND_FILE)?, 0),
+        };
+        let line = text(format_args!("{path}\n"))?;
+        self.write(file, end as u64, line.as_str().as_bytes())
     }
 
     /// The next entry for the Apps menu, from `index` on: where to look for the one after it, the id and the shortcut's name.
@@ -787,9 +887,13 @@ fn shortcut_of(id: &str) -> Result<(&str, &str), Failed> {
     parts.ok_or(Failed::File(protocol::ERR_NOT_FOUND))
 }
 
+fn file_of(path: &str) -> &str {
+    path.rsplit('/').next().unwrap_or_default()
+}
+
 /// What the user knows a shortcut by.
 fn name_of(path: &str) -> Option<Name> {
-    let name = path.rsplit('/').next().unwrap_or_default();
+    let name = file_of(path);
     Name::clean(name.rsplit_once('.').map_or(name, |(name, _)| name))
 }
 

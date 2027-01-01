@@ -427,6 +427,15 @@ impl<C: Channel> Member<C> {
         (at, size.saturating_sub(at).min(len) as usize)
     }
 
+    /// As [`Files::take_position`].
+    pub fn take(&mut self, open: OpenFile, len: u64, size: u64) -> Option<(u64, u64)> {
+        if len <= MAX_PIECE as u64 || self.own_position(open).is_some() {
+            return None;
+        }
+        let at: u64 = self.ask(&Call::MoveOn { open, len, size });
+        Some((at, at.saturating_add(len).min(size).max(at)))
+    }
+
     /// The position of an open file that only this process has. After reading or writing there, add to it.
     pub fn own_position(&mut self, open: OpenFile) -> Option<&mut u64> {
         self.own
@@ -937,6 +946,32 @@ impl<C: Channel> Files for Member<C> {
             *position = position.saturating_add(n as u64);
         }
         Ok(n)
+    }
+
+    fn take_position(
+        &mut self,
+        open: OpenFile,
+        file: Node,
+        len: u64,
+        how: End,
+    ) -> Result<Option<(u64, u64)>, HostError> {
+        if len <= MAX_PIECE as u64 || self.own_position(open).is_some() {
+            return Ok(None);
+        }
+        let size = match how {
+            End::Read => self.metadata(file)?.size,
+            End::Write => u64::MAX,
+        };
+        Ok(self.take(open, len, size))
+    }
+
+    fn give_back_position(&mut self, open: OpenFile, from: u64, to: u64) {
+        match self.own_position(open) {
+            // The others have closed it meanwhile.
+            Some(position) if *position == from => *position = to,
+            Some(_) => {}
+            None => self.tell(&Call::MoveBack { open, from, to }),
+        }
     }
 
     fn write_next(&mut self, open: OpenFile, file: Node, data: &[u8]) -> Result<usize, HostError> {

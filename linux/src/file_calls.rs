@@ -11,6 +11,7 @@ use crate::netlink::asks_for_interface;
 use crate::paths::{Found, Location, allowed, resolve};
 use crate::shared::{is_card, is_in_memory};
 use crate::system_files::{NOWHERE, is_system};
+use crate::threads::Taken;
 use crate::watching::{folder_bit, opened};
 use crate::{
     Clock, End, Entry, Errno, FileEvent, Files, Flow, Host, HostError, Kind, Later, Metadata, Node,
@@ -681,6 +682,7 @@ impl Process {
         let mut buf = Vec::new();
         let all = self.call().all;
         let mut done = self.already_done(len);
+        let (start, len) = self.taken_from(start, done, len);
         while done < len {
             let at = addr.saturating_add(done);
             let room = self
@@ -726,6 +728,66 @@ impl Process {
         done
     }
 
+    /// Do `work`, which transfers `len` bytes at the position of a file, and so that other processes with the same open file find
+    /// it done as a whole, or not yet (DOS-358). On Linux the call holds the position. Here it takes its part first.
+    fn as_one<H: Host>(
+        &mut self,
+        host: &mut H,
+        fd: u64,
+        len: u64,
+        how: End,
+        work: impl FnOnce(&mut Self, &mut H) -> Reply,
+    ) -> Reply {
+        let open = self.files.get(fd)?;
+        let (shared, may) = match how {
+            End::Read => (open.shared, open.readable()),
+            End::Write => (open.shared, open.writable()),
+        };
+        let file = match open.object {
+            Object::File(node) if may && !is_system(node) => node,
+            _ => return work(self, host),
+        };
+        let appends = how == End::Write && host.files().open_flags(shared) & raw::O_APPEND != 0;
+        // Not when it is repeated.
+        if !appends && self.call().taken.is_none() && self.call().done == 0 {
+            // What is wrong the first step says too.
+            let len = len.min(MAX_TRANSFER);
+            let taken = host.files().take_position(shared, file, len, how);
+            let taken = taken.ok().flatten();
+            self.call().taken = taken.map(|(start, end)| Taken {
+                open: shared,
+                start,
+                end,
+            });
+        }
+        let reply = work(self, host);
+        if !matches!(reply, Err(Errno::WAIT))
+            && let Some(taken) = self.call().taken.take().filter(|t| t.open == shared)
+        {
+            let to = taken.start.saturating_add(self.call().done);
+            if to < taken.end {
+                host.files().give_back_position(shared, taken.end, to);
+            }
+        }
+        reply
+    }
+
+    /// Where a transfer of `len` bytes that begins at `start`, and of which `done` are done, really goes, and how long it is: in
+    /// the part that its call has taken, if it has.
+    fn taken_from(&mut self, start: At, done: u64, len: u64) -> (At, u64) {
+        let call = self.call();
+        match (start, call.taken) {
+            (At::Next(open), Some(taken)) if open == taken.open => {
+                let next = taken.start.saturating_add(call.done);
+                let left = taken.end.saturating_sub(next);
+                // With what other buffers of the call hold, and without what this one does.
+                let first = next.saturating_sub(done);
+                (At::Offset(first), len.min(done.saturating_add(left)))
+            }
+            _ => (start, len),
+        }
+    }
+
     /// Write from the program's memory, at `offset` or at the file's own position. What is in several `parts` goes together:
     /// a reader of the pipe gets no half of what has room in it, nor does another writer come between.
     fn write_at(
@@ -754,10 +816,10 @@ impl Process {
         if matches!(&file, Object::Socket(socket) if socket.connection().is_none()) {
             return Err(Errno::ENOTCONN);
         }
-        let len = parts.iter().map(|[_, len]| *len).sum::<u64>();
-        let len = len.min(MAX_TRANSFER);
+        let len = total(parts).min(MAX_TRANSFER);
         let mut buf = Vec::new();
         let mut done = self.already_done(len);
+        let (start, len) = self.taken_from(start, done, len);
         while done < len {
             let most = len.saturating_sub(done).min(CHUNK);
             let step = self.gather(host, parts, done, most, &mut buf);
@@ -824,21 +886,36 @@ impl Process {
                 _ => self.receive_message(host, fd, &[[addr, len]]),
             };
         }
-        self.read_at(host, fd, addr, len, None)
+        self.as_one(host, fd, len, End::Read, |process, host| {
+            process.read_at(host, fd, addr, len, None)
+        })
     }
 
     pub(crate) fn write(&mut self, host: &mut impl Host, fd: u64, addr: u64, len: u64) -> Reply {
         if self.has_messages(fd) {
             return self.send_message(host, fd, &[[addr, len]]);
         }
-        self.write_at(host, fd, &[[addr, len]], None)
+        self.write_parts(host, fd, &[[addr, len]])
+    }
+
+    /// At the position of the file, if it has one.
+    fn write_parts(&mut self, host: &mut impl Host, fd: u64, parts: &[[u64; 2]]) -> Reply {
+        let len = total(parts);
+        self.as_one(host, fd, len, End::Write, |process, host| {
+            process.write_at(host, fd, parts, None)
+        })
     }
 
     pub(crate) fn readv(&mut self, host: &mut impl Host, [fd, vectors, count]: [u64; 3]) -> Reply {
-        if !self.has_messages(fd) {
-            return self.vectored(host, fd, vectors, count, Self::read);
-        }
         let parts = self.vectors(host, vectors, count)?;
+        if !self.has_messages(fd) {
+            return self.as_one(host, fd, total(&parts), End::Read, |process, host| {
+                let read = |process: &mut Self, host: &mut _, fd, addr, len| {
+                    process.read_at(host, fd, addr, len, None)
+                };
+                process.vectored(host, fd, vectors, count, read)
+            });
+        }
         if parts.iter().all(|[_, len]| *len == 0) {
             return Ok(0);
         }
@@ -857,7 +934,7 @@ impl Process {
         let parts = self.vectors(host, vectors, count)?;
         match self.has_messages(fd) {
             true => self.send_message(host, fd, &parts),
-            false => self.write_at(host, fd, &parts, None),
+            false => self.write_parts(host, fd, &parts),
         }
     }
 
@@ -2234,6 +2311,13 @@ fn time_argument(raw_time: &[u8], now: u64) -> Result<Option<u64>, Errno> {
             .map(Some)
             .ok_or(Errno::EINVAL),
     }
+}
+
+/// How much is in these parts of the memory.
+fn total(parts: &[[u64; 2]]) -> u64 {
+    parts
+        .iter()
+        .fold(0, |sum, [_, len]| sum.saturating_add(*len))
 }
 
 /// Where a transfer happens.

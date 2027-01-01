@@ -16,7 +16,7 @@ Wine asks a lot. While Steam for Windows starts, one of its threads goes through
 
 ## Decision
 
-1. The Linux library keeps the answers about names, about what a file is (`stat`) and about where links lead, and uses them again as long as they are true.
+1. The Linux library keeps the answers about names, about what a file is (`stat`), about where links lead and about what a folder contains, and uses them again as long as they are true.
 2. `tfs-server` says when they are not, with **counts on a page of memory** that the program can read and only the server can write (`TREE_COUNTS`). There is one
    page for each opened folder ("tree"). An app has its own, and never sees that of another app.
 3. The page has 512 counts. The first is for the whole tree. Each node has one of the others, by its number, which it shares with some more nodes.
@@ -29,7 +29,7 @@ A program that asks fewer than 32 questions never gets a page.
 
 - **The right to do anything.** Opening, reading, writing, creating, renaming and removing always go to the server, which checks them as before. What is kept only answers what
   something is called and what it looks like.
-- What a folder contains as a list, and the user's picked files' own folder, which is not on the disk.
+- The user's picked files' own folder, which is not on the disk.
 - Anything in a program that is confined (ADR-0063). Its door does not give the page, so it asks each time.
 
 ## What an app can find out

@@ -1348,6 +1348,18 @@ fn positions() {
     assert_eq!(child.move_on(kept, 9, 8), (8, 0));
     assert_eq!(parent.move_on(kept, 9, 3), (8, 0));
     assert_eq!(child.open_state(kept).position, 8);
+
+    // A call of several steps takes its part, and gives back what it did not need if nobody has gone on from there.
+    let len = super::group::MAX_PIECE as u64 + 1;
+    assert_eq!(child.take(kept, len - 1, u64::MAX), None);
+    assert_eq!(child.take(kept, len, u64::MAX), Some((8, 8 + len)));
+    assert_eq!(parent.take(kept, len, len + 20), Some((8 + len, len + 20)));
+    child.give_back_position(kept, 8 + len, 9);
+    child.flush();
+    assert_eq!(parent.open_state(kept).position, len + 20);
+    parent.give_back_position(kept, len + 20, len + 10);
+    parent.flush();
+    assert_eq!(child.open_state(kept).position, len + 10);
 }
 
 /// Abstract names of sockets belong to a namespace for the network, which copies share.
@@ -1844,6 +1856,11 @@ fn call() -> impl Strategy<Value = Call<'static>> {
             open,
             len,
             size
+        }),
+        (open.clone(), any::<[u64; 2]>()).prop_map(|(open, [from, to])| Call::MoveBack {
+            open,
+            from,
+            to
         }),
         open.prop_map(|open| Call::WriteNext {
             open,

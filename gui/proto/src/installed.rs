@@ -4,7 +4,7 @@
 //!
 //! | Op | Request | Answer |
 //! |---|---|---|
-//! | 1 `APP` | the user's language in two letters (`sv`) and `u32` where to look: 0 for the first app | `u32` where to look for the next one, `u8` 1 if it opens files that the user chooses, else 0, `u8` the [`rights`] that it asks for and `u8` those that it has, with [`rights::SAID`], `u8` the [`Kind`] of the group it is in: what the user has chosen, or else what its maker says, `u8` the id's length, the id and the name, in that language if the app has one; empty if there are no more |
+//! | 1 `APP` | the user's language in two letters (`sv`) and `u32` where to look: 0 for the first app | `u32` where to look for the next one, `u8` 1 if it opens files that the user chooses, else 0, `u8` the [`rights`] that it asks for and `u8` those that it has, with [`rights::SAID`], `u8` the [`Kind`] of the group it is in: what the user has chosen, or else what its maker says, `u8` 1 if its installer wants a shortcut on the desktop that has not been there ([`App::desktop`]), else 0, `u8` the id's length, the id and the name, in that language if the app has one; empty if there are no more |
 //! | 2 `START` | the user's language in two letters (`sv`), `u8` the length of the keyboard layout's name, the name (`se`), the app's id, and before the language the theme's colours and after it `u8` what a Windows program runs in ([`Engine`], or 0 for what it says of itself), with an endpoint for its windows ([`crate::windows`], send) | `u8` an [`Outcome`], and with [`Outcome::NoProton`] the id to start it with |
 //! | 4 `START_FILE` | the theme's colours, the user's language in two letters and the name of the keyboard layout, with the endpoint for its windows and then the file that the user chose, to read (`READ_AT` of the file service) | as `START` |
 //! | 5 `OPEN` | as `START_FILE`, for a Windows program, and after the layout, with its length before it, the name of the file | as `START`, and then the id of the Windows program ([`own_id`]) |
@@ -17,6 +17,7 @@
 //! | 12 `GROUP` | `u8` a [`Kind`] and an app's id ([`own_id`]), also one of Toren's own: the user wants it in that group of the menu from now on. 0: which group did the user choose? | `u8` the [`Kind`] that the user has chosen for it, 0 for none, also if it could not be saved |
 //! | 13 `PINNED` | `u32` a place in the dock, from 0 | the id of the installed program that the user has pinned there, also if it is not installed any more; empty after the last |
 //! | 14 `PIN` | `u8` 1 and the id of an installed program: pin it, last; or 0 and the id: not any more | `u8` 1 if that was done, else 0 |
+//! | 15 `ON_DESKTOP` | the id of an installed program that got its shortcut on the desktop ([`App::desktop`]): do not ask for that again | `u8` 1 if that was written down, else 0 |
 //! | 3 `ICON` | the app's id | nothing, with a memory object to read if it has an icon that can be shown: `u32` width, `u32` height, eight bytes of nothing, and four bytes (red, green, blue, opacity) for each pixel |
 //!
 //! The icon has [`EDGE`] pixels on each side. It is a stranger's picture, decoded by a process that gets nothing but the file.
@@ -26,7 +27,7 @@
 use libtoren::wire::{DecodeError, HEADER_SIZE, Packet, header};
 
 pub const PROTOCOL: u16 = 14;
-pub const VERSION: u16 = 15;
+pub const VERSION: u16 = 16;
 /// As long as a file's name can be.
 pub const ID: usize = 255;
 /// More than fits in a row of the menu.
@@ -65,6 +66,7 @@ const RUNS: u32 = 11;
 const GROUP: u32 = 12;
 const PINNED: u32 = 13;
 const PIN: u32 = 14;
+const ON_DESKTOP: u32 = 15;
 
 /// The groups that the menu has its programs in. Where a program is says nothing about what it may do: its maker chooses what it is,
 /// and the user can move it.
@@ -304,6 +306,10 @@ pub enum Request<'a> {
         id: &'a str,
         on: bool,
     },
+    /// This installed program gets its shortcut on the desktop now, and not again ([`App::desktop`]).
+    OnDesktop {
+        id: &'a str,
+    },
     /// A program that is not installed (ADR-0045 section 8).
     StartFile {
         colours: Colours,
@@ -539,6 +545,7 @@ impl<'a> Request<'a> {
             | Request::Group { .. }
             | Request::Pinned { .. }
             | Request::Pin { .. }
+            | Request::OnDesktop { .. }
             | Request::Forget { .. } => 0,
             Request::Start { .. } => 1,
             Request::StartFile { .. } | Request::Open { .. } | Request::OpenWith { .. } => 2,
@@ -592,6 +599,7 @@ impl<'a> Request<'a> {
             }
             Request::Icon { id } => encode_text(ICON, id, out),
             Request::Remove { id } => encode_text(REMOVE, id, out),
+            Request::OnDesktop { id } => encode_text(ON_DESKTOP, id, out),
             Request::Rights { id, has } => {
                 let len = header(out, PROTOCOL, VERSION, RIGHTS, 0, 2 + id.len())?;
                 let (first, rest) = out[HEADER_SIZE..len].split_at_mut(2);
@@ -722,11 +730,12 @@ impl<'a> Request<'a> {
                 let on = decode_bool(*on)?;
                 Ok(Request::Pin { id, on })
             }
-            (op @ (ICON | REMOVE), id) => {
+            (op @ (ICON | REMOVE | ON_DESKTOP), id) => {
                 let id = core::str::from_utf8(id).map_err(|_| DecodeError::Value)?;
                 check_id(id)?;
                 Ok(match op {
                     REMOVE => Request::Remove { id },
+                    ON_DESKTOP => Request::OnDesktop { id },
                     _ => Request::Icon { id },
                 })
             }
@@ -771,6 +780,8 @@ pub struct App<'a> {
     pub has: u8,
     /// The group that it is in: what the user has chosen, or else what its maker says that it is.
     pub kind: Kind,
+    /// Its installer has put a shortcut on the desktop of its `C:`, and Toren's has not had it yet (ADR-0083).
+    pub desktop: bool,
 }
 
 /// `None`: there are no more.
@@ -787,6 +798,7 @@ pub fn encode_app(app: Option<App<'_>>, out: &mut [u8]) -> Result<usize, DecodeE
                 app.asks,
                 app.has,
                 app.kind as u8,
+                app.desktop.into(),
             ];
             encode_two(APP, &before, (app.id, app.name.as_str()), out)
         }
@@ -805,7 +817,9 @@ pub fn decode_app(bytes: &[u8]) -> Result<Option<App<'_>>, DecodeError> {
                 [] => return Err(DecodeError::Length),
                 _ => return Err(DecodeError::Value),
             };
-            let (&[asks, has, kind], rest) = rest.split_first_chunk().ok_or(DecodeError::Length)?;
+            let (&[asks, has, kind, desktop], rest) =
+                rest.split_first_chunk().ok_or(DecodeError::Length)?;
+            let desktop = decode_bool(desktop)?;
             let kind = Kind::from_number(kind).ok_or(DecodeError::Value)?;
             if asks & !rights::ALL != 0 || has & !(asks | rights::SAID) != 0 {
                 return Err(DecodeError::Value);
@@ -821,6 +835,7 @@ pub fn decode_app(bytes: &[u8]) -> Result<Option<App<'_>>, DecodeError> {
                 asks,
                 has,
                 kind,
+                desktop,
             }))
         }
         _ => Err(DecodeError::Operation),
@@ -866,6 +881,21 @@ pub fn decode_pinned(bytes: &[u8]) -> Result<Option<&str>, DecodeError> {
             check_id(id)?;
             Ok(Some(id))
         }
+        _ => Err(DecodeError::Operation),
+    }
+}
+
+/// The answer to `ON_DESKTOP`: whether it was written down.
+pub fn encode_on_desktop(is_done: bool, out: &mut [u8]) -> Result<usize, DecodeError> {
+    let len = header(out, PROTOCOL, VERSION, ON_DESKTOP, 0, 1)?;
+    out[HEADER_SIZE] = is_done.into();
+    Ok(len)
+}
+
+pub fn decode_on_desktop(bytes: &[u8]) -> Result<bool, DecodeError> {
+    match payload(bytes)? {
+        (ON_DESKTOP, &[is_done]) => decode_bool(is_done),
+        (ON_DESKTOP, _) => Err(DecodeError::Length),
         _ => Err(DecodeError::Operation),
     }
 }
@@ -1027,6 +1057,9 @@ mod tests {
         let icon = Request::Icon { id: KMINES };
         let app = Request::App { language, index: 7 };
         let remove = Request::Remove { id: "windows.npp" };
+        let on_desktop = Request::OnDesktop {
+            id: "windows.npp/a.lnk",
+        };
         let ending = Ending::of("a.md").unwrap();
         let opener = Request::Opener { language, ending };
         let forget = Request::Forget { ending };
@@ -1036,7 +1069,7 @@ mod tests {
             layout: "se",
             id: "windows.npp/a.lnk",
         };
-        for request in [opener, forget, with] {
+        for request in [opener, forget, with, on_desktop] {
             let len = request.encode(&mut bytes).unwrap();
             assert_eq!(Request::decode(&bytes[..len]), Ok(request));
         }
@@ -1181,6 +1214,11 @@ mod tests {
             assert_eq!(decode_pinned(&bytes[..len]), Ok(id));
         }
         assert!(decode_pin(&bytes[..HEADER_SIZE]).is_err());
+        for is_done in [true, false] {
+            let len = encode_on_desktop(is_done, &mut bytes).unwrap();
+            assert_eq!(decode_on_desktop(&bytes[..len]), Ok(is_done));
+            assert!(decode_pin(&bytes[..len]).is_err());
+        }
     }
 
     #[test]
@@ -1195,10 +1233,12 @@ mod tests {
             asks: rights::INTERNET | rights::HOME,
             has: rights::HOME | rights::SAID_HOME,
             kind: Kind::Game,
+            desktop: true,
         };
         for app in [
             App {
                 opens: false,
+                desktop: false,
                 ..app
             },
             app,

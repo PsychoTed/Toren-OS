@@ -3278,7 +3278,11 @@ impl Many {
                 if metadata.kind == Kind::Link {
                     assert_eq!(told.read_link(node), asking.read_link(node));
                 }
+                if metadata.kind == Kind::Folder {
+                    same_list(&self.shared, told, asking, node);
+                }
             }
+            same_list(&self.shared, told, asking, root);
             let name = names[0];
             assert_eq!(told.lookup(root, name), asking.lookup(root, name));
         }
@@ -3340,6 +3344,70 @@ impl Many {
             _ => Ok(()),
         };
     }
+}
+
+/// The service keeps lists itself, so both are compared with what is on the disk.
+fn same_list(
+    shared: &Shared,
+    told: &mut Disk<Client>,
+    asking: &mut Disk<impl Channel>,
+    folder: Node,
+) {
+    let list = told.list(folder);
+    assert_eq!(list, asking.list(folder));
+    let service = &mut shared.borrow_mut().0;
+    let (fs, vol) = service.fs().unwrap();
+    let mut there = fs.read_dir(vol, folder).unwrap();
+    there.sort_by(|a, b| a.name.cmp(&b.name));
+    let there = there.into_iter().map(|entry| (entry.obj, entry.name));
+    let list = list
+        .unwrap()
+        .into_iter()
+        .map(|entry| (entry.node, entry.name));
+    assert!(list.eq(there));
+}
+
+/// A list that takes many answers is made once, for all who ask for it, and a change is seen by everybody.
+#[test]
+fn long_lists() {
+    let shared = service();
+    let mut files = open(&shared, 0);
+    let root = files.root();
+    let folders = [b"a", b"b"].map(|name| {
+        let folder = files.create(root, name, Kind::Folder, 0o755).unwrap();
+        // More than is kept of all folders together.
+        for i in 0..400_u32 {
+            let name = format!("a name that is not short, and has the number {i}");
+            files
+                .create(folder, name.as_bytes(), Kind::File, 0o644)
+                .unwrap();
+        }
+        folder
+    });
+    let lists = |folder: Node| {
+        let lists = &shared.borrow().0.trees.lists.0;
+        lists.iter().any(|(listed, _)| *listed == folder)
+    };
+    let mut others = [(); 2].map(|()| Disk::new(Client(shared.clone(), 0), root));
+    for (folder, name) in folders.into_iter().zip([b"a", b"b"]) {
+        for files in &mut others {
+            // The service has forgotten that the app knows it.
+            assert_eq!(files.lookup(root, name).unwrap().0, folder);
+            assert_eq!(files.list(folder).unwrap().len(), 400);
+            assert!(lists(folder));
+        }
+    }
+    // The last one always stays, and there is no room for the other.
+    assert!(!lists(folders[0]));
+    let name = b"a name that is not short, and has the number 7";
+    files.remove(folders[1], name).unwrap();
+    assert!(!lists(folders[1]));
+    let [one, two] = &mut others;
+    for (folder, name) in folders.into_iter().zip([b"a", b"b"]) {
+        assert_eq!(two.lookup(root, name).unwrap().0, folder);
+        same_list(&shared, one, two, folder);
+    }
+    assert_eq!(one.list(folders[1]).unwrap().len(), 399);
 }
 
 proptest! {

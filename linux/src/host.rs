@@ -256,6 +256,20 @@ pub trait Files {
     fn read_next(&mut self, open: OpenFile, file: Node, buf: &mut [u8])
     -> Result<usize, HostError>;
     fn write_next(&mut self, open: OpenFile, file: Node, data: &[u8]) -> Result<usize, HostError>;
+    /// Before a call that reads or writes `len` bytes at the position of `open`, in steps. If others could do the same between
+    /// two of them, the position moves on for the whole call at once: returns where it was and where it is now, which for reading
+    /// is not beyond the end of the file. `None`: nobody can, or it is one step.
+    fn take_position(
+        &mut self,
+        _open: OpenFile,
+        _file: Node,
+        _len: u64,
+        _how: End,
+    ) -> Result<Option<(u64, u64)>, HostError> {
+        Ok(None)
+    }
+    /// The call came only to `to`. If the position is still where it moved to, `from`, it goes back there.
+    fn give_back_position(&mut self, _open: OpenFile, _from: u64, _to: u64) {}
     /// Write at the end of the file, wherever that is now. Returns also the new end.
     fn append(&mut self, file: Node, data: &[u8]) -> Result<(usize, u64), HostError>;
 
