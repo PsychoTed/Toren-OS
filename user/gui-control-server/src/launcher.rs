@@ -8,10 +8,11 @@ use crate::{
 };
 
 use libtoren::PowerAction;
-use toren_gui_proto::installed::{Engine, WINDOWS};
+use toren_gui_proto::installed::{Engine, Kind, WINDOWS, own_id};
 
-use crate::installed::{Icon, List};
+use crate::installed::{AppId, Icon, List};
 use crate::menu_tree::{AUTOHIDE_ON, DEFAULT, Row, Target, Tree, TreeAction};
+use crate::programs::Program;
 
 const LEFT_SUPER: u16 = 0x15b;
 const RIGHT_SUPER: u16 = 0x15c;
@@ -22,6 +23,12 @@ const UP: u16 = 0x148;
 const DOWN: u16 = 0x150;
 const PAGE_UP: u16 = 0x149;
 const PAGE_DOWN: u16 = 0x151;
+/// The key that does what the right button does.
+const MENU_KEY: u16 = 0x15d;
+/// Rows of the menu, where the output has room for them. However many programs there are, it keeps its size; they scroll in it.
+const ROWS: u32 = 12;
+/// Programs in other groups than the newest list says.
+const MOVES: usize = 8;
 /// Rows one wheel step scrolls the entries.
 const WHEEL_ROWS: usize = 3;
 /// Width of the scroll bar at the right edge of the entries and its
@@ -34,7 +41,7 @@ pub const ENTRIES_WIDTH: u32 = 184;
 const WIDTH: u32 = GROUPS_WIDTH + ENTRIES_WIDTH;
 pub const ROW_HEIGHT: u32 = 24;
 const PANEL_GAP: u32 = 4;
-use crate::apps::APPS;
+use crate::apps::{APPS, App};
 
 /// An app is installed when the ISO has its manifest (ADR-0036).
 fn installed(app: &str) -> bool {
@@ -77,6 +84,8 @@ pub enum MenuAction {
     Installed(usize, Option<Engine>),
     /// Start the program that [`Question::Proton`] was about without Proton.
     WithoutProton,
+    /// This program ([`Menu::id_of`]) is in this group from now on. The menu has it there already.
+    Move(Program, Kind),
     /// Remove the Windows program at this place in [`Menu::apps`], with its `C:`.
     Remove(usize),
     /// Open the file that it was asked about with the Windows program at this place in [`Menu::apps`].
@@ -85,13 +94,15 @@ pub enum MenuAction {
     OpenWithOwn(usize),
 }
 
-/// The answers to [`Question::Program`] and [`Question::Proton`].
-const PROGRAM_ANSWERS: [&str; 4] = [
+/// The answers to [`Question::Program`], for a Windows program and for any other, and to [`Question::Proton`].
+const WINDOWS_ANSWERS: [&str; 5] = [
     "menu-start-wine",
     "menu-start-proton",
+    "menu-move-to",
     "menu-remove-ask",
     "menu-power-cancel",
 ];
+const PROGRAM_ANSWERS: [&str; 2] = ["menu-move-to", "menu-power-cancel"];
 const PROTON_ANSWERS: [&str; 3] = ["menu-proton-get", "menu-start-wine", "menu-power-cancel"];
 
 /// What the menu asks before it does it.
@@ -100,8 +111,10 @@ pub enum Question {
     Power(PowerAction),
     /// Whether to remove the Windows program at this place in [`Menu::apps`].
     Remove(usize),
-    /// What to do with the Windows program at this place in [`Menu::apps`].
-    Program(usize),
+    /// What to do with this program.
+    Program(Program),
+    /// Which group to have it in.
+    Move(Program),
     /// Whether to get Proton for a program that draws with Direct3D.
     Proton,
     /// Which app opens a file, and from now on others of its type: a Windows program, or this one of Toren's in [`APPS`].
@@ -114,7 +127,7 @@ impl Question {
         match self {
             Question::Power(_) => 1,
             Question::Remove(_) => 3,
-            Question::Program(_) | Question::Open(_) => 1,
+            Question::Program(_) | Question::Move(_) | Question::Open(_) => 1,
             Question::Proton => 2,
         }
     }
@@ -123,7 +136,7 @@ impl Question {
     fn is_list(self) -> bool {
         matches!(
             self,
-            Question::Program(_) | Question::Proton | Question::Open(_)
+            Question::Program(_) | Question::Move(_) | Question::Proton | Question::Open(_)
         )
     }
 }
@@ -131,7 +144,7 @@ impl Question {
 /// What one row of the open menu shows, for drawing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Line {
-    /// A sub-group label or a question.
+    /// A question, or what explains it.
     Heading(&'static str),
     Entry {
         label: &'static str,
@@ -139,12 +152,21 @@ pub enum Line {
         /// The app is not installed: drawn dimmed.
         missing: bool,
     },
-    /// An installed Linux program, by its own name.
-    Installed {
+    /// A program, by its own name.
+    Program {
         name: &'static str,
         icon: Icon,
         selected: bool,
     },
+}
+
+/// A program that the user has moved to another group.
+#[derive(Clone, Copy)]
+struct Moved {
+    id: AppId,
+    kind: Kind,
+    /// The worker has saved it, so the next list says it.
+    is_saved: bool,
 }
 
 /// The start menu (ADR-0031 section 2): the Super/click handling and the
@@ -176,8 +198,12 @@ pub struct Menu {
     page: usize,
     /// `desktop.autohide` is on: the toggle row says so.
     pub autohide: bool,
-    /// The installed Linux programs.
+    /// The installed programs.
     pub apps: &'static List,
+    /// Toren's own, the first of [`APPS`].
+    own: &'static [App],
+    /// What the user has moved and `apps` does not say yet.
+    moved: [Option<Moved>; MOVES],
     /// The menu has opened: whoever takes this looks which programs are installed now.
     pub opened: bool,
 }
@@ -190,7 +216,11 @@ impl Default for Menu {
 
 impl Menu {
     pub fn new(power: bool) -> Self {
-        Self {
+        Self::with(Tree::new(DEFAULT, power), power, APPS)
+    }
+
+    fn with(tree: Tree, power: bool, own: &'static [App]) -> Self {
+        let mut menu = Self {
             visible: false,
             confirm: None,
             answer: 0,
@@ -202,7 +232,7 @@ impl Menu {
             pressed: None,
             anchor: None,
             pending: None,
-            tree: Tree::new(DEFAULT, power),
+            tree,
             notice: false,
             scroll: 0,
             scroll_group: 0,
@@ -210,17 +240,12 @@ impl Menu {
             page: 1,
             autohide: false,
             apps: &List::EMPTY,
+            own,
+            moved: [None; MOVES],
             opened: false,
-        }
-    }
-
-    /// A menu over another tree, such as one with many apps.
-    #[cfg(test)]
-    fn with_groups(groups: &'static [crate::menu_tree::Group], power: bool) -> Self {
-        Self {
-            tree: Tree::new(groups, power),
-            ..Self::new(power)
-        }
+        };
+        menu.arrange(None);
+        menu
     }
 
     /// The Apps (start) button's default spot: top left, in the row of
@@ -236,13 +261,27 @@ impl Menu {
     pub fn set_apps(&mut self, apps: &'static List) {
         let same = |i| (apps.id(i), apps.name(i)) == (self.apps.id(i), self.apps.name(i));
         let is_same = apps.len() == self.apps.len() && (0..apps.len()).all(same);
+        // Where the selected program is now. One that is not there any more is nowhere.
+        let selected = self.tree.program().and_then(|program| match program {
+            Program::Own(_) => Some(program),
+            Program::Installed(old) => {
+                let new = apps.find(self.apps.id(old))?;
+                (apps.id(new) == self.apps.id(old)).then_some(Program::Installed(new))
+            }
+        });
         self.apps = apps;
+        for moved in &mut self.moved {
+            // It was made after that.
+            moved.take_if(|moved| moved.is_saved);
+        }
+        self.arrange(selected);
         if !is_same {
-            self.tree.set_installed(apps.len());
             self.pressed = None;
             match self.confirm {
                 // It was about a program in the old list.
-                Some(Question::Remove(_) | Question::Program(_)) => self.confirm = None,
+                Some(Question::Remove(_) | Question::Program(_) | Question::Move(_)) => {
+                    self.confirm = None;
+                }
                 Some(Question::Open(_)) => (self.answer, self.scroll) = (0, 0),
                 _ => {}
             }
@@ -250,11 +289,63 @@ impl Menu {
         }
     }
 
-    /// Rows of the menu: as many as the longest pane, so switching groups
-    /// never changes its size. The installed programs scroll in it.
+    /// Put the programs in their groups. The selection goes with this one.
+    fn arrange(&mut self, selected: Option<Program>) {
+        let (own, apps, moved) = (self.own, self.apps, &self.moved);
+        let kind = |program| kind_of(program, apps, moved);
+        self.tree
+            .set_programs(|programs| programs.arrange(own, apps, kind), selected);
+    }
+
+    /// What the worker knows the program by.
+    pub fn id_of(&self, program: Program) -> AppId {
+        AppId::new(own_id(program.id(self.apps)))
+    }
+
+    /// Have the program in another group, at once. Every program on the same `C:` goes with it.
+    fn move_to(&mut self, program: Program, kind: Kind) -> MenuAction {
+        let id = self.id_of(program);
+        let moved = Moved {
+            id,
+            kind,
+            is_saved: false,
+        };
+        let is_free = |own: &&mut Option<Moved>| own.is_none_or(|own| own.id == id);
+        match self.moved.iter_mut().find(is_free) {
+            Some(place) => *place = Some(moved),
+            None => {
+                self.moved.rotate_left(1);
+                self.moved[MOVES - 1] = Some(moved);
+            }
+        }
+        let selected = self.tree.program();
+        // It is not in this group any more, and the one that takes its place is another one.
+        self.arrange(selected);
+        self.pressed = None;
+        self.cancel_hover();
+        MenuAction::Move(program, kind)
+    }
+
+    /// The worker has saved where the program is, or could not.
+    pub fn is_moved(&mut self, id: &AppId, kind: Kind, is_done: bool) {
+        let same = |own: &Option<Moved>| own.is_some_and(|own| own.id == *id && own.kind == kind);
+        if let Some(place) = self.moved.iter_mut().find(|own| same(own)) {
+            match place {
+                Some(moved) if is_done => moved.is_saved = true,
+                _ => {
+                    *place = None;
+                    self.pressed = None;
+                    self.arrange(self.tree.program());
+                }
+            }
+        }
+    }
+
+    /// Rows of the menu, so many that switching groups never changes its size.
     fn rows(&self) -> u32 {
         let entries = self.tree.groups().map(|g| g.rows.len()).max();
-        entries.unwrap_or(0).max(self.tree.group_count()).max(5) as u32
+        let rows = entries.unwrap_or(0).max(self.tree.group_count());
+        ROWS.max(rows as u32)
     }
 
     /// The menu opens above the button, or below a button that has no room
@@ -292,9 +383,37 @@ impl Menu {
     fn answers(&self, question: Question) -> usize {
         match question {
             Question::Power(_) | Question::Remove(_) => 2,
-            Question::Program(_) => 4,
+            Question::Program(program) => self.program_answers(program).len(),
+            Question::Move(_) => Kind::ALL.len(),
             Question::Proton => 3,
             Question::Open(own) => self.apps.openers().count() + usize::from(own.is_some()) + 1,
+        }
+    }
+
+    fn program_answers(&self, program: Program) -> &'static [&'static str] {
+        match program.id(self.apps).starts_with(WINDOWS) {
+            true => &WINDOWS_ANSWERS,
+            false => &PROGRAM_ANSWERS,
+        }
+    }
+
+    /// The groups that the program is not in.
+    fn other_kinds(&self, program: Program) -> impl Iterator<Item = Kind> + use<> {
+        let own = kind_of(program, self.apps, &self.moved);
+        Kind::ALL.into_iter().filter(move |kind| *kind != own)
+    }
+
+    /// The row of a program.
+    fn line(&self, program: Program, selected: bool) -> Line {
+        let apps: &'static List = self.apps;
+        let icon = match program {
+            Program::Own(index) => u8::try_from(index).map_or(Icon::Missing, Icon::Own),
+            Program::Installed(index) => apps.icon(index),
+        };
+        Line::Program {
+            name: program.name(apps),
+            icon,
+            selected,
         }
     }
 
@@ -364,20 +483,7 @@ impl Menu {
             && capacity > 0
             && let Some(row) = self.tree.row()
         {
-            if row >= self.scroll + capacity {
-                self.scroll = row + 1 - capacity;
-            } else if row < self.scroll {
-                // Show the headings right above the row too, so Home and
-                // Up into a category show what it is.
-                let mut top = row;
-                while top > 0
-                    && row - (top - 1) < capacity
-                    && matches!(self.tree.row_at(top - 1), Some(Row::Heading(_)))
-                {
-                    top -= 1;
-                }
-                self.scroll = top;
-            }
+            self.scroll = self.scroll.clamp((row + 1).saturating_sub(capacity), row);
         }
         self.scroll = self.first_line(capacity);
     }
@@ -498,16 +604,12 @@ impl Menu {
                 Question::Remove(app) => (
                     Line::Heading("menu-remove-question"),
                     Some((
-                        Line::Installed {
-                            name: self.apps.name(app),
-                            icon: self.apps.icon(app),
-                            selected: false,
-                        },
+                        self.line(Program::Installed(app), false),
                         Line::Heading("menu-remove-files"),
                     )),
                     "menu-remove-confirm",
                 ),
-                Question::Program(_) | Question::Proton | Question::Open(_) => return None,
+                _ => return None,
             };
             let answer = |label, selected| Line::Entry {
                 label,
@@ -525,12 +627,7 @@ impl Menu {
             (0..self.tree.row_count())
                 .filter_map(|i| Some((i, self.tree.row_at(i)?)))
                 .map(move |(i, row)| match row {
-                    Row::Heading(id) => Line::Heading(id),
-                    Row::Installed(app) => Line::Installed {
-                        name: self.apps.name(app),
-                        icon: self.apps.icon(app),
-                        selected: selected == Some(i),
-                    },
+                    Row::Program(program) => self.line(program, selected == Some(i)),
                     Row::Entry { label, target, .. } => {
                         let missing = target.app().is_some_and(|app| !installed(app));
                         let selected = selected == Some(i);
@@ -559,25 +656,29 @@ impl Menu {
             .chain(tree.into_iter().flatten())
     }
 
-    /// The rows of [`Question::Program`] and [`Question::Proton`].
+    /// The rows of [`Question::Program`], [`Question::Move`] and [`Question::Proton`].
     fn choice_lines(&self) -> Option<impl Iterator<Item = Line> + '_> {
         type Rows = ([Option<Line>; 2], &'static [&'static str]);
         let (headings, answers): Rows = match self.confirm? {
-            Question::Program(app) => {
-                let program = Line::Installed {
-                    name: self.apps.name(app),
-                    icon: self.apps.icon(app),
-                    selected: false,
-                };
-                ([Some(program), None], &PROGRAM_ANSWERS)
-            }
+            Question::Program(program) => (
+                [Some(self.line(program, false)), None],
+                self.program_answers(program),
+            ),
+            Question::Move(program) => ([Some(self.line(program, false)), None], &[]),
             Question::Proton => {
                 let texts = ["menu-proton-question", "menu-proton-why"];
                 (texts.map(|text| Some(Line::Heading(text))), &PROTON_ANSWERS)
             }
             _ => return None,
         };
-        let answers = answers.iter().enumerate().map(|(at, &label)| Line::Entry {
+        let moved = match self.confirm {
+            Some(Question::Move(program)) => Some(self.other_kinds(program)),
+            _ => None,
+        };
+        let moved = moved.map(|kinds| kinds.map(group_label).chain(["menu-power-cancel"]));
+        let answers = answers.iter().copied();
+        let answers = answers.chain(moved.into_iter().flatten()).enumerate();
+        let answers = answers.map(|(at, label)| Line::Entry {
             label,
             selected: at == self.answer,
             missing: false,
@@ -587,21 +688,17 @@ impl Menu {
 
     /// The rows of [`Question::Open`].
     fn opener_lines(&self, own: Option<usize>) -> impl Iterator<Item = Line> + '_ {
-        let programs = self.apps.openers().map(|app| Line::Installed {
-            name: self.apps.name(app),
-            icon: self.apps.icon(app),
-            selected: false,
-        });
-        let own = own.and_then(|index| APPS.get(index)).map(|app| app.label);
-        let others = own.into_iter().chain(["menu-power-cancel"]);
-        let others = others.map(|label| Line::Entry {
-            label,
+        let programs = self.apps.openers().map(Program::Installed);
+        let programs = programs.chain(own.map(Program::Own));
+        let cancel = Line::Entry {
+            label: "menu-power-cancel",
             selected: false,
             missing: false,
-        });
-        let answers = programs.chain(others).enumerate();
+        };
+        let answers = programs.map(|program| self.line(program, false));
+        let answers = answers.chain([cancel]).enumerate();
         let answers = answers.map(|(at, mut line)| {
-            if let Line::Installed { selected, .. } | Line::Entry { selected, .. } = &mut line {
+            if let Line::Program { selected, .. } | Line::Entry { selected, .. } = &mut line {
                 *selected = at == self.answer;
             }
             line
@@ -615,10 +712,9 @@ impl Menu {
     #[cfg(any(test, feature = "test-menu-trace"))]
     pub fn trace(&self, out: &mut [u8; 160]) -> usize {
         let (group, prefix, entry) = self.tree.selection();
-        let app = self.tree.row().and_then(|row| self.tree.row_at(row));
-        let (prefix, entry) = match app {
-            Some(Row::Installed(app)) => ("app:", self.apps.id(app)),
-            _ => (prefix, entry),
+        let (prefix, entry) = match self.tree.program() {
+            Some(program) => ("app:", program.id(self.apps)),
+            None => (prefix, entry),
         };
         let parts: [&str; 5] = if self.visible {
             ["gui-menu: ", group, " ", prefix, entry]
@@ -710,7 +806,7 @@ impl Menu {
                 return Some(match question {
                     Question::Power(action) => MenuAction::Power(action),
                     Question::Remove(app) => MenuAction::Remove(app),
-                    Question::Program(_) | Question::Proton | Question::Open(_) => return None,
+                    _ => return None,
                 });
             }
             _ => {}
@@ -718,20 +814,44 @@ impl Menu {
         None
     }
 
-    /// The answer in this row of [`PROGRAM_ANSWERS`] or [`PROTON_ANSWERS`].
+    /// The answer in this row below the question.
     fn choose(&mut self, question: Question, answer: usize) -> Option<MenuAction> {
-        let action = match (question, answer) {
-            (Question::Program(app), 0) => MenuAction::Installed(app, Some(Engine::Wine)),
-            (Question::Program(app), 1) => MenuAction::Installed(app, Some(Engine::Proton)),
-            (Question::Program(app), 2) => {
-                self.confirm = Some(Question::Remove(app));
-                return None;
-            }
-            // Back to the program in the menu.
-            (Question::Program(_), 3) => {
+        if let Question::Move(program) = question {
+            let kind = self.other_kinds(program).nth(answer);
+            // The last one is no. Then the menu is as before.
+            if kind.is_some() || answer + 1 == self.answers(question) {
                 self.confirm = None;
-                return None;
             }
+            return kind.map(|kind| self.move_to(program, kind));
+        }
+        if let Question::Program(program) = question {
+            let label = self.program_answers(program).get(answer)?;
+            let engine = match *label {
+                "menu-start-wine" => Engine::Wine,
+                "menu-start-proton" => Engine::Proton,
+                "menu-move-to" => {
+                    self.ask(Question::Move(program));
+                    return None;
+                }
+                "menu-remove-ask" => {
+                    if let Program::Installed(app) = program {
+                        self.confirm = Some(Question::Remove(app));
+                    }
+                    return None;
+                }
+                // Back to the program in the menu.
+                _ => {
+                    self.confirm = None;
+                    return None;
+                }
+            };
+            self.close();
+            return match program {
+                Program::Installed(app) => Some(MenuAction::Installed(app, Some(engine))),
+                Program::Own(_) => None,
+            };
+        }
+        let action = match (question, answer) {
             (Question::Proton, 0) => MenuAction::Launch {
                 index: crate::apps::installer()? as u32,
                 place: "proton",
@@ -747,14 +867,22 @@ impl Menu {
         Some(action)
     }
 
-    /// Ask about the program in this row, if it is a Windows program: whether to remove it, or what to do with it. Others are in the
-    /// app library.
-    fn ask_about(&mut self, row: usize, question: fn(usize) -> Question) {
-        if let Some(Row::Installed(app)) = self.tree.row_at(row)
+    /// Ask what to do with the program in this row.
+    fn ask_about(&mut self, row: usize) {
+        if let Some(Row::Program(program)) = self.tree.row_at(row) {
+            self.notice = false;
+            self.tree.point_row(row);
+            self.ask(Question::Program(program));
+        }
+    }
+
+    /// Ask whether to remove the selected program, if it is a Windows program. The others are removed in the app library.
+    fn ask_to_remove(&mut self) {
+        if let Some(Program::Installed(app)) = self.tree.program()
             && self.apps.id(app).starts_with(WINDOWS)
         {
             self.notice = false;
-            self.ask(question(app));
+            self.ask(Question::Remove(app));
         }
     }
 
@@ -781,7 +909,7 @@ impl Menu {
         {
             let row = ((cursor.1 - menu.1) / ROW_HEIGHT) as usize;
             let row = row + self.first_line(self.capacity(button, output));
-            self.ask_about(row, Question::Program);
+            self.ask_about(row);
         }
         true
     }
@@ -860,8 +988,12 @@ impl Menu {
             ENTER if let Some(question) = self.confirm => self.confirm_row(question.headings() + 1),
             _ if self.confirm.is_some() => None,
             DELETE => {
+                self.ask_to_remove();
+                None
+            }
+            MENU_KEY => {
                 if let Some(row) = self.tree.row() {
-                    self.ask_about(row, Question::Remove);
+                    self.ask_about(row);
                 }
                 None
             }
@@ -958,12 +1090,7 @@ impl Menu {
         if point.0 >= rect.0 + GROUPS_WIDTH {
             self.cancel_hover();
             let index = row + self.first_line(self.capacity(button, output));
-            if self.tree.row() != Some(index)
-                && matches!(
-                    self.tree.row_at(index),
-                    Some(Row::Entry { .. } | Row::Installed(_))
-                )
-            {
+            if self.tree.row() != Some(index) && self.tree.row_at(index).is_some() {
                 self.notice = false;
                 self.tree.point_row(index);
             }
@@ -1070,6 +1197,25 @@ impl Menu {
     }
 }
 
+/// The group of a program: where the user has moved it, or else where its maker wants it.
+fn kind_of(program: Program, apps: &List, moved: &[Option<Moved>; MOVES]) -> Kind {
+    let id = own_id(program.id(apps));
+    let moved = moved.iter().flatten().rfind(|own| own.id.as_str() == id);
+    match (moved, program) {
+        (Some(moved), _) => moved.kind,
+        (None, Program::Installed(index)) => apps.kind(index),
+        (None, Program::Own(index)) => {
+            let own = apps.own_kind(index);
+            own.unwrap_or_else(|| Kind::of(APPS.get(index).and_then(|app| app.category)))
+        }
+    }
+}
+
+fn group_label(kind: Kind) -> &'static str {
+    let group = DEFAULT.iter().find(|group| group.programs == Some(kind));
+    group.map_or("", |group| group.label)
+}
+
 /// A clipped menu height cut to whole rows, so no row is half drawn; a
 /// space smaller than one row stays as it is.
 fn whole_rows(height: u32) -> u32 {
@@ -1085,16 +1231,9 @@ mod tests {
     use super::*;
     use crate::placement::TASK;
 
-    /// The menu is as tall as its longest group: Places (six rows) or
-    /// Programs, whose rows come from the app manifests (ADR-0036).
-    fn rows() -> u32 {
-        DEFAULT.iter().map(|g| g.rows.len() as u32).max().unwrap()
-    }
-
-    /// Height of the whole default menu. It grows with every app manifest,
-    /// so no test may assume it fits a fixed screen (GUI-105).
+    /// Height of the whole menu, which is the same however many programs there are.
     fn menu_height() -> u32 {
-        rows() * ROW_HEIGHT
+        ROWS * ROW_HEIGHT
     }
 
     /// The lowest button top with room for the whole menu above it.
@@ -1103,7 +1242,7 @@ mod tests {
     }
 
     /// A panel low enough for the whole default menu to open above its
-    /// button: 200 px, or lower once the installed apps need it.
+    /// button.
     fn panel() -> u32 {
         lowest_fit().max(200)
     }
@@ -1113,21 +1252,19 @@ mod tests {
         (Menu::BUTTON.1 + ROW_HEIGHT + PANEL_GAP + menu_height()).max(480)
     }
 
-    /// The row of the built-in terminal in the Programs group.
-    fn terminal_row() -> u32 {
-        DEFAULT[0]
-            .rows
-            .iter()
-            .position(|row| {
-                matches!(
-                    row,
-                    Row::Entry {
-                        target: Target::App("terminal"),
-                        ..
-                    }
-                )
-            })
-            .unwrap() as u32
+    /// The row of the group with this id in the left pane.
+    fn group_row(menu: &Menu, id: &str) -> u32 {
+        menu.tree.groups().position(|group| group.id == id).unwrap() as u32
+    }
+
+    fn open_group(menu: &mut Menu, id: &str) {
+        menu.tree.point_group(group_row(menu, id) as usize);
+    }
+
+    /// The row that the selected one has in what the open menu shows.
+    fn shown_row(menu: &Menu, button: Rect, output: Output) -> u32 {
+        let first = menu.first_line(menu.capacity(button, output));
+        (menu.tree.row().unwrap() - first) as u32
     }
 
     fn output(panel_y: u32) -> Output {
@@ -1150,50 +1287,70 @@ mod tests {
         let b = Menu::BUTTON;
         let o = output(tall());
         let Rect(x, y, ..) = menu.menu_rect(b, o);
-        let places = Point(x + 12, y + 36);
+        let first = group_row(&menu, "places");
+        let at = |row| Point(x + 12, y + row * ROW_HEIGHT + 12);
+        let places = at(first);
         menu.motion(places, b, o, 0, 200);
         assert_eq!(menu.hover_deadline(), Some(200));
         assert!(!menu.hover_due(199, b, o));
         assert_eq!(menu.tree.group_row(), 0);
         assert!(menu.hover_due(200, b, o));
-        assert_eq!(menu.tree.group_row(), 1);
-        let settings = Point(x + 12, y + 60);
+        assert_eq!(menu.tree.group_row() as u32, first);
+        let settings = at(first + 1);
         menu.motion(settings, b, o, 210, 200);
         for down in [true, false] {
             menu.pointer(settings, b, o, down);
         }
-        assert_eq!(menu.tree.group_row(), 2);
+        assert_eq!(menu.tree.group_row() as u32, first + 1);
         assert_eq!(menu.hover_deadline(), None);
         menu.motion(places, b, o, 220, 200);
         menu.key(KeyEvent {
             scancode: 0x150,
             pressed: true,
         });
-        assert_eq!(menu.tree.group_row(), 3);
+        assert_eq!(menu.tree.group_row() as u32, first + 2);
         assert!(!menu.hover_due(500, b, o));
     }
 
-    /// The list from the first group with installed programs, which is open.
-    fn menu_with(ids: &[&str]) -> Menu {
+    fn list(ids: &[&str]) -> &'static List {
         let mut list = Box::new(List::EMPTY);
         for id in ids {
-            let name = toren_gui_proto::installed::Name::clean(id.rsplit('/').next().unwrap());
+            let name =
+                toren_gui_proto::installed::Name::clean(id.rsplit(['/', '.']).next().unwrap());
             // As those that say so, and all of Windows.
             let opens = id.starts_with(WINDOWS) || id.ends_with("Editor");
-            list.add(id, &name.unwrap(), opens, [0; 2]);
+            assert!(list.add(id, &name.unwrap(), opens, [0; 2]));
         }
-        let mut menu = Menu::new(true);
-        menu.set_apps(Box::leak(list));
-        menu.open();
-        let is_theirs = |menu: &Menu| matches!(menu.tree.row_at(0), Some(Row::Installed(_)));
-        for group in 0..menu.tree.group_count() {
-            menu.tree.point_group(group);
-            if is_theirs(&menu) {
-                return menu;
-            }
-        }
-        panic!("no group with installed programs");
+        list.sort();
+        Box::leak(list)
     }
+
+    /// An open menu with these installed programs and none of Toren's.
+    fn menu_with(ids: &[&str]) -> Menu {
+        let mut menu = Menu::with(Tree::new(DEFAULT, true), true, &[]);
+        menu.set_apps(list(ids));
+        menu.open();
+        menu
+    }
+
+    /// The names of the programs that the open menu shows.
+    fn programs(menu: &Menu) -> Vec<&'static str> {
+        let names = menu.lines().filter_map(|line| match line {
+            Line::Program { name, .. } => Some(name),
+            _ => None,
+        });
+        names.collect()
+    }
+
+    /// Press and release a key. The server fits the menu after every one.
+    fn tap(menu: &mut Menu, scancode: u16) -> Option<MenuAction> {
+        let [(_, action), _] =
+            [true, false].map(|pressed| menu.key(KeyEvent { scancode, pressed }));
+        action
+    }
+
+    /// A question about a program that runs in Wine, and one about any other.
+    const WINE_ROWS: usize = 1 + WINDOWS_ANSWERS.len();
 
     #[test]
     fn the_right_button_asks_and_then_a_windows_program_is_removed() {
@@ -1205,17 +1362,25 @@ mod tests {
         for down in [true, false] {
             assert!(menu.right_button(row(1), b, o, down));
         }
+        assert_eq!(menu.confirm, Some(Question::Program(Program::Installed(1))));
+        assert_eq!((menu.lines().count(), menu.line_count()), (3, 3));
+        for down in [true, false] {
+            menu.pointer(row(2), b, o, down);
+        }
         assert_eq!(menu.confirm, None);
         assert!(menu.right_button(row(0), b, o, true) && menu.confirm.is_none());
         assert!(menu.right_button(row(0), b, o, false));
-        assert_eq!(menu.confirm, Some(Question::Program(0)));
-        assert_eq!((menu.lines().count(), menu.line_count()), (5, 5));
+        assert_eq!(menu.confirm, Some(Question::Program(Program::Installed(0))));
+        assert_eq!(
+            (menu.lines().count(), menu.line_count()),
+            (WINE_ROWS, WINE_ROWS)
+        );
         for down in [true, false] {
-            assert_eq!(menu.pointer(row(3), b, o, down), (true, None));
+            assert_eq!(menu.pointer(row(4), b, o, down), (true, None));
         }
         assert_eq!(menu.confirm, Some(Question::Remove(0)));
         let lines: Vec<_> = menu.lines().collect();
-        let name = |line| matches!(line, Line::Installed { name, .. } if name == "Notepad++");
+        let name = |line| matches!(line, Line::Program { name, .. } if name == "Notepad++");
         assert!(name(lines[1]));
         assert_eq!((lines.len(), menu.line_count()), (5, 5));
         // Neither the explanation nor another right click answers.
@@ -1227,7 +1392,7 @@ mod tests {
             menu.pointer(row(3), b, o, down);
         }
         assert!(menu.visible && menu.confirm.is_none());
-        menu.ask_about(0, Question::Remove);
+        tap(&mut menu, DELETE);
         menu.pointer(row(4), b, o, true);
         let removed = Some(MenuAction::Remove(0));
         assert_eq!(menu.pointer(row(4), b, o, false), (true, removed));
@@ -1251,12 +1416,14 @@ mod tests {
             }
             (None, menu.confirm)
         };
-        let program = |menu: &mut Menu| menu.ask_about(0, Question::Program);
+        let program = |menu: &mut Menu| menu.ask_about(0);
         let start = |engine| (Some(MenuAction::Installed(0, Some(engine))), None);
         assert_eq!(answer(&program, 0), start(Engine::Wine));
         assert_eq!(answer(&program, 1), start(Engine::Proton));
-        assert_eq!(answer(&program, 2), (None, Some(Question::Remove(0))));
-        assert_eq!(answer(&program, 3), (None, None));
+        let to = Question::Move(Program::Installed(0));
+        assert_eq!(answer(&program, 2), (None, Some(to)));
+        assert_eq!(answer(&program, 3), (None, Some(Question::Remove(0))));
+        assert_eq!(answer(&program, 4), (None, None));
         let proton = Menu::ask_proton;
         let library = crate::apps::installer().unwrap();
         let get = MenuAction::Launch {
@@ -1279,18 +1446,18 @@ mod tests {
             scancode,
             pressed: false,
         };
-        let ids = ["org.kde.Zoo", "windows.a/A", "windows.b/B"];
+        let ids = ["org.kde.zoo.0", "windows.a/A", "windows.b/B"];
         let mut menu = menu_with(&ids);
         let names = |menu: &Menu| {
             let name = |line| match line {
                 Line::Heading(text) | Line::Entry { label: text, .. } => String::from(text),
-                Line::Installed { name, .. } => String::from(name),
+                Line::Program { name, .. } => String::from(name),
             };
             menu.lines().map(name).collect::<Vec<_>>()
         };
         assert!(menu.ask_opener(Some(1)));
         assert!(menu.visible && menu.asks_opener() && !menu.opened);
-        let own = APPS[1].label;
+        let own = crate::i18n::text(APPS[1].label);
         let all = ["menu-open-question", "A", "B", own, "menu-power-cancel"];
         assert_eq!(names(&menu), all);
         assert_eq!(menu.line_count(), all.len());
@@ -1326,7 +1493,7 @@ mod tests {
         // A Linux app that opens files is among them.
         let mut menu = menu_with(&["windows.a/A", "a.b.Editor"]);
         assert!(menu.ask_opener(None));
-        let all = ["menu-open-question", "A", "a.b.Editor", "menu-power-cancel"];
+        let all = ["menu-open-question", "A", "Editor", "menu-power-cancel"];
         assert_eq!(names(&menu), all);
         // Nothing to choose from: only Toren's apps, or apps that open no files.
         assert!(!menu_with(&["org.kde.Zoo"]).ask_opener(Some(1)));
@@ -1355,7 +1522,7 @@ mod tests {
         }
         let first = menu.first_line(menu.capacity(b, o));
         let seen: Vec<_> = menu.lines().skip(first).take(menu.capacity(b, o)).collect();
-        let is_chosen = |line: &Line| matches!(line, Line::Installed { name, selected: true, .. } if *name == "P59");
+        let is_chosen = |line: &Line| matches!(line, Line::Program { name, selected: true, .. } if *name == "P59");
         assert!(first > 0 && seen.iter().any(is_chosen));
     }
 
@@ -1369,7 +1536,7 @@ mod tests {
         menu.tree.point_row(0);
         menu.key(press(DELETE));
         assert_eq!(menu.confirm, Some(Question::Remove(0)));
-        menu.set_apps(apps(&["Other"]));
+        menu.set_apps(list(&["org.example.Other"]));
         assert_eq!(menu.confirm, None);
         let mut menu = menu_with(&["windows.npp/a/Notepad++"]);
         menu.tree.point_row(0);
@@ -1388,31 +1555,20 @@ mod tests {
         menu.motion(Point(x + 80, y + 36), b, o, 10, 200);
         assert_eq!(menu.hover_deadline(), Some(410));
         assert!(!menu.hover_due(211, b, o));
-        let row = terminal_row();
+        let row = menu.first_line(menu.capacity(b, o)) + 1;
         menu.motion(
-            Point(x + GROUPS_WIDTH + 4, y + row * ROW_HEIGHT + 8),
+            Point(x + GROUPS_WIDTH + 4, y + ROW_HEIGHT + 8),
             b,
             o,
             220,
             200,
         );
-        assert_eq!(menu.tree.row(), Some(row as usize));
+        assert_eq!(menu.tree.row(), Some(row));
         assert!(menu.visible && !menu.hover_due(500, b, o));
         assert_eq!(menu.tree.group_row(), 0);
         menu.motion(Point(x + 16, y + 36), b, o, 501, 200);
         menu.dismiss();
         assert_eq!(menu.hover_deadline(), None);
-    }
-
-    fn apps(names: &[&str]) -> &'static List {
-        let mut list = Box::new(List::EMPTY);
-        for name in names {
-            let id = format!("org.example.{name}");
-            let name = toren_gui_proto::installed::Name::clean(name).unwrap();
-            assert!(list.add(&id, &name, false, [0; 2]));
-        }
-        list.sort();
-        Box::leak(list)
     }
 
     #[test]
@@ -1436,40 +1592,154 @@ mod tests {
 
     #[test]
     fn installed_programs_show_by_name_and_start() {
-        let mut menu = Menu::new(true);
-        menu.open();
+        let mut menu = menu_with(&[]);
         assert!(core::mem::take(&mut menu.opened));
         let (b, o) = (Menu::BUTTON, output(tall()));
         let before = menu.menu_rect(b, o);
-        menu.set_apps(apps(&["Mines", "Calc"]));
-        // The menu keeps its size, and the programs' group is the second.
+        menu.set_apps(list(&["org.example.Mines", "org.example.Calc"]));
+        // The menu keeps its size, and the programs' group is the first.
         assert_eq!(menu.menu_rect(b, o), before);
         let Rect(x, y, ..) = before;
-        let group = Point(x + 12, y + 36);
         let second = Point(x + GROUPS_WIDTH + 12, y + 36);
         for down in [true, false] {
+            let group = Point(x + 12, y + 12);
             assert_eq!(menu.pointer(group, b, o, down).1, None);
         }
-        let shown = |menu: &Menu| {
-            let names = menu.lines().map(|line| match line {
-                Line::Installed { name, .. } => name,
-                _ => "-",
-            });
-            names.collect::<Vec<_>>()
-        };
-        assert_eq!(shown(&menu), ["Calc", "Mines"]);
+        assert_eq!(programs(&menu), ["Calc", "Mines"]);
         // The list changes under a press: nothing starts.
         menu.pointer(second, b, o, true);
-        menu.set_apps(apps(&["Another", "Calc", "Mines"]));
+        let three = [
+            "org.example.Another",
+            "org.example.Calc",
+            "org.example.Mines",
+        ];
+        menu.set_apps(list(&three));
         assert_eq!(menu.pointer(second, b, o, false).1, None);
         assert!(menu.visible);
         // The same list again leaves a press alone.
         menu.pointer(second, b, o, true);
-        menu.set_apps(apps(&["Another", "Calc", "Mines"]));
+        menu.set_apps(list(&three));
         let (_, action) = menu.pointer(second, b, o, false);
         assert_eq!(action, Some(MenuAction::Installed(1, None)));
         assert_eq!(menu.apps.id(1), "org.example.Calc");
         assert!(!menu.visible);
+    }
+
+    #[test]
+    fn the_selection_follows_the_program_to_its_place_in_a_new_list() {
+        let mut menu = menu_with(&["org.example.Calc", "org.example.Mines"]);
+        menu.tree.point_row(1);
+        menu.set_apps(list(&["a.b.Another", "a.b.Beta", "org.example.Mines"]));
+        assert_eq!(tap(&mut menu, ENTER), Some(MenuAction::Installed(2, None)));
+    }
+
+    #[test]
+    fn a_program_of_torens_has_its_icon_and_can_be_moved() {
+        let mut menu = Menu::new(true);
+        menu.open();
+        let terminal = |line: Line| {
+            matches!(
+                line,
+                Line::Program {
+                    icon: Icon::Own(0),
+                    selected: true,
+                    ..
+                }
+            )
+        };
+        assert!(menu.lines().any(terminal));
+        tap(&mut menu, MENU_KEY);
+        assert_eq!(menu.confirm, Some(Question::Program(Program::Own(0))));
+        tap(&mut menu, ENTER);
+        assert_eq!(menu.confirm, Some(Question::Move(Program::Own(0))));
+        let labels = menu.lines().filter_map(|line| match line {
+            Line::Entry { label, .. } => Some(label),
+            _ => None,
+        });
+        let all = ["menu-group-games", "menu-group-tools", "menu-power-cancel"];
+        assert_eq!(labels.collect::<Vec<_>>(), all);
+        assert_eq!(menu.line_count(), 1 + all.len());
+        tap(&mut menu, DOWN);
+        let moved = tap(&mut menu, ENTER);
+        assert_eq!(moved, Some(MenuAction::Move(Program::Own(0), Kind::Tool)));
+        // The menu is open still, and has it there.
+        assert!(menu.visible && menu.confirm.is_none());
+        let has = |menu: &mut Menu, id| {
+            open_group(menu, id);
+            menu.lines().any(|line| {
+                matches!(
+                    line,
+                    Line::Program {
+                        icon: Icon::Own(0),
+                        ..
+                    }
+                )
+            })
+        };
+        assert!(has(&mut menu, "tools") && !has(&mut menu, "programs"));
+        // The user has not chosen anything after all.
+        open_group(&mut menu, "tools");
+        menu.tree.point_row(0);
+        menu.ask_about(0);
+        menu.ask(Question::Move(Program::Own(0)));
+        for _ in 0..2 {
+            tap(&mut menu, DOWN);
+        }
+        assert_eq!(tap(&mut menu, ENTER), None);
+        assert!(menu.visible && menu.confirm.is_none() && has(&mut menu, "tools"));
+    }
+
+    #[test]
+    fn a_moved_program_stays_until_the_worker_says_otherwise() {
+        let ids = ["org.kde.Mines", "windows.npp/a/Help", "windows.npp/a/Npp"];
+        let mut menu = menu_with(&ids);
+        let shown = |menu: &mut Menu, id| {
+            open_group(menu, id);
+            programs(menu)
+        };
+        // All on one `C:` go together.
+        let npp = AppId::new("windows.npp");
+        let action = menu.move_to(Program::Installed(2), Kind::Tool);
+        assert_eq!(action, MenuAction::Move(Program::Installed(2), Kind::Tool));
+        assert_eq!(menu.id_of(Program::Installed(2)), npp);
+        assert_eq!(shown(&mut menu, "tools"), ["Help", "Npp"]);
+        // A list from before changes nothing.
+        menu.set_apps(list(&ids));
+        assert_eq!(shown(&mut menu, "tools"), ["Help", "Npp"]);
+        // It could not be saved.
+        menu.is_moved(&npp, Kind::Tool, false);
+        assert_eq!(shown(&mut menu, "programs"), ["Help", "Mines", "Npp"]);
+        // It was, but the user has chosen another group since.
+        menu.move_to(Program::Installed(2), Kind::Tool);
+        menu.move_to(Program::Installed(2), Kind::Game);
+        menu.is_moved(&npp, Kind::Tool, true);
+        menu.set_apps(list(&ids));
+        assert_eq!(shown(&mut menu, "games"), ["Help", "Npp"]);
+        menu.is_moved(&npp, Kind::Game, true);
+        assert_eq!(shown(&mut menu, "games"), ["Help", "Npp"]);
+        // From then on the list says it.
+        menu.set_apps(list(&ids));
+        assert_eq!(shown(&mut menu, "programs"), ["Help", "Mines", "Npp"]);
+        // However many there are, the last ones count.
+        for _ in 0..MOVES + 1 {
+            menu.move_to(Program::Installed(1), Kind::Game);
+            menu.move_to(Program::Installed(0), Kind::Tool);
+        }
+        assert_eq!(shown(&mut menu, "games"), ["Mines"]);
+    }
+
+    #[test]
+    fn the_list_says_where_a_program_is() {
+        let mut own = Box::new(List::EMPTY);
+        let name = toren_gui_proto::installed::Name::clean("Mines").unwrap();
+        assert!(own.add("org.kde.Mines", &name, false, [0; 2]));
+        own.set_kind(0, Kind::Game);
+        own.set_own_kind(0, Some(Kind::Game));
+        let mut menu = Menu::new(true);
+        menu.set_apps(Box::leak(own));
+        open_group(&mut menu, "games");
+        let names = programs(&menu);
+        assert!(names.contains(&"Mines") && names.contains(&crate::i18n::text(APPS[0].label)));
     }
 
     #[test]
@@ -1557,8 +1827,7 @@ mod tests {
         let open_power = |menu: &mut Menu| {
             menu.visible = true;
             let Rect(x, y, _, _) = menu.menu_rect(bottom_button(panel), output(panel));
-            // Power is the fourth group of the left pane.
-            let group = Point(x + 2, y + 3 * ROW_HEIGHT + 2);
+            let group = Point(x + 2, y + group_row(menu, "power") * ROW_HEIGHT + 2);
             for down in [true, false] {
                 menu.pointer(group, bottom_button(panel), output(panel), down);
             }
@@ -1598,8 +1867,9 @@ mod tests {
         let mut menu = Menu::new(true);
         menu.key(key(LEFT_SUPER, true));
         menu.key(key(LEFT_SUPER, false));
-        // Settings is the third group; the toggle is its third entry.
-        for scancode in [0x14b, 0x150, 0x150, 0x14d, 0x150, 0x150] {
+        open_group(&mut menu, "settings");
+        // The toggle is its third entry.
+        for scancode in [0x14d, 0x150, 0x150] {
             assert_eq!(menu.key(key(scancode, true)), (true, None));
             menu.key(key(scancode, false));
         }
@@ -1650,9 +1920,10 @@ mod tests {
                     target: Target::Settings("another-one"),
                 },
             ],
+            programs: None,
         }];
         let key = |scancode, pressed| KeyEvent { scancode, pressed };
-        let mut menu = Menu::with_groups(MISSING, true);
+        let mut menu = Menu::with(Tree::new(MISSING, true), true, &[]);
         menu.key(key(LEFT_SUPER, true));
         menu.key(key(LEFT_SUPER, false));
         assert!(menu.visible);
@@ -1778,13 +2049,7 @@ mod tests {
         let mut menu = Menu::default();
         let panel = panel();
         let button = Point(TASK + 2, panel + 1);
-        // The Terminal entry of Programs, in the right pane.
         let menu_top = panel - PANEL_GAP - menu_height();
-        let terminal = terminal_row();
-        let app = Point(
-            TASK + GROUPS_WIDTH + 2,
-            menu_top + terminal * ROW_HEIGHT + 2,
-        );
         assert_eq!(
             menu.pointer(button, bottom_button(panel), output(panel), true),
             (true, None)
@@ -1794,6 +2059,12 @@ mod tests {
             (true, None)
         );
         assert!(menu.visible);
+        // The selected entry: the terminal.
+        let terminal = shown_row(&menu, bottom_button(panel), output(panel));
+        let app = Point(
+            TASK + GROUPS_WIDTH + 2,
+            menu_top + terminal * ROW_HEIGHT + 2,
+        );
         assert_eq!(
             menu.pointer(app, bottom_button(panel), output(panel), true),
             (true, None)
@@ -1820,29 +2091,15 @@ mod tests {
         assert!(!menu.visible);
     }
 
-    /// A Programs group with `apps` generated entries under headings, as
-    /// a system with many app manifests has (ADR-0036).
-    fn many_apps(apps: usize) -> &'static [crate::menu_tree::Group] {
-        let mut rows = Vec::new();
-        for i in 0..apps {
-            if i % 10 == 0 {
-                rows.push(Row::Heading("menu-heading-utility"));
-            }
-            let id: &'static str = Box::leak(format!("test-app-{i}").into_boxed_str());
-            rows.push(crate::menu_tree::app("menu-app-test", id));
-        }
-        let rows: &'static [Row] = Box::leak(rows.into_boxed_slice());
-        let mut groups: Vec<crate::menu_tree::Group> = vec![crate::menu_tree::Group {
-            id: "programs",
-            label: "menu-group-programs",
-            rows,
-        }];
-        groups.extend(DEFAULT[1..].iter().map(|g| crate::menu_tree::Group {
-            id: g.id,
-            label: g.label,
-            rows: g.rows,
-        }));
-        Box::leak(groups.into_boxed_slice())
+    /// A menu with this many installed programs, as the user's can have, and none of Toren's.
+    fn many_apps(apps: usize) -> Menu {
+        let ids: Vec<_> = (0..apps)
+            .map(|i| format!("org.example.App{i:02}"))
+            .collect();
+        let ids: Vec<_> = ids.iter().map(String::as_str).collect();
+        let mut menu = Menu::with(Tree::new(DEFAULT, true), true, &[]);
+        menu.set_apps(list(&ids));
+        menu
     }
 
     #[test]
@@ -1897,15 +2154,14 @@ mod tests {
 
     #[test]
     fn many_apps_scroll_with_the_keyboard_and_keep_the_selection_in_view() {
-        let groups = many_apps(60);
-        let rows = groups[0].rows.len();
+        let rows = 60;
         for (width, height) in SCREENS {
             let output = Output { width, height };
             for button in [
                 Menu::BUTTON,
                 Rect(TASK, height - ROW_HEIGHT, TASK - 1, ROW_HEIGHT),
             ] {
-                let mut menu = Menu::with_groups(groups, true);
+                let mut menu = many_apps(rows);
                 press(&mut menu, LEFT_SUPER, button, output);
                 assert!(menu.visible);
                 let rect = menu.menu_rect(button, output);
@@ -1951,14 +2207,13 @@ mod tests {
 
     #[test]
     fn the_wheel_scrolls_many_apps_and_clicks_hit_the_shown_row() {
-        let groups = many_apps(40);
-        let rows = groups[0].rows.len();
+        let rows = 40;
         let output = Output {
             width: 640,
             height: 480,
         };
         let button = Rect(TASK, 456, TASK - 1, ROW_HEIGHT);
-        let mut menu = Menu::with_groups(groups, true);
+        let mut menu = many_apps(rows);
         assert!(!menu.wheel(-1, Point(0, 0), button, output), "closed");
         press(&mut menu, LEFT_SUPER, button, output);
         let rect = menu.menu_rect(button, output);
@@ -1976,15 +2231,15 @@ mod tests {
         assert_eq!(menu.first_line(capacity), rows - capacity - WHEEL_ROWS);
         // A click lands on the row drawn under the pointer.
         let first = menu.first_line(capacity);
-        let target = (first..first + capacity)
-            .find(|&i| matches!(groups[0].rows[i], Row::Entry { .. }))
-            .unwrap();
+        let target = first + 1;
         let point = Point(inside.0, rect.1 + (target - first) as u32 * ROW_HEIGHT + 2);
         menu.pointer(point, button, output, true);
         menu.pointer(point, button, output, false);
         assert_eq!(menu.tree.row(), Some(target));
         // The view stays where the wheel left it.
         assert_eq!(menu.first_line(capacity), first);
+        assert!(!menu.visible, "it starts");
+        press(&mut menu, LEFT_SUPER, button, output);
         // Another group starts at its top and has no scroll bar.
         menu.pointer(
             Point(rect.0 + 2, rect.1 + ROW_HEIGHT + 2),
@@ -2004,10 +2259,9 @@ mod tests {
     }
 
     #[test]
-    fn the_default_menu_scrolls_only_when_it_does_not_fit() {
-        let menu = Menu::new(true);
-        let output = output(tall());
-        let rect = menu.menu_rect(Menu::BUTTON, output);
+    fn the_menu_scrolls_only_when_it_does_not_fit() {
+        let menu = many_apps(ROWS as usize);
+        let rect = menu.menu_rect(Menu::BUTTON, output(tall()));
         assert_eq!(rect.3, menu_height());
         assert_eq!(menu.scroll_thumb(rect), None);
         // A top button on a screen too short for the menu: below, clipped.

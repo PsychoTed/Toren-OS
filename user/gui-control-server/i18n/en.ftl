@@ -1,24 +1,12 @@
 # Desktop (gui-control-server): start menu tree, ADR-0031 section 2.
 
 menu-group-programs = Programs
-menu-group-linux = Installed
+menu-group-games = Games
+menu-group-tools = Tools
 menu-group-setup = Install Toren
 menu-group-places = Places
 menu-group-settings = Settings
 menu-group-power = Power
-
-# Program categories (freedesktop main categories, ADR-0036).
-menu-heading-audiovideo = Sound and video
-menu-heading-development = Development
-menu-heading-education = Education
-menu-heading-game = Games
-menu-heading-graphics = Graphics
-menu-heading-network = Internet
-menu-heading-office = Office
-menu-heading-science = Science
-menu-heading-settings = Settings
-menu-heading-system = System
-menu-heading-utility = Accessories
 
 menu-app-terminal = Terminal
 
@@ -50,6 +38,8 @@ menu-remove-files = All on its C: goes too
 menu-remove-confirm = Remove
 menu-start-wine = Start with Wine
 menu-start-proton = Start with Proton
+menu-move-to = Move to
+menu-not-moved = { $app } could not be moved
 menu-remove-ask = Remove this program
 menu-proton-question = Get Proton?
 menu-proton-why = It draws with Direct3D

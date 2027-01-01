@@ -845,9 +845,9 @@ installed apps gets it too (ABI `installed-apps-sound`), and gives those that as
 also starts a worker that starts installed Linux programs: a process of the boot module `shell` without a console, which
 does what `apps run` does and is called `installed-apps` among the programs that run. It gets `installed-apps` (RECEIVE), a `spawner`, `new-code`, `copier` and `net` as a shell does, a
 `launcher` that allows operation 2 (`image`) only, a `system-info` (READ) that answers only the kinds 1 (memory) and 2 (cpu), which the apps are told about, and `tfs`, which is not the shells' endpoint but one of its own (`tfs-apps` in the file
-service). Through that it reads `/apps`, writes in `/apps/draw` which apps are to have a driver for the graphics card, makes and opens the apps' folders in `/user/apps/linux` and `/user/apps/windows`, makes and opens the apps' folders in `/user/Downloads`, reads and writes the file `rights` of each app, gets the user's home for an app (without the settings, the apps' data and the trash, which it does not look into itself), and nothing else.
+service). Through that it reads `/apps`, writes in `/apps/draw` which apps are to have a driver for the graphics card, makes and opens the apps' folders in `/user/apps/linux` and `/user/apps/windows`, makes and opens the apps' folders in `/user/Downloads`, reads and writes the files `rights` and `group` of each app, gets the user's home for an app (without the settings, the apps' data and the trash, which it does not look into itself), and nothing else.
 The compositor gets the other end, SEND and GRANT, not transferable, and nobody else does (GUI repository `gui/proto`,
-protocol 14). It asks which apps there are, has one started with an endpoint for its windows, says what the user lets an app do, and gets an app's icon as pixels. The worker has the icon decoded by the boot module
+protocol 14). It asks which apps there are, has one started with an endpoint for its windows, says what the user lets an app do and in which group of the menu it is, and gets an app's icon as pixels. The worker has the icon decoded by the boot module
 `image-decoder`, which it starts itself with the file (READ) and a memory object for the pixels, and nothing else. The worker and the
 apps end with the compositor. After a crash the worker is started again as the import worker is.
 

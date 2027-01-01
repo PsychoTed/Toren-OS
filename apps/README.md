@@ -58,6 +58,7 @@ make iso APP_FEATURES=calculator/test-trace         # apps print their semantic 
 python3 apps/check-calculator.py build/toren-x86_64.iso
 python3 apps/crash-notice.py build/toren-x86_64.iso      # F12 crashes a test build: desktop notice
 python3 apps/app-rights.py build/toren-x86_64.iso        # an installed app loses the internet and the user's files while it runs, from its page and from the list
+python3 apps/menu-groups.py build/toren-x86_64.iso       # it stands among Toren's own programs in the Apps menu, and the user can move each of them
 python3 apps/toren_qemu.py build/toren-x86_64.iso calculator   # any app: smoke test
 python3 tools/check-apps.py                         # manifests and workspace agree
 python3 tools/check-menu-growth.py                  # compositor tests with extra apps
@@ -90,7 +91,7 @@ the compositor or `limine.conf` names it. For an app with the ID `echo-grid`:
    | --- | --- |
    | `id` | The folder, crate, binary and boot module: 1–24 of `a-z`, `0-9`, `-`. |
    | `label` | A message ID in the app's own `i18n/*.ftl`: the Apps menu and dock label. English is required. |
-   | `category` | Optional. Where it shows under Programs, a freedesktop main category: `AudioVideo`, `Development`, `Education`, `Game`, `Graphics`, `Network`, `Office`, `Science`, `Settings`, `System`, `Utility`. Left out, the app is listed under Programs itself. Anything else fails the build. |
+   | `category` | Optional. What the app is, a freedesktop main category: `AudioVideo`, `Development`, `Education`, `Game`, `Graphics`, `Network`, `Office`, `Science`, `Settings`, `System`, `Utility`. It says where the app begins in the Apps menu: `Game` in Games; `Development`, `Settings` and `System` in Tools; all others, and no category, in Programs. The user can move it. It gives no rights. Anything else fails the build. |
    | `grants` | From a closed list: `window` (required), `settings-read` (theme and language, read only), `keymap` (the keyboard layout as the app's argument; `toren_app::run` expects it), `files` (may ask for the file dialog: open read-only, save; ADR-0037), `files-rw` (may also open files read-write and pick folders; needs `files`), `theme-import` (Settings only: the theme import worker, ADR-0043), `logs` (Settings only: the log worker, ADR-0046), `usage` (Performance only: which programs run and what they use of the processor and the memory, as the capability `system-info`), `log-read` (Event Viewer only: the events and the logs, ADR-0046; never with `network`), `home` (Files only, instead of `files`: the user's whole home folder without a dialog, and the rest of the system to look at, ADR-0045), `network` (the internet, not the home network, as the capability `net`: ADR-0053; `user/toren-web` connects to web servers), `sound` (to play, not to set the volume, as the capability `sound`: docs/SOUND.md, `user/toren-sound`), `packages` (App library only, never with `network`: what installs apps, ADR-0065). The file grants give no file access by themselves: the app gets exactly what the user picks. Every app also has its own data folder without a grant: see "Keep data between runs" below. |
    | `opens` | Optional. The file types Files opens in the app, as lower-case extensions (`png jpg jpeg`). Needs `files`; two apps cannot list the same type yet. The app then gets one `App::file_picked` it did not ask for: the file, read only, or why it could not be opened. A name can lie, so check the content (ADR-0045). |
 
@@ -100,8 +101,7 @@ the compositor or `limine.conf` names it. For an app with the ID `echo-grid`:
    app up from its manifest; to have CI open its window, see "CI" below. The Makefile
    builds every folder with an `app.conf`, copies it to `/boot/user/<id>` and
    adds its module to every boot entry; the compositor's build script reads the
-   manifests and puts the app in the Apps menu (Programs, under its category;
-   a category with no app has no heading).
+   manifests and puts the app in the Apps menu, among the installed ones and by name.
    Because the menu grows with every manifest, also run the compositor's tests
    with the new app in place: `cargo test --manifest-path user/Cargo.toml -p
    gui-control-server`. They must pass whatever the app count;
@@ -165,7 +165,7 @@ make run                                       # or boot build/toren-x86_64.iso 
 
 On the desktop (boot entry "Toren OS (GUI)", or `session --desktop
 gui-control-server` from the shell), open the Apps menu (the Toren button or
-Super) and choose the app under Programs. From the shell, `session --desktop
+Super) and choose the app. From the shell, `session --desktop
 gui-control-server echo-grid` starts it as the only client of a session, with
 the same grants. `run echo-grid` would start it without a window: apps need the
 desktop.
@@ -212,7 +212,7 @@ with Toren("build/toren-x86_64.iso", scale=125) as toren:
 
 `python3 apps/toren_qemu.py build/toren-x86_64.iso echo-grid` alone is a
 smoke test: it starts the app and prints its first tree. That the app is in
-the Apps menu under its category is checked by `tools/check-apps.py` and
+the Apps menu is checked by `tools/check-apps.py` and
 the compositor's tests, not by an app's own check.
 
 **Through the Apps menu**, as a user opens it: `toren.launch("echo-grid")`
@@ -223,9 +223,9 @@ and F12 into test faults, so app checks do not use it):
 after every menu key the compositor prints `gui-menu: <group id> <entry>`,
 such as `gui-menu: programs app:echo-grid` (`app:` + the manifest id for an
 app entry, `gui-menu: closed` once it closes). `launch` opens the full
-desktop, presses Super, Home, then Down until the line names the app,
-then Enter. It never reads pixels or translated text, so the category
-headings, their order and the language do not matter. A menu-launched
+desktop, presses Super, goes through the groups with programs until the line names the app,
+then presses Enter. It never reads pixels or translated text, so the groups,
+their order and the language do not matter. A menu-launched
 window is placed by the desktop, not at (16, 80): use the keyboard, or
 `home()` and the tree, rather than fixed screen points.
 
