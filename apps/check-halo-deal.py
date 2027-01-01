@@ -1,6 +1,6 @@
 """Exercise Halo Deal in Toren through the manifest-driven apps CI job.
 
-Built with `make iso USER_FEATURES=gui-control-server/test-menu-trace
+Built with `make iso TEXT_FIRST=1 USER_FEATURES=gui-control-server/test-menu-trace
 APP_FEATURES=halo-deal/test-trace` (the CI ISO). Every step waits for the
 app's semantic tree instead of sleeping (GUI-124): under QEMU without KVM a
 frame can take a second or more, so fixed pauses made the drag flaky.

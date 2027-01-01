@@ -259,6 +259,21 @@ The full declared `display_info` buffer range must fit in user space. The call w
 The program maps the screen with `mem_map_object(display, addr, MAP_WRITE, 0, 0)`; the page count
 covers `pitch × height` bytes. Pixel `(x, y)` is at `addr + y × pitch + x × bpp / 8`.
 
+**The boot picture** (ABI `boot-picture`). With `gui-desktop` on the boot line, and without `boot-text`, `boottrace`, `hwlog` or
+`test=`, the boot module `unlock` owns the screen until the desktop does, and the console draws nothing. Its startup block has:
+
+| Name | Object | What |
+|---|---|---|
+| `display` | the screen, as above | No `input` comes with it: keys go to the console, which decodes them and can be typed in from the serial port too |
+| `boot-steps` | notification, `RECEIVE` and `SEND` | Bit 0: keys wait at the console (the program binds `console` to it). Bit 1: the kernel has shown its text, or hidden it. Bit 2: end now. Bit 8 and up: step 0 and up has begun (kernel, devices, disk, network, services, desktop) |
+| `boot-asks` | notification, `SEND` | Bit 0: the disk's question is answered, the start goes on. Bit 1: show the text. Bit 2: hide it |
+| `console` | as for `unlock` in the other boot entries | Every question and answer is written there too, so the text is complete |
+| `tfs-unlock` | only in the second of its two starts | The first start is before the file service |
+
+The pixels stay on the screen between the two starts and until the desktop draws. Exit code 3 means that the text was shown when it
+ended; the next start then gets the argument `text=1`. The kernel shows the text by itself when the program ends unasked, when no step
+has begun for 60 seconds outside the question, when no desktop starts, and at a panic.
+
 **Input** (ABI 0.10). With the screen, `display` also gives the program a capability named `input`
 (kind 4, `RECEIVE`, not transferable). While the program owns the screen, the PS/2 keyboard and mouse
 go to its input queue instead of to the console; the serial console stays with the shell. Events are
@@ -383,7 +398,9 @@ Retirement sets the Function Mask, clears MSI-X Enable and masks entry 0 again. 
 of a virtio function leaves MSI-X disabled and masked until a driver binds. Multiple
 vectors, legacy INTx and interrupt remapping are separate work.
 
-Each route delivers at most 256 notifications in a 10 ms kernel tick. Exceeding that
+Each route delivers at most 2,048 notifications in a 10 ms kernel tick, and at most 256 that come before
+the driver has picked up the one before (ABI `heard-interrupts`; before that, 256 in all, which a fast disk with short
+requests can reach). Exceeding either
 limit suppresses further notifications and queues kernel retirement and quarantine
 for the assignment. The hardware source is disabled by the retirement worker, so
 interrupts may still reach the APIC before the worker runs. Behind an IOMMU that
@@ -845,9 +862,9 @@ installed apps gets it too (ABI `installed-apps-sound`), and gives those that as
 also starts a worker that starts installed Linux programs: a process of the boot module `shell` without a console, which
 does what `apps run` does and is called `installed-apps` among the programs that run. It gets `installed-apps` (RECEIVE), a `spawner`, `new-code`, `copier` and `net` as a shell does, a
 `launcher` that allows operation 2 (`image`) only, a `system-info` (READ) that answers only the kinds 1 (memory) and 2 (cpu), which the apps are told about, and `tfs`, which is not the shells' endpoint but one of its own (`tfs-apps` in the file
-service). Through that it reads `/apps`, writes in `/apps/draw` which apps are to have a driver for the graphics card, makes and opens the apps' folders in `/user/apps/linux` and `/user/apps/windows`, makes and opens the apps' folders in `/user/Downloads`, reads and writes the files `rights` and `group` of each app, gets the user's home for an app (without the settings, the apps' data and the trash, which it does not look into itself), and nothing else.
+service). Through that it reads `/apps`, writes in `/apps/draw` which apps are to have a driver for the graphics card, makes and opens the apps' folders in `/user/apps/linux` and `/user/apps/windows`, makes and opens the apps' folders in `/user/Downloads`, reads and writes the files `rights` and `group` of each app and `/user/apps/.dock`, gets the user's home for an app (without the settings, the apps' data and the trash, which it does not look into itself), and nothing else.
 The compositor gets the other end, SEND and GRANT, not transferable, and nobody else does (GUI repository `gui/proto`,
-protocol 14). It asks which apps there are, has one started with an endpoint for its windows, says what the user lets an app do and in which group of the menu it is, and gets an app's icon as pixels. The worker has the icon decoded by the boot module
+protocol 14). It asks which apps there are, has one started with an endpoint for its windows, says what the user lets an app do and in which group of the menu it is and whether it is pinned to the dock, and gets an app's icon as pixels. The worker has the icon decoded by the boot module
 `image-decoder`, which it starts itself with the file (READ) and a memory object for the pixels, and nothing else. The worker and the
 apps end with the compositor. After a crash the worker is started again as the import worker is.
 

@@ -73,8 +73,8 @@ mod serve;
 mod target {
     use crate::disk_protocol::{
         self as dp, ATTACH, FLAG_AUTO_FORMAT, FLAG_FAILED, FLAG_FLUSH, FLAG_READ_ONLY,
-        FLAG_TABLE_WRITES, FLUSH, INFO, INFO_BYTES, MODEL, NAME, PROOF, PROOF_BYTES, READ,
-        SLOT_SCRATCH, WINDOW_BYTES, WINDOW_PAGES, WRITE,
+        FLAG_TABLE_WRITES, FLUSH, INFO, INFO_BYTES, INFO_MOST, MODEL, NAME, PROOF, PROOF_BYTES,
+        READ, SLOT_SCRATCH, WINDOW_BYTES, WINDOW_PAGES, WRITE,
     };
     use crate::protocol::ERR_IO;
     use crate::serve::{Boot, Mode, Others};
@@ -92,7 +92,7 @@ mod target {
     const SCRATCH_VA: u64 = 0x3800_0000;
     /// How long one request to the driver may take. The driver's own device timeouts are
     /// shorter (5 s per device request, four of them for a full window, and 15 s for a flush);
-    /// the file service waits 30 s for this server.
+    /// the file service waits longer for this server.
     const REQUEST_TIMEOUT_NS: u64 = 20_000_000_000;
 
     fn run(start: Startup<'_>) -> u32 {
@@ -190,6 +190,8 @@ mod target {
         sectors: u64,
         sector_size: u64,
         flags: u32,
+        /// The bytes that the device gets at once.
+        most: u32,
         model: [u8; MODEL],
         model_len: usize,
         name: [u8; NAME],
@@ -227,6 +229,7 @@ mod target {
                 sectors: 0,
                 sector_size: 0,
                 flags: 0,
+                most: 0,
                 model: [0; MODEL],
                 model_len: 0,
                 name: [0; NAME],
@@ -247,14 +250,15 @@ mod target {
             remote.sector_size = u64::from(size);
             remote.flags = flags;
             remote.model_len = text(&info[16..16 + MODEL], &mut remote.model);
-            remote.name_len = text(&info[16 + MODEL..INFO_BYTES], &mut remote.name);
+            remote.name_len = text(&info[16 + MODEL..INFO_MOST], &mut remote.name);
+            remote.most = u32_at(&info, INFO_MOST).unwrap_or(0);
             remote.failed = flags & FLAG_FAILED != 0;
             call(
                 &remote.endpoint,
                 ATTACH,
                 &SLOT_SCRATCH.to_le_bytes(),
                 Some(shared.handle()),
-                &mut [],
+                &mut [0; 4],
             )
             .map_err(|_| "the disk driver refused the window")?;
             Ok(remote)
@@ -325,22 +329,26 @@ mod target {
         fn auto_format(&self) -> bool {
             self.flags & FLAG_AUTO_FORMAT != 0
         }
+        fn most(&self) -> u32 {
+            self.most
+        }
         fn model(&self) -> &str {
             core::str::from_utf8(&self.model[..self.model_len]).unwrap_or("")
         }
-        fn attach(&mut self, slot: u32, window: Handle) -> Result<(), u32> {
+        fn attach(&mut self, slot: u32, window: Handle) -> Result<u64, u32> {
             if self.failed {
                 let _ = window.close();
                 return Err(ERR_IO);
             }
+            let mut size = [0; 4];
             let result = call(
                 &self.endpoint,
                 ATTACH,
                 &slot.to_le_bytes(),
                 Some(window),
-                &mut [],
+                &mut size,
             )
-            .map(|_| ());
+            .map(|_| u64::from(u32::from_le_bytes(size)));
             if result == Err(ERR_IO) {
                 self.failed = true;
             }

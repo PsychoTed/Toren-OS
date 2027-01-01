@@ -36,7 +36,7 @@ use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec::Vec;
 use tfs::dev::BlockDevice;
 use tfs::format::BLOCK_SIZE;
-use tfs::fs::{DirEntry, FsError, Inode, ObjKind, ROOT_OBJ};
+use tfs::fs::{DirEntry, Fs, FsError, Inode, ObjKind, ROOT_OBJ, VolId};
 
 /// Trees served at once: an installed app has up to six. Only Toren's shell opens any, so no app can take them from the others.
 pub const MAX_TREES: usize = 1024;
@@ -136,6 +136,54 @@ pub struct Trees {
     waiting: Option<Waiting>,
     pub(super) mapped: Mapped,
     pub(super) kept: Kept,
+    pub(super) lists: Lists,
+}
+
+/// What a few folders contain, in the order of `TREE_LIST`, until it changes. A client gets a long list in many answers, and
+/// several clients ask for the same ones.
+#[derive(Default)]
+pub(super) struct Lists(pub(super) Vec<(u64, Vec<DirEntry>)>);
+
+/// So many entries in all, or one folder if that has more.
+const MAX_LISTED: usize = if cfg!(test) { 64 } else { 16_384 };
+
+impl Lists {
+    fn get<D: BlockDevice>(
+        &mut self,
+        fs: &mut Fs<D>,
+        vol: VolId,
+        folder: u64,
+    ) -> Result<&[DirEntry], FsError> {
+        let list = match self.0.iter().position(|(listed, _)| *listed == folder) {
+            Some(at) => self.0.remove(at),
+            None => {
+                let mut entries = fs.read_dir(vol, folder)?;
+                entries.sort_by(|a, b| a.name.cmp(&b.name));
+                fs.note_changes(vol);
+                (folder, entries)
+            }
+        };
+        let mut room = MAX_LISTED.saturating_sub(list.1.len());
+        let newest = self.0.iter().rev();
+        let stay = newest.take_while(|(_, entries)| {
+            let left = room.checked_sub(entries.len().max(1));
+            room = left.unwrap_or(0);
+            left.is_some()
+        });
+        let gone = self.0.len() - stay.count();
+        self.0.drain(..gone);
+        self.0.push(list);
+        Ok(self.0.last().map_or(&[], |(_, entries)| entries))
+    }
+
+    /// Something about these is different.
+    pub(super) fn changed(&mut self, nodes: &[u64]) {
+        self.0.retain(|(folder, _)| !nodes.contains(folder));
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.0.clear();
+    }
 }
 
 impl Trees {
@@ -1016,19 +1064,17 @@ impl<D: BlockDevice> Service<D> {
             TREE_LIST => {
                 let start = u32::from_le_bytes(fields.take()?) as usize;
                 fields.end()?;
-                let mut entries = if tree.gone.contains_key(&node) {
-                    Vec::new()
+                let entries = if tree.gone.contains_key(&node) {
+                    &[]
                 } else {
-                    fs.read_dir(vol, node).map_err(code)?
+                    self.trees.lists.get(fs, vol, node).map_err(code)?
                 };
-                if tree.home.is_some() && node == tree.root {
-                    entries.retain(|entry| !Home::hides(&entry.name));
-                }
-                entries.sort_by(|a, b| a.name.cmp(&b.name));
+                let hides = tree.home.is_some() && node == tree.root;
+                let entries = entries.iter().filter(|e| !hides || !Home::hides(&e.name));
                 let sockets = &self.trees.sockets;
-                let total = u32::try_from(entries.len()).map_err(|_| ERR_INTERNAL)?;
+                let total = u32::try_from(entries.clone().count()).map_err(|_| ERR_INTERNAL)?;
                 let mut at = put(out, 0, &total.to_le_bytes())?;
-                for e in entries.iter().skip(start) {
+                for e in entries.skip(start) {
                     let kind = kind_byte(e.kind, sockets.contains(&e.obj));
                     match put_entry(out, at, e.obj, kind, &e.name)? {
                         Some(end) => at = end,

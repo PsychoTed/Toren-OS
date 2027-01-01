@@ -191,6 +191,50 @@ pub fn end_trial(keep: bool) {
 const RESET_LOOK: u64 = 1;
 const KEEP_LOOK: u64 = 2;
 const GO_BACK: u64 = 4;
+const PIN: u64 = 8;
+
+/// What the writer is to do with the dock: an app's place in `APPS`, from 1, twice, and 1 if it is to be there.
+static PIN_CHANGES: [AtomicU32; 4] = [const { AtomicU32::new(0) }; 4];
+
+/// One of Toren's own apps, in `APPS`, is in the dock from now on, or not any more. The change arrives like any other in the
+/// settings. `false`: it cannot be, or there is no room.
+pub fn pin(app: usize, on: bool) -> bool {
+    let id = crate::apps::APPS.get(app).map_or("", |app| app.id);
+    if WRITER.load(Ordering::Acquire) == 0 || dock_pins().with(id, on).is_none() {
+        return false;
+    }
+    let change = (app as u32 + 1) << 1 | u32::from(on);
+    let is_free = |place: &&AtomicU32| {
+        let taken = place.compare_exchange(0, change, Ordering::AcqRel, Ordering::Relaxed);
+        taken.is_ok()
+    };
+    let taken = PIN_CHANGES.iter().find(is_free).is_some();
+    write(PIN);
+    taken
+}
+
+/// Save those changes.
+fn save_pins(client: Client) {
+    for place in &PIN_CHANGES {
+        let change = place.swap(0, Ordering::AcqRel);
+        let Some(app) = (change >> 1).checked_sub(1) else {
+            continue;
+        };
+        let id = crate::apps::APPS.get(app as usize).map_or("", |app| app.id);
+        let Ok(now) = clock_get() else { return };
+        let deadline = Deadline::At(now.saturating_add(WRITE_NS));
+        // What it is now, and not what the desktop has seen: two can follow on each other.
+        let pins = match client.get(Key::DockPins, deadline) {
+            Ok((Value::DockPins(pins), _)) => pins.with(id, change & 1 != 0),
+            _ => None,
+        };
+        let saved = pins.map(|pins| client.set(Value::DockPins(pins), deadline));
+        let _ = libtoren::debug_write(match saved {
+            Some(Ok(_)) => "gui-desktop: dock saved\n",
+            _ => "gui-desktop: the dock could not be saved\n",
+        });
+    }
+}
 
 fn write(action: u64) {
     if let Ok(wake) = Handle::from_raw(WRITER.load(Ordering::Acquire)) {
@@ -206,6 +250,12 @@ extern "C" fn writer_main(arg: u64) -> ! {
         while let Ok(actions) = Notification(wake).wait(Deadline::Never) {
             let Ok(now) = clock_get() else { break };
             let client = Client(Endpoint(handle));
+            if actions & PIN != 0 {
+                save_pins(client);
+            }
+            if actions & !PIN == 0 {
+                continue;
+            }
             let deadline = Deadline::At(now.saturating_add(WRITE_NS));
             // A reset wins over an answer that is still waiting.
             let (result, line) = if actions & RESET_LOOK != 0 {

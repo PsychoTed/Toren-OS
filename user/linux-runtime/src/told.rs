@@ -9,7 +9,7 @@ use crate::protocol::{COUNTS, FIRST_OFF_DISK, count_of};
 use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
-use toren_linux::{Metadata, Node};
+use toren_linux::{Entry, Metadata, Node};
 
 /// The page of counts.
 pub trait Counts {
@@ -19,6 +19,8 @@ pub trait Counts {
 
 /// The last ones, between half of this and all of it. The oldest go together.
 const MOST: usize = if cfg!(test) { 32 } else { 2048 };
+/// Entries of folders in all. With more than that, all are forgotten.
+const MOST_LISTED: usize = if cfg!(test) { 32 } else { 8192 };
 /// So many questions before the counts are asked for: many programs are done sooner.
 const FEW: u8 = if cfg!(test) { 1 } else { 32 };
 
@@ -76,6 +78,9 @@ pub struct Told {
     /// The folder's number and the name. `None`: nothing has it.
     names: Recent<Vec<u8>, Kept<Option<Node>>>,
     links: Recent<Node, Kept<Vec<u8>>>,
+    lists: BTreeMap<Node, Kept<Vec<Entry>>>,
+    /// How many entries these have.
+    listed: usize,
 }
 
 fn key(folder: Node, name: &[u8]) -> Vec<u8> {
@@ -91,6 +96,8 @@ impl Told {
             nodes: Recent::new(),
             names: Recent::new(),
             links: Recent::new(),
+            lists: BTreeMap::new(),
+            listed: 0,
         }
     }
 
@@ -148,6 +155,31 @@ impl Told {
             let value = value.into();
             self.links.insert(link, Kept { since, value });
         }
+    }
+
+    /// All of what `folder` contains, from the answers to all questions since the last [`Self::asks`].
+    pub fn keep_list(&mut self, folder: Node, value: &[Entry]) {
+        let Some(since) = self.since(folder) else {
+            return;
+        };
+        if value.len() > MOST_LISTED {
+            return;
+        }
+        if let Some(old) = self.lists.remove(&folder) {
+            self.listed -= old.value.len();
+        }
+        if self.listed + value.len() > MOST_LISTED || self.lists.len() >= MOST_LISTED {
+            self.lists.clear();
+            self.listed = 0;
+        }
+        self.listed += value.len();
+        let value = value.into();
+        self.lists.insert(folder, Kept { since, value });
+    }
+
+    pub fn list(&mut self, folder: Node) -> Option<&[Entry]> {
+        let kept = self.lists.get(&folder)?;
+        Self::is_true(&self.counts, folder, kept.since).then_some(&kept.value)
     }
 
     pub fn node(&mut self, node: Node) -> Option<Metadata> {

@@ -44,7 +44,7 @@ read-only and copies the frame into private scratch memory for verification.
 The server unmaps the object before replying with `Released`, after which
 the client can overwrite and resubmit it.
 
-Select **Toren OS (GUI)** in Limine to start on an empty desktop. Open the
+The first entry in Limine, **Toren OS**, starts on an empty desktop. Open the
 terminal from the app launcher.
 To try movable windows, start a managed session with
 `session --desktop gui-control-server terminal`. Click a window to focus
@@ -65,7 +65,7 @@ on the available display. The terminal follows the US or Swedish system keymap
 and runs `help`, `ls`, `cat`,
 `write`, `mkdir` and `rm`. Use the arrow keys, Home, End, Backspace and
 Delete to edit a command. Page Up and Page Down browse scrollback. F9
-selects the next window. The standard boot entry starts the console.
+selects the next window. The boot entry **Toren OS (text)** starts the console.
 
 In Toren, run `session gui-control-server gui-control-client gui-control-client-alt`
 to see two fixed 192 × 80 client windows. The compositor paints each copied
@@ -74,13 +74,13 @@ remains headless and reports `Discarded`.
 
 `python3 user/check-gui-control.py build/toren-x86_64.iso` checks both windows
 against a QEMU framebuffer dump. For the shared budget case, build with
-`make iso USER_FEATURES=gui-control-server/test-budget,gui-control-client/test-budget`
+`make iso TEXT_FIRST=1 USER_FEATURES=gui-control-server/test-budget,gui-control-client/test-budget`
 and run the script with `--test-budget`. This build allows three registrations
 total and two per client. Both clients stay connected while the fourth
 registration is rejected.
 
 For the combined close and resize test, build with
-`make iso USER_FEATURES=gui-control-client/test-resize` and run the script
+`make iso TEXT_FIRST=1 USER_FEATURES=gui-control-client/test-resize` and run the script
 with `--test-close-resize`. The second client answers a close request with
 `KeepOpen`. QEMU checks both windows before the first client acknowledges
 its resize, then verifies the resized pixels and the unchanged second window.
@@ -239,6 +239,14 @@ password was typed with changes the password: the recovery words are plain lette
 survive most layouts. Exit codes: 0 unlocked or nothing to unlock, 2 skipped, 1 error. QEMU
 cases `tfs-unlock` and `tfs-unlock-recovery` (the disk is made on the host by tfs-server's
 ignored test `write_unlock_test_pool` and `tests/gpt_disk.py sealed`).
+
+**The boot picture.** When the desktop starts, the same program draws the start: the logo, a bar that follows the kernel's steps, and
+the question for the password (docs/ABI.md, "The boot picture"; `kernel/src/boot_picture.rs`). Esc shows the text in its place and
+back. All of the look is in `unlock/src/scene.rs` (colours and sizes, at the top of the file) and the logo in
+`assets/logo/boot-logo.png`; the words are in `unlock/src/texts.rs`. The colours are fixed and not taken from a theme: this is where the
+password goes (ADR-0031). `unlock/build.rs` turns the logo and the letters that are used into plain pixels, so the program reads no
+font and no PNG while it has the password. `BOOT_PICTURES=<folder> cargo test -p unlock` writes every view as a picture, and
+`tests/boot_picture.py` starts an ISO and looks at the screen.
 
 Protocol 3, version 1, in `tfs-protocol.rs`. Every request names an absolute path, so the server
 keeps no per-client state. Integers are little-endian.

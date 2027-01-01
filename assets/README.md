@@ -25,6 +25,9 @@ replace the logo.
 
 This follows the same model as Firefox and Debian: free code, protected logo.
 
+`logo/boot-logo.png` is the logo at the size that the boot picture has on the largest screens (`logo/build-panel.sh` makes it).
+`user/unlock` draws it while Toren starts.
+
 ## Adding files
 
 New images here need an entry in the table above. Third-party images also go in

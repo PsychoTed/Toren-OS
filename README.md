@@ -79,7 +79,7 @@ rustup target add x86_64-unknown-none x86_64-unknown-linux-musl aarch64-unknown-
 # 2. Tools (Debian/Ubuntu)
 sudo apt install qemu-system-x86 xorriso git make ovmf mtools dosfstools gdisk
 
-# 3. Build and run, then choose "Toren OS (GUI)" in the boot menu
+# 3. Build and run. "Toren OS (text)" in the boot menu is the shell without a desktop
 make run
 ```
 

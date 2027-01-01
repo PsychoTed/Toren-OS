@@ -10,7 +10,7 @@ pub const SECTOR: u64 = 512;
 /// time; the split ring needs a power of two.
 pub const QUEUE_SIZE: u16 = 8;
 /// One DMA allocation of `DMA_PAGES`, split as below.
-pub const DMA_PAGES: u64 = 8;
+pub const DMA_PAGES: u64 = 128;
 pub const DESCRIPTORS: u64 = 0;
 pub const AVAIL: u64 = 0x100;
 pub const USED: u64 = PAGE;
