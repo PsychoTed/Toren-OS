@@ -39,6 +39,10 @@ pub type Window = u32;
 /// The keyboard layout.
 pub use toren_keymap::Layout;
 
+/// All scales here are in so many parts of a pixel for each unit of the program's sizes, as in `wp_fractional_scale_v1`:
+/// a screen can have one and a quarter pixels for each.
+pub const PIXEL: u32 = 120;
+
 /// The screen that the program is told about.
 #[derive(Clone, Copy, Debug)]
 pub struct Screen {
@@ -49,8 +53,8 @@ pub struct Screen {
     pub millimetres: (i32, i32),
     /// In thousandths of a hertz.
     pub refresh: i32,
-    /// How many pixels a unit of the program's sizes should have.
-    pub scale: i32,
+    /// How many pixels a unit of the program's sizes should have, in parts ([`PIXEL`]).
+    pub scale: u32,
     /// The number of the graphics card (`st_rdev`), if programs have one.
     pub card: Option<u64>,
 }
@@ -79,7 +83,7 @@ pub struct Picture<'a, M> {
     /// Without a meaning for the highest 8 bits. With them they are alpha, and the colours are already
     /// multiplied by it.
     pub opaque: bool,
-    /// Pixels for each unit of the program's sizes.
+    /// Pixels for each unit of the program's sizes, in parts ([`PIXEL`]).
     pub scale: u32,
     /// If its pixels are not the ones in the memory, one for one. [`Layer::source`] finds those.
     pub stretch: Option<Stretch>,
@@ -137,7 +141,7 @@ pub struct Content<'a, M> {
     /// In the window's pixels.
     pub width: u32,
     pub height: u32,
-    /// The window's pixels for each unit of the program's sizes. A picture can have others.
+    /// The window's pixels for each unit of the program's sizes, in parts ([`PIXEL`]). A picture can have others.
     pub scale: u32,
     pub layers: &'a [Layer<'a, M>],
 }

@@ -4,7 +4,8 @@
 //! what it looks like there is up to the host.
 
 use super::{Client, Done, Host, Kind, MAX_OUTPUT, NO_METHOD, NO_OBJECT, Window, fault};
-use crate::surface::Place;
+use crate::PIXEL;
+use crate::surface::{Place, units};
 use crate::wire::{Arguments, event};
 use alloc::vec::Vec;
 
@@ -93,7 +94,7 @@ impl<H: Host> Client<H> {
         };
         // The window shows the picture without the program's own shadows.
         let corner = |n: u32| {
-            let place = u64::from(n).saturating_mul(256);
+            let place = u64::from(n).saturating_mul(256 * u64::from(PIXEL));
             let units = place.checked_div(surface.scale.into()).unwrap_or(0);
             i32::try_from(units).unwrap_or(i32::MAX)
         };
@@ -188,9 +189,8 @@ impl<H: Host> Client<H> {
             }
             let [x, y] = from(part.at).map(|n| n >> 8);
             let shown = surface.held.as_ref().and(surface.view);
-            let size = shown.map(|(_, fit)| {
-                [fit.width, fit.height].map(|n| n.div_ceil(fit.scale.max(1)) as i32)
-            });
+            let size =
+                shown.map(|(_, fit)| [fit.width, fit.height].map(|n| units(n, fit.scale).max(1)));
             let takes = surface
                 .input
                 .as_ref()

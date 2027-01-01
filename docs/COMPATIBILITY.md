@@ -333,7 +333,7 @@ None was tried on a real computer yet. They warn that there is no session bus (D
 * A program that asks to draw its title bar itself, as many with GTK do, has only that one ([ADR-0070](adr/0070-apps-draw-their-own-header-the-system-is-gold.md)). Its choice counts until the
   window is on the screen. The corners and edges stay Toren's: the program hears that something is at all four edges (`tiled`). Which buttons are in the bar is up to
   the program: GNOME's have only the one that closes.
-* When the desktop's scale is not a whole number of hundreds of percent, the picture is stretched and not quite sharp.
+* When the desktop's scale is not a whole number of hundreds of percent, a program that knows `wp_fractional_scale_v1` (Firefox, GTK 4, Qt 6) draws in the screen's own pixels. One that does not draws for the next whole number: its picture is made smaller and is not quite sharp, and it costs the processor more.
 * A program that changes the size of its window itself is cut off at the window's edge.
 * A program with a title bar of its own can move, maximize and minimize its window with it, and fill the screen, but only right after the user pressed
   a key or a button in the window. The edges are always Toren's to drag, so its own controls for those do nothing.
@@ -351,7 +351,7 @@ None was tried on a real computer yet. They warn that there is no session bus (D
   far the mouse moved, as long as it is over the window.
 
 It has what a program needs for ordinary windows with pictures in shared memory: `wl_compositor`, `wl_shm`, `wl_output`, `wl_seat` (mouse and keyboard), `wl_subcompositor` (parts of a window with pictures of their own), `wl_data_device_manager` (the clipboard),
-`xdg_wm_base`, `zwp_relative_pointer_manager_v1`, `zwp_pointer_constraints_v1`, `wp_viewporter` (a part of a picture, or a picture in another size), `zxdg_decoration_manager_v1` and, for GTK, the older `org_kde_kwin_server_decoration_manager`. The frame around a window is always Toren's
+`xdg_wm_base`, `zwp_relative_pointer_manager_v1`, `zwp_pointer_constraints_v1`, `wp_viewporter` (a part of a picture, or a picture in another size), `wp_fractional_scale_v1` (the screen's scale in 120ths), `zxdg_decoration_manager_v1` and, for GTK, the older `org_kde_kwin_server_decoration_manager`. The frame around a window is always Toren's
 ([ADR-0024](adr/0024-window-decorations.md)), and so is the title bar if the program does not ask to draw it. Missing are
 dragging between programs, and what is only selected and pasted with the middle button (`zwp_primary_selection_device_manager_v1`).
 

@@ -19,7 +19,7 @@ pub const SCREEN: Screen = Screen {
     height: 1080,
     millimetres: (508, 286),
     refresh: 60_000,
-    scale: 1,
+    scale: toren_wayland::PIXEL,
     card: None,
 };
 
@@ -74,6 +74,8 @@ impl Drop for Mapped {
 /// What a window shows.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Shown {
+    /// Each pixel that is shown is one that the program drew.
+    pub is_exact: bool,
     pub title: String,
     pub program: String,
     pub own_bar: bool,
@@ -198,6 +200,8 @@ impl Host for Windows {
         }
         shown.pictures += 1;
         shown.opaque = content.layers[0].picture.opaque;
+        let mut pictures = content.layers.iter().map(|layer| &layer.picture);
+        shown.is_exact = pictures.all(|p| p.scale == content.scale && p.stretch.is_none());
         for part in changed {
             for y in part.y..part.y + part.height {
                 for x in part.x..part.x + part.width {
@@ -312,6 +316,11 @@ pub struct Running {
 impl Running {
     /// `None` if there is no such program on this computer.
     pub fn start(program: &str, args: &[&str]) -> Option<Running> {
+        Running::start_on(SCREEN, program, args)
+    }
+
+    /// With another screen.
+    pub fn start_on(screen: Screen, program: &str, args: &[&str]) -> Option<Running> {
         static STARTED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         let number = STARTED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let name = format!("toren-wayland-{}-{number}", std::process::id());
@@ -351,7 +360,7 @@ impl Running {
             .set_read_timeout(Some(Duration::from_millis(20)))
             .unwrap();
         Some(Running {
-            client: Client::new(SCREEN, Layout::Swedish),
+            client: Client::new(screen, Layout::Swedish),
             windows: Windows::default(),
             stream,
             child,

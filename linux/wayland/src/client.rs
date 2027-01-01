@@ -2,6 +2,7 @@
 
 mod clipboard;
 mod drawn;
+mod fractions;
 mod keys;
 mod moves;
 mod parts;
@@ -14,7 +15,7 @@ use crate::surface::{
     Area, Buffer, Fit, Limits, Next, Numbered, Pool, Region, Shell, State, Surface, add, clip,
 };
 use crate::wire::{Arguments, Malformed, event, request};
-use crate::{Host, Layout, Rect, Screen, States, Window, Wish};
+use crate::{Host, Layout, PIXEL, Rect, Screen, States, Window, Wish};
 use alloc::collections::{BTreeMap, VecDeque};
 use alloc::rc::Rc;
 use alloc::string::String;
@@ -43,7 +44,7 @@ const DISPLAY: u32 = 1;
 
 /// What the program can bind: the interface, and the newest version of it that is known here. The names of the
 /// globals are the places in this table, from 1.
-const GLOBALS: [(&str, u32, Kind); 13] = [
+const GLOBALS: [(&str, u32, Kind); 14] = [
     ("wl_compositor", 4, Kind::Compositor),
     ("wl_shm", 1, Kind::Shm),
     ("wl_output", 4, Kind::Output(0)),
@@ -62,6 +63,7 @@ const GLOBALS: [(&str, u32, Kind); 13] = [
     ("wp_viewporter", 1, Kind::Viewporter),
     // Only with a graphics card.
     ("zwp_linux_dmabuf_v1", 4, Kind::Drawn(0)),
+    ("wp_fractional_scale_manager_v1", 1, Kind::Fractions),
 ];
 
 /// `wl_shm.format`: blue in the lowest byte.
@@ -94,6 +96,9 @@ enum Kind {
     Viewporter,
     /// With the number of its surface.
     Viewport(u32),
+    Fractions,
+    /// With the number of its surface.
+    Fraction(u32),
     /// `zwp_linux_dmabuf_v1`, with its version.
     Drawn(u32),
     /// What a picture of the graphics card is made of.
@@ -179,6 +184,8 @@ pub struct Client<H: Host> {
     positioners: BTreeMap<u32, Positioner>,
     /// It can have parts of windows, or menus, so what is under them has to stay known.
     has_parts: bool,
+    /// It can draw for a screen whose units have no whole number of pixels.
+    has_fractions: bool,
     serial: u32,
     pointer: Pointer,
     keys: Keys,
@@ -202,6 +209,7 @@ impl<H: Host> Client<H> {
             regions: BTreeMap::new(),
             positioners: BTreeMap::new(),
             has_parts: false,
+            has_fractions: false,
             serial: 0,
             pointer: Pointer::default(),
             keys: Keys::new(layout),
@@ -494,6 +502,8 @@ impl<H: Host> Client<H> {
             (Kind::Pointer(_), _) => self.answer_pointer(object, opcode, args)?,
             (Kind::MovesManager, _) => self.answer_moves(object, opcode, args)?,
             (Kind::Holds, _) => self.answer_holds(object, opcode, args)?,
+            (Kind::Fractions, _) => self.answer_fractions(object, opcode, args)?,
+            (Kind::Fraction(surface), 0) => self.end_fraction(object, surface),
             (Kind::Viewporter, _) => self.answer_viewports(object, opcode, args)?,
             (Kind::Viewport(surface), _) => {
                 self.answer_viewport(object, surface, opcode, args)?;
@@ -585,6 +595,7 @@ impl<H: Host> Client<H> {
             }
             Kind::Output(_) => self.describe_screen(object, version),
             Kind::Subcompositor => self.has_parts = true,
+            Kind::Fractions => self.has_fractions = true,
             // Programs that never ask for a frame of their own hear it here.
             Kind::OldDecorations => event(&mut self.output, object, 0, |e| e.uint(2)),
             Kind::Seat(_) => self.describe_seat(object, version),
@@ -623,16 +634,20 @@ impl<H: Host> Client<H> {
     fn tell_scale(&mut self, output: u32, version: u32) {
         // Older programs know nothing of a scale, nor of an end of the description.
         if version >= 2 {
-            let scale = self.screen.scale;
-            event(&mut self.output, output, 3, |e| e.int(scale));
+            // The next whole number up: what the program draws is made smaller, and nothing is lost.
+            let scale = self.screen.scale.div_ceil(PIXEL).max(1);
+            event(&mut self.output, output, 3, |e| e.uint(scale));
             event(&mut self.output, output, 2, |_| ());
         }
     }
 
-    /// The screen has another scale from now on.
-    pub fn set_scale(&mut self, scale: i32) {
+    /// The screen has another scale from now on, in parts of a pixel ([`PIXEL`]).
+    pub fn set_scale(&mut self, scale: u32) {
         if core::mem::replace(&mut self.screen.scale, scale) == scale {
             return;
+        }
+        for fraction in self.surfaces.values().filter_map(|s| s.fraction) {
+            event(&mut self.output, fraction, 0, |e| e.uint(scale));
         }
         let outputs = self.objects.iter().filter_map(|(number, kind)| match kind {
             Kind::Output(version) => Some((*number, *version)),
@@ -922,7 +937,10 @@ impl<H: Host> Client<H> {
             None => return Ok(()),
         };
         if let Some((_, buffer)) = &surface.held {
-            let fit = match Fit::new(buffer, surface.buffer_scale, surface.crop, surface.size) {
+            // Firefox asks for its window alone, and draws its menus for the same scale.
+            let screen = self.has_fractions.then_some(self.screen.scale);
+            let (scale, crop) = (surface.buffer_scale, surface.crop);
+            let fit = match Fit::new(buffer, scale, crop, surface.size, screen) {
                 Ok(fit) => fit,
                 Err((code, reason)) => {
                     return fault(surface.viewport.unwrap_or(DISPLAY), code, reason);
@@ -939,7 +957,7 @@ impl<H: Host> Client<H> {
             if now == surface.view {
                 let damage = damage.into_iter().map(|area| (area, scale));
                 let pixels = pixel_damage.into_iter();
-                let pixels = pixels.map(|area| (fit.shows(area), 1));
+                let pixels = pixels.map(|area| (fit.shows(area), PIXEL));
                 for (area, scale) in damage.chain(pixels) {
                     if let Some(part) = clip(area, scale, view) {
                         surface.damage(part);
