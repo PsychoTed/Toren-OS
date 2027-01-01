@@ -377,7 +377,7 @@ impl Program {
         };
         let (mut was_shown, mut is_hidden) = (false, false);
         if let Some(window) = &mut open.window {
-            let news = window.look().map_err(lost)?;
+            let news = window.look(now).map_err(lost)?;
             let has_focus = window.has_focus();
             is_hidden = window.is_minimized();
             if news.closed {
@@ -417,6 +417,7 @@ impl Program {
             if window.is_short() {
                 again = Some(now.saturating_add(PACE));
             }
+            again = again.into_iter().chain(window.owes()).min();
             if !window.is_idle() {
                 open.waits = None;
                 return Ok(again);
@@ -597,7 +598,8 @@ impl Host for Desk {
     fn wish(&mut self, window: Window, wish: Wish) {
         let window = self.get(window).and_then(|open| open.window.as_mut());
         // If the window is lost, the next look says so.
-        let _ = window.map(|window| window.ask_for(wish));
+        let now = clock_get().unwrap_or(0);
+        let _ = window.map(|window| window.ask_for(wish, now));
     }
 
     fn copy(&mut self, types: Option<Types>) {

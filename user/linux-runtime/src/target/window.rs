@@ -23,6 +23,9 @@ const _: () = assert!(crate::pixels::PIXEL == toren_wayland::PIXEL);
 
 /// Bytes of a pixel.
 const PIXEL: u64 = 4;
+/// So long the desktop has for a window that is to be maximized or to fill the screen, in nanoseconds. Then the program
+/// hears that it stays as it is: the desktop says yes before it knows whether it can.
+const ANSWER_TIME: u64 = 1_000_000_000;
 
 /// How large a program wants its window, in its units.
 #[derive(Clone, Copy, Default)]
@@ -241,6 +244,9 @@ pub struct ToplevelWindow {
     room: bool,
     frame: u64,
     state: WindowState,
+    /// The program asked for another state, and is told by then how the window is, also if it is as before. Without an
+    /// answer it waits: Firefox draws nothing any more.
+    owes: Option<u64>,
     focused: bool,
     minimized: bool,
     /// What the user has picked in the dialog that is open.
@@ -380,6 +386,7 @@ impl ToplevelWindow {
             room: true,
             frame: 1,
             state,
+            owes: None,
             focused: false,
             minimized: false,
             chosen: Vec::new(),
@@ -413,8 +420,9 @@ impl ToplevelWindow {
         )
     }
 
-    /// The compositor refuses what does not follow on something that the user did.
-    pub fn ask_for(&mut self, wish: Wish) -> Result<(), Error> {
+    /// The compositor refuses what does not follow on something that the user did. The answer comes with
+    /// [`look`](Self::look).
+    pub fn ask_for(&mut self, wish: Wish, now: u64) -> Result<(), Error> {
         let is = |state| self.state == state;
         let event = match wish {
             Wish::Maximize(true) => ClientEvent::RequestState(WindowState::Maximized),
@@ -428,9 +436,18 @@ impl ToplevelWindow {
             Wish::Move => ClientEvent::RequestAction(WindowAction::Move),
             Wish::Minimize => ClientEvent::RequestAction(WindowAction::Minimize),
             // Every window has edges of Toren's to drag.
-            Wish::Resize | Wish::Maximize(false) | Wish::Fullscreen(false) => return Ok(()),
+            Wish::Resize => return Ok(()),
+            Wish::Maximize(false) | Wish::Fullscreen(false) => {
+                self.owes = Some(now);
+                return Ok(());
+            }
         };
-        ask(self.endpoint.handle(), event, None).map(drop)
+        let answer = ask(self.endpoint.handle(), event, None)?;
+        if matches!(wish, Wish::Maximize(_) | Wish::Fullscreen(_)) {
+            let waits = answer == Some(CompositorEvent::StateRequested);
+            self.owes = Some(now.saturating_add(if waits { ANSWER_TIME } else { 0 }));
+        }
+        Ok(())
     }
 
     /// Open Toren's dialog for files over the window. `false` if the compositor refuses, as it does when the user did
@@ -537,7 +554,12 @@ impl ToplevelWindow {
         self.room && self.damage.is_none()
     }
 
-    pub fn look(&mut self) -> Result<News, Error> {
+    /// When the program is to be told how the window is, if nothing happens before.
+    pub fn owes(&self) -> Option<u64> {
+        self.owes
+    }
+
+    pub fn look(&mut self, now: u64) -> Result<News, Error> {
         let mut news = News::default();
         let ep = self.endpoint.handle();
         // Keys and the mouse have a queue of their own. It is first: what the window had to know before, such as
@@ -596,6 +618,7 @@ impl ToplevelWindow {
                     self.wanted = Some((width, height, serial));
                     self.deferred = false;
                     if self.resize()? {
+                        self.owes = None;
                         news.told = Some(self.told());
                     }
                 }
@@ -603,6 +626,11 @@ impl ToplevelWindow {
             }
         }
         if self.wanted.is_some() && self.resize()? {
+            self.owes = None;
+            news.told = Some(self.told());
+        }
+        if self.owes.is_some_and(|due| due <= now) {
+            self.owes = None;
             news.told = Some(self.told());
         }
         if self.wanted.is_none() {

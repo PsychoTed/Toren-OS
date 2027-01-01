@@ -55,6 +55,8 @@ fn fits(Point(width, height): Point) -> bool {
     u64::from(width) * u64::from(height) * 4 <= u64::from(MAX_WINDOW_BYTES)
 }
 
+const NO_MAXIMUM: Point = Point(u32::MAX, u32::MAX);
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Frame {
     pub origin: Point,
@@ -68,10 +70,10 @@ pub struct Limits {
     pub extent: Point,
     pub min: Point,
     pub max: Point,
-    /// The app (or its fixed buffer) set the maximum. Without one, the
-    /// maximum only keeps resizing within the work area, and maximize and
-    /// full screen may go beyond it.
-    pub bounded: bool,
+    /// The maximum of the app (or its fixed buffer) itself, `u32::MAX` for a
+    /// side without one. `max` also keeps resizing within the work area, which
+    /// maximize and full screen may go beyond, but not beyond this.
+    pub most: Point,
 }
 
 impl Limits {
@@ -80,7 +82,7 @@ impl Limits {
             extent,
             min: extent,
             max: extent,
-            bounded: true,
+            most: extent,
         }
     }
 
@@ -369,7 +371,7 @@ impl Placement {
                 extent,
                 min,
                 max,
-                bounded: false,
+                most: NO_MAXIMUM,
             };
             for (limits, window) in self.limits.iter_mut().zip(self.windows.iter()) {
                 if window.is_none() {
@@ -407,6 +409,10 @@ impl Placement {
             0 => room_height,
             height => height.clamp(FLOOR.1, room_height),
         };
+        let most = |wished: u32, floor: u32| match wished {
+            0 => u32::MAX,
+            length => length.max(floor),
+        };
         let max = Point(max_width, max_height);
         let min = physical(spec.min.width, spec.min.height);
         let min = Point(min.0.clamp(FLOOR.0, max.0), min.1.clamp(FLOOR.1, max.1));
@@ -415,7 +421,7 @@ impl Placement {
             extent: Point(extent.0.clamp(min.0, max.0), extent.1.clamp(min.1, max.1)),
             min,
             max,
-            bounded: wished != Point(0, 0),
+            most: Point(most(wished.0, FLOOR.0), most(wished.1, FLOOR.1)),
         }
     }
 
@@ -639,8 +645,8 @@ impl Placement {
     /// The whole output, unless the app's maximum is smaller.
     fn full_frame(&self, slot: usize) -> Option<Frame> {
         let limits = self.limits[slot];
-        let small = limits.max.0 < self.size.0 || limits.max.1 < self.size.1;
-        (!limits.bounded || !small).then_some(Frame {
+        let small = limits.most.0 < self.size.0 || limits.most.1 < self.size.1;
+        (!small).then_some(Frame {
             origin: Point(0, 0),
             extent: self.size,
         })
@@ -688,16 +694,9 @@ impl Placement {
     /// That half, as far as the app's limits allow it.
     fn half(&self, slot: usize, side: Side) -> Option<Frame> {
         let limits = self.limits[slot];
-        let cap = |length: u32, max: u32| {
-            if limits.bounded {
-                length.min(max)
-            } else {
-                length
-            }
-        };
         let extent = Point(
-            cap(self.size.0 / 2, limits.max.0),
-            cap(self.work_bottom() - TOP_ROW - self.bar(slot), limits.max.1),
+            (self.size.0 / 2).min(limits.most.0),
+            (self.work_bottom() - TOP_ROW - self.bar(slot)).min(limits.most.1),
         );
         if extent.0 < limits.min.0 || extent.1 < limits.min.1 || !fits(extent) {
             return None;
@@ -1007,7 +1006,6 @@ impl Placement {
     /// at most that, in the corner.
     fn maximized_frame(&self, slot: usize) -> Frame {
         let limits = self.limits[slot];
-        let cap = |max: u32| if limits.bounded { max } else { u32::MAX };
         let (top, bottom) = if self.autohide {
             (0, self.size.1)
         } else {
@@ -1016,8 +1014,8 @@ impl Placement {
         Frame {
             origin: Point(0, top),
             extent: Point(
-                self.size.0.min(cap(limits.max.0)),
-                (bottom - top - self.bar(slot)).min(cap(limits.max.1)),
+                self.size.0.min(limits.most.0),
+                (bottom - top - self.bar(slot)).min(limits.most.1),
             ),
         }
     }
@@ -2134,8 +2132,8 @@ mod tests {
     #[test]
     fn a_short_maximized_app_only_moves_when_autohide_changes() {
         let mut desktop = one_window();
-        desktop.limits[0].bounded = true;
         desktop.limits[0].max = Point(800, 300);
+        desktop.limits[0].most = Point(800, 300);
         let max = desktop.state_frame(0, WindowState::Maximized).unwrap();
         assert_eq!(max.extent, Point(800, 300));
         desktop.pending_resize(0, max, WindowState::Maximized);
@@ -2211,6 +2209,19 @@ mod tests {
             Some(Point(960, 620))
         );
         assert_eq!(bounded.state_frame(0, WindowState::Fullscreen), None);
+        // A maximum that the screen has no room for is none: Firefox names one.
+        for (max, width) in [((16_000, 16_000), 1024), ((0, 9000), 1024), ((700, 0), 700)] {
+            let mut large = Placement::with_extent(1024, 768, 2, Point(640, 400)).unwrap();
+            large.set_limits(0, large.fit(spec((640, 400), (192, 80), max)));
+            large.open(0);
+            let maximized = large.state_frame(0, WindowState::Maximized).unwrap();
+            assert_eq!(maximized.extent.0, width);
+            let half = large.half(0, Side::Left).unwrap();
+            assert_eq!(half.extent.0, 512);
+            let full = large.state_frame(0, WindowState::Fullscreen);
+            let whole = (width == 1024).then_some(Point(1024, 768));
+            assert_eq!(full.map(|f| f.extent), whole);
+        }
         // A window without a size wish (the terminal) has no maximum of
         // its own: it fills the screen.
         let mut terminal = Placement::with_extent(1024, 768, 2, Point(640, 400)).unwrap();

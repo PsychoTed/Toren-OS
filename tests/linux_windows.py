@@ -6,7 +6,7 @@
 The programs are on the Toren partition: `linux-window` of linux/tests/programs, whose colours are known, and
 `weston-simple-shm`, a real one with the usual library for windows. Checked are the pictures, that a part of one can
 change, that the program hears of the mouse and the keyboard, a menu, the buttons to close and
-to maximize, that the windows go with their program, and that an open one follows another display scale. And that the desktop makes a `C:` for
+to maximize, that a program hears when it does not get the whole screen, that the windows go with their program, and that an open one follows another display scale. And that the desktop makes a `C:` for
 the first Windows program, with an app that stands in for Wine. With `many-windows`
 64 are open at once, together with two terminals. With `gtk` it is
 `linux-gtk`, a program with GTK 4: typing, a drop-down list, a button, and the window's button to close it. Then the same with a title bar of its own, where Toren draws none. Then the Linux terminal `foot`, with a program in it that
@@ -55,6 +55,7 @@ OWN_BAR = bytes.fromhex("3060c0")
 OWN_CLOSE, OWN_MAXIMIZE, OWN_BAR_MIDDLE = 22, 60, 24
 # The colours of linux/tests/programs/colours.rs in a Linux terminal: at first, after a line and after Ctrl+C.
 WAITS, READ, INTERRUPTED = [bytes.fromhex(c) for c in ("402090", "904010", "109060")]
+FOOT = bytes.fromhex("242424")
 # The compositor shows what was sent to it well within this many seconds.
 PATIENCE = 60
 # A place in the terminal window that no other window covers.
@@ -232,6 +233,14 @@ def test_gtk(toren):
     toren.type_line("linux /linux/bin/foot -c /dev/null /bin/linux-colours")
     # Wider than that in any size of letters.
     left, top = toren.wait_until("A program in a Linux terminal", lambda s: next(s.rows(WAITS, 300), None))
+    # The terminal's own colour, from edge to edge. What the program drew is above that, out of sight.
+    def is_full(screen):
+        return next(screen.rows(FOOT, screen.width), None)
+
+    toren.key("f11")
+    toren.wait_until("It fills the screen", is_full)
+    toren.key("f11")
+    toren.wait_until("And is a window again", lambda s: not is_full(s))
     # The first letter is taken back.
     for key in ["x", "backspace", *"hello", "ret"]:
         toren.key(key)
@@ -301,6 +310,9 @@ def test_windows(toren):
     toren.move(left + 40, top + 90)
     time.sleep(2)
     toren.wait_until("Until the button was released", lambda s: place(s) == (left + 60, top + 40))
+    # Too late after the key, so the answer is no. The program goes on when it hears that.
+    toren.key("l")
+    toren.wait_until("It heard that it does not get the screen", lambda s: next(s.rows(PASTED, SQUARE), None))
     toren.key("n")
     toren.wait_until("It minimized itself", lambda s: s.count(RED) == 0)
     # The first goes to the terminal, since no window has the focus.

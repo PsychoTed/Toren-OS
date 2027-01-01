@@ -182,6 +182,12 @@ fn interface(args: &[u32]) -> String {
     String::from_utf8_lossy(&bytes[..len]).into()
 }
 
+/// As if the server had sent it: a key that no keyboard has.
+fn no_key() -> impl Iterator<Item = u8> {
+    let event = [KEYBOARD, 24 << 16 | 3, 0, 0, u32::MAX, 1];
+    event.into_iter().flat_map(u32::to_ne_bytes)
+}
+
 fn main() {
     let count: u32 = std::env::args().nth(1).map_or(1, |n| n.parse().unwrap());
     let more = std::env::args().nth(2);
@@ -309,6 +315,8 @@ fn main() {
     let (mut focus, mut shift) = (0, false);
     let (mut input, mut typed) = (0u32, false);
     let mut has_menu = false;
+    // It asked for the whole screen, and has no answer yet.
+    let mut asked = false;
     // What stands for the clipboard, and where its text comes from after V.
     let (mut offer, mut pasting) = (0, None::<File>);
     while open.contains(&true) && !typed {
@@ -332,10 +340,7 @@ fn main() {
                 pipe.read_to_string(&mut pasted).unwrap();
                 println!("pasted: {pasted}");
                 if pasted == TEXT {
-                    // As if the server had sent it: a key that no keyboard has.
-                    let event = [KEYBOARD, 24 << 16 | 3, 0, 0, u32::MAX, 1];
-                    let event = event.into_iter().flat_map(u32::to_ne_bytes);
-                    server.received.extend(event);
+                    server.received.extend(no_key());
                 }
                 continue;
             }
@@ -381,6 +386,12 @@ fn main() {
                 (3, &[_, _, key @ (49 | 33), 1]) if has_bar => {
                     let opcode = if key == 49 { 13 } else { 9 };
                     server.send(focus - SURFACE + TOPLEVEL, opcode, &[], None);
+                }
+                // Long after the key it asks for the whole screen, as a busy program does, and waits for the answer.
+                (3, &[_, _, 38, 1]) if has_bar => {
+                    std::thread::sleep(std::time::Duration::from_secs(6));
+                    server.send(focus - SURFACE + TOPLEVEL, 11, &[0], None);
+                    asked = true;
                 }
                 (3, &[_, _, 28, 1]) if in_turns => {
                     let window = (focus - SURFACE) / NUMBERS;
@@ -497,6 +508,10 @@ fn main() {
                 server.send(my(SHELL_SURFACE), 4, &args, None);
                 if frames.contains(&window) {
                     server.send(my(SURFACE), 6, &[], None);
+                    if core::mem::take(&mut asked) {
+                        println!("window {window} has an answer");
+                        server.received.extend(no_key());
+                    }
                     continue;
                 }
                 for (at, pixel) in own.iter_mut().enumerate() {
