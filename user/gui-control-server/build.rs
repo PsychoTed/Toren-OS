@@ -472,9 +472,8 @@ mod apps {
     const DISKS: &str = "disks";
     /// The one app that may have the whole home folder (ADR-0045).
     const HOME: &str = "files";
-    /// The freedesktop.org main categories (Desktop Menu Specification),
-    /// in menu order: the sub-groups of Programs, each shown only when it
-    /// has an app. The heading is `menu-heading-<lowercase>`.
+    /// The freedesktop.org main categories (Desktop Menu Specification).
+    /// `installed::Kind::of` (`gui/proto`) says which group of the menu each is in.
     const CATEGORIES: [&str; 11] = [
         "AudioVideo",
         "Development",
@@ -488,16 +487,13 @@ mod apps {
         "Utility",
         "System",
     ];
-    /// Apps the menu already has a row for (dimmed until installed).
-    const PLACEHOLDERS: [(&str, &str); 1] = [("settings", "")];
     /// Built into the kernel's launcher, with its own fixed grants.
     const TERMINAL: &str = "terminal";
 
     pub struct App {
         pub id: String,
         icon: String,
-        /// A main category, or none: then the app is listed under Programs
-        /// itself, before the first heading.
+        /// A main category, or none: then the app is among the programs.
         category: Option<String>,
         grants: u32,
         /// The file types it opens from Files (ADR-0045 section 7).
@@ -708,15 +704,16 @@ mod apps {
         );
         writeln!(
             out,
-            "    App {{ id: {TERMINAL:?}, label: \"menu-app-terminal\", grants: 0, opens: &[] }},"
+            "    App {{ id: {TERMINAL:?}, label: \"menu-app-terminal\", category: None, grants: 0, opens: &[] }},"
         )
         .unwrap();
         for app in apps {
             writeln!(
                 out,
-                "    App {{ id: {:?}, label: {:?}, grants: {}, opens: &{:?} }},",
+                "    App {{ id: {:?}, label: {:?}, category: {:?}, grants: {}, opens: &{:?} }},",
                 app.id,
                 app.label_id(),
+                app.category,
                 app.grants,
                 app.opens
             )
@@ -738,40 +735,9 @@ mod apps {
         }}
         "#,
         );
-        out.push_str(
-            "\n/// The Programs group of the Apps menu.\npub const PROGRAM_ROWS: &[Row] = &[\n",
-        );
-        let row = |a: &App| format!("app({:?}, {:?})", a.label_id(), a.id);
-        // Apps without a category come first, under Programs itself.
-        for app in apps.iter().filter(|a| a.category.is_none() && !installs(a)) {
-            writeln!(out, "    {},", row(app)).unwrap();
-        }
-        for category in CATEGORIES {
-            let placeholders = PLACEHOLDERS
-                .iter()
-                .filter(|(id, c)| *c == category && !apps.iter().any(|a| a.id == *id))
-                .map(|(id, _)| format!("app(\"menu-app-{id}\", {id:?})"));
-            let in_category = apps
-                .iter()
-                .filter(|a| a.category.as_deref() == Some(category) && !installs(a));
-            let mut rows: Vec<String> = placeholders.chain(in_category.map(row)).collect();
-            // The terminal is built in and always closes the System group.
-            if category == "System" {
-                rows.push(format!("app(\"menu-app-{TERMINAL}\", {TERMINAL:?})"));
-            }
-            if !rows.is_empty() {
-                let heading = category.to_lowercase();
-                writeln!(out, "    Row::Heading(\"menu-heading-{heading}\"),").unwrap();
-                for row in rows {
-                    writeln!(out, "    {row},").unwrap();
-                }
-            }
-        }
-        out.push_str(
-            "];\n/// The window that installs Toren.\npub const SETUP_ROWS: &[Row] = &[\n",
-        );
+        out.push_str("\n/// The window that installs Toren.\npub const SETUP_ROWS: &[Row] = &[\n");
         for app in apps.iter().filter(|a| installs(a)) {
-            writeln!(out, "    {},", row(app)).unwrap();
+            writeln!(out, "    app({:?}, {:?}),", app.label_id(), app.id).unwrap();
         }
         out.push_str("];\n");
         let target = Path::new(&env::var_os("OUT_DIR").unwrap()).join("apps.rs");

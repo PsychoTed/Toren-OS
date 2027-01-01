@@ -99,6 +99,8 @@ mod plan_view;
 #[cfg(any(target_os = "none", test))]
 mod power_view;
 #[cfg(any(target_os = "none", test))]
+mod programs;
+#[cfg(any(target_os = "none", test))]
 mod protect_view;
 #[cfg(any(target_os = "none", test))]
 mod rounded;
@@ -228,7 +230,7 @@ mod target {
         clock_get, debug_write, input_bind, input_read, rights, startup::Startup,
     };
     use toren_gui_proto::installed::{
-        self, Ending, Engine, Name, Outcome as InstalledOutcome, WINDOWS as WINDOWS_ID, WINE,
+        self, Ending, Engine, Kind, Name, Outcome as InstalledOutcome, WINDOWS as WINDOWS_ID, WINE,
         own_id,
     };
     use toren_gui_proto::{
@@ -1708,6 +1710,12 @@ mod target {
                                 let apps = menu.apps;
                                 installed.remove(apps.id(app), apps.name(app))?;
                             }
+                            if let Some(MenuAction::Move(program, kind)) = menu_action {
+                                let id = menu.id_of(program);
+                                if !installed.move_to(id, kind)? {
+                                    menu.is_moved(&id, kind, false);
+                                }
+                            }
                             let start = match menu_action {
                                 Some(MenuAction::Installed(app, engine)) => {
                                     let apps = menu.apps;
@@ -2105,15 +2113,17 @@ mod target {
                             notification.signal(INPUT_READY)?;
                         }
                         Some(InstalledDone::NotChanged(id)) => {
-                            let managed = pixels.managed.as_deref();
-                            let own = super::apps::APPS.iter().find(|app| app.id == id.as_str());
-                            let name = match own {
-                                Some(own) => super::i18n::text(own.label),
-                                None => managed.map_or("", |own| own.named_app(id.as_str()).1),
-                            };
-                            let name = Name::clean(name).unwrap_or(Name::EMPTY);
+                            let name = pixels.name_of(id);
                             let paint = !trusted.get();
                             pixels.notify("app-rights-not-changed", name.as_str(), paint)?;
+                        }
+                        Some(InstalledDone::Moved(id, kind, is_done)) => {
+                            let paint = !trusted.get();
+                            pixels.show_moved(&id, kind, is_done, paint)?;
+                            if !is_done {
+                                let name = pixels.name_of(id);
+                                pixels.notify("menu-not-moved", name.as_str(), paint)?;
+                            }
                         }
                         Some(InstalledDone::Start(outcome, name)) => {
                             compositor.picker().set_can_start(true);
@@ -4745,6 +4755,7 @@ mod target {
             rect: Rect,
         ) -> Result<(), Error> {
             use super::i18n::text;
+            use super::installed::Icon;
             use super::launcher::Hit;
             use super::launcher::{ENTRIES_WIDTH, GROUPS_WIDTH, Line, ROW_HEIGHT, SCROLLBAR_WIDTH};
             let Rect(x, y, w, h) = rect;
@@ -4851,7 +4862,7 @@ mod target {
             let first = menu.first_line(rows as usize);
             for (row, line) in menu.lines().skip(first).enumerate().take(rows as usize) {
                 let (label, colour) = match line {
-                    Line::Installed {
+                    Line::Program {
                         name,
                         icon,
                         selected,
@@ -4865,20 +4876,22 @@ mod target {
                             false => colours.text,
                         };
                         let top = row_y(row);
-                        if let super::installed::Icon::At(number) = icon {
-                            let picture = super::installed_worker::picture(number);
-                            display.picture(left + 10, top + 2, 20, picture);
+                        match icon {
+                            Icon::At(number) => {
+                                let picture = super::installed_worker::picture(number);
+                                display.picture(left + 10, top + 2, 20, picture);
+                            }
+                            Icon::Own(app) => {
+                                let mask = super::apps::dock_mask(Some(app.into()));
+                                display.mask(left + 10, top + 2, colour, mask);
+                            }
+                            Icon::Unknown | Icon::Missing => {}
                         }
                         // With no icon too, so that the names stand under each other.
                         display.text_in(left + 38, top + 4, text_width - 30, name, colour)?;
                         continue;
                     }
-                    Line::Heading(label) => {
-                        if row > 0 {
-                            display.fill_rect(left + 12, row_y(row), text_width - 12, 1, light)?;
-                        }
-                        (label, colours.accent)
-                    }
+                    Line::Heading(label) => (label, colours.accent),
                     Line::Entry {
                         label,
                         selected,
@@ -5690,7 +5703,38 @@ mod target {
             self.repaint_managed(after)
         }
 
-        /// Show a notice about an app for a while.
+        /// What the user knows the app by, or one of Toren's own.
+        fn name_of(&self, id: AppId) -> Name {
+            let own = super::apps::APPS.iter().find(|app| app.id == id.as_str());
+            let managed = self.managed.as_deref();
+            let name = match own {
+                Some(own) => super::i18n::text(own.label),
+                None => managed.map_or("", |own| own.named_app(id.as_str()).1),
+            };
+            Name::clean(name).unwrap_or(Name::EMPTY)
+        }
+
+        /// The app is in another group of the menu from now on, or it could not be saved.
+        fn show_moved(
+            &mut self,
+            id: &AppId,
+            kind: Kind,
+            is_done: bool,
+            paint: bool,
+        ) -> Result<(), Error> {
+            let Some(managed) = self.managed.as_deref_mut() else {
+                return Ok(());
+            };
+            let Some(menu) = managed.menu.as_mut() else {
+                return Ok(());
+            };
+            menu.is_moved(id, kind, is_done);
+            if is_done || !paint || !menu.visible {
+                return Ok(());
+            }
+            self.show_question()
+        }
+
         /// Have the Apps menu ask whether to get Proton for this program. `false`: there is no menu.
         fn ask_proton(&mut self, program: (AppId, Name)) -> Result<bool, Error> {
             let Some(managed) = self.managed.as_deref_mut() else {
@@ -5734,6 +5778,7 @@ mod target {
             Ok(true)
         }
 
+        /// Show a notice about an app for a while.
         fn notify(&mut self, message: &'static str, app: &str, paint: bool) -> Result<(), Error> {
             self.show_notice(message, app, super::app_end::NOTICE_NS, paint)
         }
