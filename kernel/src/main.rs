@@ -196,6 +196,7 @@ extern "C" fn kmain2() -> ! {
         sched::start_sharing(how);
     }
     let cpus = arch::smp::start_aps(single_cpu);
+    sched::count_cores();
     if trace || single_cpu {
         crate::println!("Boot: AP startup done cpus={cpus} nosmp={single_cpu}");
     }

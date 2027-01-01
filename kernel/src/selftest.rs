@@ -1610,6 +1610,8 @@ fn test_core_groups() -> bool {
     let cpus = arch::smp::online_count();
     let seconds: u16 = arch::smp::cpus().map(|(cpu, _)| cpu).filter(|&cpu| arch::smp::siblings(cpu) & ((1 << cpu) - 1) != 0).map(|cpu| 1 << cpu).sum();
     let chosen = sched::sharing();
+    // As on a computer with more cores, and then as on this one.
+    let had = sched::give_pages_cores(true);
     let mut ok = true;
     for (group, count) in [(0, cpus), (1, 2), (2, 1)] {
         for _ in 0..count {
@@ -1631,7 +1633,8 @@ fn test_core_groups() -> bool {
             .is_ok();
         }
     }
-    for how in [Threads::Apart, Threads::One, Threads::Guard, Threads::Shared, Threads::Apart] {
+    for (how, cores) in [(Threads::Apart, true), (Threads::One, true), (Threads::Guard, true), (Threads::Guard, false), (Threads::Shared, true), (Threads::Apart, false)] {
+        sched::give_pages_cores(cores);
         let changed = sched::set_sharing(how);
         // One that is about to leave its CPU could still count a tick there.
         crate::time::sleep_ms(30);
@@ -1643,14 +1646,14 @@ fn test_core_groups() -> bool {
         let ran = RAN.each_ref().map(|n| n.load(Ordering::SeqCst));
         let ran_on = WHERE.load(Ordering::SeqCst);
         let [together, wrong, changes] = [0, 1, 2].map(|i| after[i] - before[i]);
-        let apart = matches!(how, Threads::Apart | Threads::Guard);
-        let good = changed && wrong == 0 && ran.iter().all(|&n| n >= 3)
+        let apart = how == Threads::Apart || how == Threads::Guard && cores;
+        let good = changed && wrong == 0 && (apart || changes <= 1) && ran.iter().all(|&n| n >= 3)
             && (!apart || seconds == 0 || together > 0 && changes > 0)
             && (seconds == 0 || (how == Threads::One) == (ran_on & seconds == 0));
         // Only then: `selftest --json` has the console for itself.
         if !good || crate::test::takes_lines() {
             crate::test::line(format_args!(
-                "core_groups how={how:?} ticks={ran:?} cpus={ran_on:#x} together={together} changes={changes} wrong={wrong} {}",
+                "core_groups how={how:?} cores={cores} ticks={ran:?} cpus={ran_on:#x} together={together} changes={changes} wrong={wrong} {}",
                 if good { "ok" } else { "bad" }
             ));
         }
@@ -1658,6 +1661,7 @@ fn test_core_groups() -> bool {
     }
     STOP.store(true, Ordering::SeqCst);
     ok &= sched::wait_threads(threads, 5000);
+    sched::give_pages_cores(had);
     ok & sched::set_sharing(chosen) & (sched::core_counts()[1] == 0)
 }
 

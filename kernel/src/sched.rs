@@ -1283,7 +1283,29 @@ fn siblings_apart(cpu: usize) -> u16 {
 }
 
 fn group_of(t: &Thread) -> Group {
-    if t.group == ANYONE || t.guarded || sharing() != Threads::Guard { t.group } else { COMMON }
+    let guarded = t.guarded && (t.group & ALONE != 0 || !FEW_CORES.load(Ordering::Relaxed));
+    if t.group == ANYONE || guarded || sharing() != Threads::Guard { t.group } else { COMMON }
+}
+
+/// With [`Threads::Guard`]: this many cores or fewer are too few to give one to each web page (ADR-0075). Virtual machines have one even so.
+const FEW: usize = 2;
+static FEW_CORES: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// Count the cores, once all CPUs have started.
+pub fn count_cores() {
+    let first_of_its_core = |cpu: usize| arch::smp::siblings(cpu) & ((1 << cpu) - 1) == 0;
+    let cores = arch::smp::cpus().filter(|&(cpu, _)| first_of_its_core(cpu)).count();
+    give_pages_cores(cores > FEW);
+}
+
+/// Whether a program that has locked itself in has a core for itself with [`Threads::Guard`].
+pub fn pages_have_cores() -> bool {
+    !FEW_CORES.load(Ordering::Relaxed)
+}
+
+/// Returns what was so before.
+pub fn give_pages_cores(give: bool) -> bool {
+    !FEW_CORES.swap(!give, Ordering::Relaxed)
 }
 
 /// The current process has locked itself in, with this thread as its only one.
