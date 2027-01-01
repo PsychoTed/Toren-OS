@@ -5,18 +5,24 @@ use raw_cpuid::{CpuIdResult, cpuid};
 const NOTHING: CpuIdResult = CpuIdResult { eax: 0, ebx: 0, ecx: 0, edx: 0 };
 /// Highest leaves answered.
 const LAST_BASIC: u32 = 0x16;
-const LAST_EXTENDED: u32 = 0x8000_0008;
+const LAST_EXTENDED: u32 = 0x8000_0021;
 
 /// The answer to `CPUID` with this leaf and subleaf. `host_mhz` stands in for a CPU that does not
-/// tell its frequency.
-pub(crate) fn guest_cpuid(leaf: u32, subleaf: u32, host_mhz: impl FnOnce() -> u32) -> CpuIdResult {
-    filter(leaf, subleaf, |leaf| cpuid!(leaf, subleaf), host_mhz)
+/// tell its frequency. `verw_clears`: see `X86HostOps`.
+pub(crate) fn guest_cpuid(
+    leaf: u32,
+    subleaf: u32,
+    verw_clears: impl FnOnce() -> bool,
+    host_mhz: impl FnOnce() -> u32,
+) -> CpuIdResult {
+    filter(leaf, subleaf, |leaf| cpuid!(leaf, subleaf), verw_clears, host_mhz)
 }
 
 fn filter(
     leaf: u32,
     subleaf: u32,
     host: impl Fn(u32) -> CpuIdResult,
+    verw_clears: impl FnOnce() -> bool,
     host_mhz: impl FnOnce() -> u32,
 ) -> CpuIdResult {
     match leaf {
@@ -81,6 +87,16 @@ fn filter(
         0x8000_0007 => CpuIdResult { edx: host(leaf).edx & 1 << 8, ..NOTHING },
         // Only the address sizes. The rest are speculation controls, whose MSRs are refused.
         0x8000_0008 => CpuIdResult { eax: host(leaf).eax, ..NOTHING },
+        // Only what the guest needs against TSA: whether VERW clears the buffers, and whether it must at all. The guest
+        // runs VERW itself, so it protects its own programs from each other (DOS-325).
+        0x8000_0021 if host(0x8000_0000).eax >= leaf => {
+            const VERW_CLEAR: u32 = 1 << 5;
+            // TSA_SQ_NO, TSA_L1_NO and TSA_FILL_NO.
+            const SAFE: u32 = 1 << 1 | 1 << 2 | 1 << 7;
+            let res = host(leaf);
+            let clears = if verw_clears() { VERW_CLEAR } else { 0 };
+            CpuIdResult { eax: res.eax & VERW_CLEAR | clears, ecx: res.ecx & SAFE, ..NOTHING }
+        }
         _ => NOTHING,
     }
 }
@@ -92,7 +108,7 @@ mod tests {
     const ALL: CpuIdResult = CpuIdResult { eax: !0, ebx: !0, ecx: !0, edx: !0 };
 
     fn guest(leaf: u32) -> CpuIdResult {
-        filter(leaf, 0, |_| ALL, || 1234)
+        filter(leaf, 0, |_| ALL, || false, || 1234)
     }
 
     #[test]
@@ -110,10 +126,22 @@ mod tests {
 
     #[test]
     fn says_what_linux_needs_to_start() {
-        let nothing = |leaf| filter(leaf, 0, |_| NOTHING, || 1234);
+        let nothing = |leaf| filter(leaf, 0, |_| NOTHING, || false, || 1234);
         assert_eq!(nothing(1).ecx, 1 << 21 | 1 << 24 | 1 << 31);
         assert_eq!(nothing(0x16).eax, 1234);
         assert_eq!(guest(0).eax, LAST_BASIC);
         assert_eq!(guest(0x8000_0000).eax, LAST_EXTENDED);
+    }
+
+    #[test]
+    fn tells_how_to_clear_the_buffers() {
+        assert_eq!(guest(0x8000_0021), CpuIdResult { eax: 1 << 5, ecx: 1 << 1 | 1 << 2 | 1 << 7, ..NOTHING });
+        // Zen 3: it has the leaf, but only its microcode tells that VERW clears.
+        let zen_3 = |leaf| CpuIdResult { eax: if leaf == 0x8000_0000 { 0x8000_0023 } else { 0 }, ..NOTHING };
+        assert_eq!(filter(0x8000_0021, 0, zen_3, || true, || 0), CpuIdResult { eax: 1 << 5, ..NOTHING });
+        assert_eq!(filter(0x8000_0021, 0, zen_3, || false, || 0), NOTHING);
+        // Intel answers a leaf that it does not have with that of another.
+        let intel = |leaf| CpuIdResult { eax: if leaf == 0x8000_0000 { 0x8000_0008 } else { !0 }, ..ALL };
+        assert_eq!(filter(0x8000_0021, 0, intel, || true, || 0), NOTHING);
     }
 }

@@ -34,8 +34,42 @@ const MOST_USED: [u32; 2] = [1024, 64];
 struct Kernel {
     /// Goes on for every answer, but forgets the value: `cmp rax, 11`, `jae`, `lea rcx`, `movzx edx`, `ret`.
     status: usize,
-    /// Keeps the value, but ends the process if the call fails: `pop rdi`, `test rax, rax`, `jnz`, `ret`.
+    /// Keeps the value, but ends the process if the call fails. One of `VALUE`.
     value: usize,
+}
+
+/// Code that keeps a call's value in `rdx` and takes one word from the stack before it returns. The library has few such
+/// places, and which of these the compiler makes changes with the code around them (DOS-353).
+const VALUE: [&str; 3] = [
+    // `pop rdi`, `test rax, rax`, `jnz`, `ret`, with a short or a long jump.
+    "0f 05 5f 48 85 c0 75 ? c3",
+    "0f 05 5f 48 85 c0 0f 85 ? ? ? ? c3",
+    // `test rax, rax`, `jnz`, `mov rbx, rdx`, `mov rax, rbx`, `pop rbx`, `ret`.
+    "0f 05 48 85 c0 75 ? 48 89 d3 48 89 d8 5b c3",
+];
+
+/// What `Kernel::find` looked at: how far down the image began, how much code there is and its sum, which pages have
+/// only zeros, and what follows each `syscall` that returns soon.
+fn seen(below: usize, code: &[u8]) -> String {
+    let sum = code.iter().fold(0u64, |sum, byte| {
+        sum.wrapping_mul(31).wrapping_add(u64::from(*byte))
+    });
+    let is_empty = |page: &&[u8]| page.iter().all(|byte| *byte == 0);
+    let empty = code.chunks(4096).filter(is_empty).count();
+    let calls = code
+        .windows(24)
+        .filter(|bytes| bytes.starts_with(&[0x0f, 0x05]));
+    let mut text = format!(
+        "{below:#x} below, {:#x} bytes, sum {sum:#x}, {empty} empty pages, {} calls",
+        code.len(),
+        calls.clone().count()
+    );
+    for bytes in calls {
+        if let Some(end) = bytes.iter().position(|byte| *byte == 0xc3) {
+            text += &format!("\n{:02x?}", &bytes[..=end]);
+        }
+    }
+    text
 }
 
 impl Kernel {
@@ -55,24 +89,32 @@ impl Kernel {
             .expect("the runtime's code");
         // SAFETY: mapped, and nobody changes it.
         let code = unsafe { std::slice::from_raw_parts(start as *const u8, size) };
-        let find = |pattern: &[Option<u8>]| {
-            let fits = |bytes: &[u8]| {
-                let mut pairs = bytes.iter().zip(pattern);
-                pairs.all(|(byte, wanted)| wanted.is_none_or(|wanted| wanted == *byte))
-            };
-            let at = code.windows(pattern.len()).position(fits);
-            // The compiler made other code. Look for `syscall` in the runtime, and for one that returns soon.
-            start + at.expect("a way past the library")
-        };
         let bytes = |text: &str| -> Vec<Option<u8>> {
             let words = text.split(' ');
             words.map(|w| u8::from_str_radix(w, 16).ok()).collect()
         };
+        let find = |pattern: &str| {
+            let pattern = bytes(pattern);
+            let fits = |bytes: &[u8]| {
+                let mut pairs = bytes.iter().zip(&pattern);
+                pairs.all(|(byte, wanted)| wanted.is_none_or(|wanted| wanted == *byte))
+            };
+            Some(start + code.windows(pattern.len()).position(fits)?)
+        };
+        // The compiler made other code, or this did not see the library's. The message tells them apart.
+        let missing = |what| -> usize {
+            panic!(
+                "no way past the library, {what}: {}",
+                seen(somewhere - image, code)
+            )
+        };
         Kernel {
-            status: find(&bytes(
-                "0f 05 48 83 f8 0b 73 ? 48 8d 0d ? ? ? ? 0f b6 14 08 c3",
-            )),
-            value: find(&bytes("0f 05 5f 48 85 c0 75 ? c3")),
+            status: find("0f 05 48 83 f8 0b 73 ? 48 8d 0d ? ? ? ? 0f b6 14 08 c3")
+                .unwrap_or_else(|| missing("status")),
+            value: VALUE
+                .iter()
+                .find_map(|pattern| find(pattern))
+                .unwrap_or_else(|| missing("value")),
         }
     }
 
@@ -94,9 +136,10 @@ impl Kernel {
             return None;
         }
         let value: u64;
-        // SAFETY: as in `call`, and it works, as it just did.
+        // SAFETY: as in `call`, and it works, as it just did. `rbx` is the word on the stack, so the code that changes it
+        // puts it back.
         unsafe {
-            asm!("lea rcx, [rip + 2f]", "push rcx", "push rcx", "jmp r12", "2:",
+            asm!("lea rcx, [rip + 2f]", "push rcx", "push rbx", "jmp r12", "2:",
                 in("r12") self.value, inlateout("rax") CAP_INFO => _, inlateout("rdi") u64::from(handle) => _,
                 in("rsi") 0, inlateout("rdx") 0u64 => value, in("r10") 0, in("r8") 0, in("r9") 0,
                 lateout("rcx") _, lateout("r11") _);

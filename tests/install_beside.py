@@ -142,7 +142,7 @@ def the_computers_list(out, qemu, names, disk, iso):
         pc.choose(names, START_DISK)
         pc.wait(rb"Press a number")
         pc.key("2")
-        pc.wait(rb"Password: $", 150)
+        pc.wait(rb"\nPassword: ", 150)
     say("ok: Toren and Windows start each other, and Toren is first in the computer's list")
 
 

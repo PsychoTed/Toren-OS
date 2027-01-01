@@ -51,7 +51,7 @@ def main():
             time.sleep(0.05)
         raise TimeoutError(f"no {what} after {seconds} s; the output so far:\n{text()[start:].decode(errors='replace')}")
 
-    wait_for(rb"\nPassword: $" if disk and not plain else rb"toren:/> ", 0, 120)
+    wait_for(rb"\nPassword: " if disk and not plain else rb"toren:/> ", 0, 120)
     with socket.socket(socket.AF_UNIX) as connection:
         connection.settimeout(3)
         connection.connect(monitor)
@@ -118,7 +118,7 @@ def main():
 
             start = len(text())
             connection.sendall(b"system_reset\n")
-            wait_for(rb"\ntoren:/> $" if plain else rb"\nPassword: $", start, 120)
+            wait_for(rb"\ntoren:/> $" if plain else rb"\nPassword: ", start, 120)
             start = len(text())
             unlock()
             # Nobody asks for it.

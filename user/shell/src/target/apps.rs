@@ -30,7 +30,7 @@ use toren_net::{protocol as np, why};
 mod exit;
 #[path = "../../../toren-flatpak/src/manifest.rs"]
 #[allow(dead_code)] // what the package service reads
-mod manifest;
+pub(super) mod manifest;
 
 macro_rules! out {
     ($s:expr, $($arg:tt)*) => {{ let _ = write!($s.out, $($arg)*); }};
@@ -176,10 +176,20 @@ fn driver(tfs: Handle, runtime: &str) -> Result<Folder, Failed> {
 pub(super) fn want_driver(tfs: Handle, id: &str, wants: bool) -> Result<(), Failed> {
     make_folder(tfs, DRAW)?;
     let path = text(format_args!("{DRAW}/{id}"))?;
-    let len = u16::try_from(path.as_str().len()).map_err(|_| Error::InvalidArgument)?;
+    write_text(tfs, path.as_str(), format_args!("{}", u8::from(wants)))
+}
+
+/// Have the file at `path` hold this short text.
+#[inline(never)]
+pub(super) fn write_text(
+    tfs: Handle,
+    path: &str,
+    what: core::fmt::Arguments<'_>,
+) -> Result<(), Failed> {
+    let len = u16::try_from(path.len()).map_err(|_| Error::InvalidArgument)?;
     let mut head = [0; 10];
     head[8..].copy_from_slice(&len.to_le_bytes());
-    let rest = text(format_args!("{}{}", path.as_str(), u8::from(wants)))?;
+    let rest = text(format_args!("{path}{what}"))?;
     let mut buf = [0; MAX_MESSAGE];
     let parts = [&head[..], rest.as_str().as_bytes()];
     ask(tfs, &mut buf, protocol::WRITE, parts).map(drop)
@@ -694,7 +704,7 @@ impl Shell {
     }
 
     /// Go through the app's desktop file, whole lines at a time, until `look` has found something.
-    fn look_in_entry<T>(
+    pub(super) fn look_in_entry<T>(
         &self,
         id: &str,
         app: &str,

@@ -266,6 +266,8 @@ pub struct AddressSpace {
     areas: BTreeMap<u64, Area>,
     brk_start: u64,
     brk: u64,
+    /// Where the program's arguments are, each with a zero after it. It may write over them.
+    pub(crate) arguments: Range,
     /// Where the numbers for the clock are (`vdso.rs`), 0 for nowhere.
     clock: u64,
     /// Some mapping was not loaded at once.
@@ -282,6 +284,7 @@ impl AddressSpace {
             areas: BTreeMap::new(),
             brk_start: 0,
             brk: 0,
+            arguments: 0..0,
             clock: 0,
             loads_later: false,
             large: LARGE,

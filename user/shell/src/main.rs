@@ -97,6 +97,7 @@ mod target {
     mod launch;
     mod linux;
     mod logs;
+    mod menu_groups;
     mod net;
     #[cfg(feature = "test-theme-reader")]
     mod reader_test;

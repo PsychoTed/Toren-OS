@@ -795,6 +795,10 @@ pub fn alloc_block_for(account: Account, order: usize) -> Option<PhysicalBlock> 
     if order > MAX_ORDER {
         return None;
     }
+    #[cfg(feature = "selftest")]
+    if super::heap::step_fault::fails() {
+        return None;
+    }
     let pfn = BUDDY.lock().alloc(order, account);
     let Some(pfn) = pfn else {
         if account == Account::Apps {

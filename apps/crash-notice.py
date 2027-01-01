@@ -41,7 +41,7 @@ NOTICE_TEXT = "Calculator stopped unexpectedly"
 
 
 def program_rows():
-    """The Apps menu's Programs rows, as user/check-gui-control.py derives them."""
+    """The rows of Programs in the Apps menu, as user/check-gui-control.py derives them."""
     path = HERE.parent / "user" / "check-gui-control.py"
     spec = importlib.util.spec_from_file_location("check_gui_control", path)
     module = importlib.util.module_from_spec(spec)
@@ -94,7 +94,7 @@ def main():
     parser.add_argument("--qemu", default="qemu-system-x86_64")
     args = parser.parse_args()
 
-    entries = [row for row in program_rows() if row != "heading"]
+    entries = program_rows()
     ups = entries.index("terminal") - entries.index("calculator")
     with Toren(args.iso, args.qemu) as toren:
         toren.shell("session --desktop gui-control-server")

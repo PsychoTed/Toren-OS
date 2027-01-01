@@ -588,6 +588,9 @@ limits of `inotify` below `sys/fs`, and for each program `cmdline` (4,096 bytes 
 `task` with a folder for each thread (`comm`, `stat` and `status`). Browsers count their threads by the links of `task` before they give up
 rights, and end if it is missing.
 
+A program that writes over its arguments to say what it does (`setproctitle`) reads the new text in its own `cmdline` at once. The others get
+it when the program also sets its name (`PR_SET_NAME`): that is when it tells them.
+
 A program sees only the programs of its own `linux` command, not Toren's own and not those of another command.
 
 Known differences from Linux:
@@ -840,7 +843,7 @@ and the desktop says so. `MimeType` is not looked at: the user can choose any of
 `U:` is the user's home, and shows nothing until the user lets the program have all files.
 `W:` is Wine's folder with Mono and Gecko, since Wine finds Mono only on a drive.
 The shortcuts that an installer puts in the Start menu are in the Apps menu, with the icon that they name (`user/shell/src/windows_icon.rs` finds it, and `user/image-decoder` draws it,
-in a process without any rights). A Windows program is removed from the Apps menu: a click on it with the right button, or Delete, asks, and then it goes with its whole `C:` and what it saved there, unless it is open. What it saved through Toren's dialog is the user's and stays. Not there yet: removing one that put no shortcut in the menu, and starting a newer installer in the `C:` of the older one.
+in a process without any rights). A Windows program is removed from the Apps menu: a click on it with the right button and "Remove this program", or Delete, asks, and then it goes with its whole `C:` and what it saved there, unless it is open. What it saved through Toren's dialog is the user's and stays. Not there yet: removing one that put no shortcut in the menu, and starting a newer installer in the `C:` of the older one.
 
 For the terminal Wine needs its `conhost.exe`, on Linux too, and that needs seven more
 DLLs.

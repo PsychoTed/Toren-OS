@@ -76,9 +76,9 @@ So one signature covers everything, and it does not matter which server or cache
    ([COMPATIBILITY.md](../COMPATIBILITY.md) says what an app sees). The variables are the same for all runtimes; those that an app asks for itself are not read yet.
 5. A session bus for each app. KMines ends at once without one, and other KDE apps may too. Done: `linux/bus`, a bus of Toren's own
    (see "Alternatives").
-6. Installed apps in the Apps menu, with their own icon, started without a terminal. **Built:** a group of their own, "Installed", which is
-   there when an app is. A worker beside the desktop starts them ([ABI.md](../ABI.md), "Installed apps"). Name and icon are a stranger's: the name is cleaned and
-   stands only in that group, and the icon is decoded in a process that gets nothing but the file. An app that already runs gets its window brought forward.
+6. Installed apps in the Apps menu, with their own icon, started without a terminal. **Built:** among Toren's own programs, in the
+   groups of [ADR-0036](0036-app-manifests-and-the-apps-menu.md) section 4. A worker beside the desktop starts them ([ABI.md](../ABI.md), "Installed apps"). Name and icon are a stranger's: the name is cleaned and
+   says "(Linux)" or "(Windows)" if one of Toren's own has it too, and the icon is decoded in a process that gets nothing but the file. An app that already runs gets its window brought forward.
 7. The window: the list, search, what an app asks for, install with progress, remove. **Built so far:** names, summaries and descriptions, and the search in them (`apps find`). Flathub has them in one signed file for
    all apps, 12 MB to fetch and 54 MB of XML when it is unpacked. It is read while it comes, and what Toren shows is kept: 4 MB, in English, German, French and Swedish. Of 759 of the 4,231 apps that file says nothing (2026-12-25), and all but a few of those are no longer maintained;
    they are found by their id. The package service itself: a program that the desktop starts when the window opens for the first time. It has the internet, a way to `/apps` that reaches nothing else of the user's, and the

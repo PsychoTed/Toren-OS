@@ -420,7 +420,7 @@ revision is compared with AMD's list [\[TSA\]](https://www.amd.com/content/dam/a
 they sleep, since the other thread of the core then gets their part of the buffers. Toren loads no microcode: it comes with the computer's firmware, and `security` says when that is too old. Processors that say that they are safe
 do not pay.
 
-Before a virtual machine runs, `VERW` clears on every processor that uses it. Selection depends on the CPU and microcode exposing the features.
+Before a virtual machine runs, `VERW` clears on every processor that uses it. On AMD the guest is told that it clears, or that the processor is safe, so that it protects its own programs from each other (DOS-325). Selection depends on the CPU and microcode exposing the features.
 This does not cover retpoline or CET.
 
 `LFENCE` stops speculation in the kernel's entry code, and keeps the order when the clock is read. On AMD's and Hygon's processors it holds back what comes after it only with a
@@ -431,7 +431,7 @@ bit set (`DE_CFG`, MSR C001_1029, bit 1). Each CPU sets it at start, where the p
 A program can teach the processor where the kernel's indirect jumps go. Processors with enhanced (Intel) or automatic (AMD) IBRS prevent it once a bit is set at start. Older ones with IBRS
 must be told at each way into the kernel, and told off on the way out, which about doubles the cost of a system call. There it is done
 for Linux and Windows programs and virtual machines, unless the user chooses more or less with `branches=`. While the barrier between programs is off it is done for all.
-Some AMD processors of family 17h (Zen 1 and Zen 2) and Hygon's have no IBRS, as the Ryzen 7 3700X. There the barrier (IBPB) and a fill of the return buffer do the same work at each way in (DOS-315,
+AMD's processors of family 17h (Zen 1 and Zen 2) and Hygon's are different: some have no IBRS, as the Ryzen 7 3700X, and on the others it does not cover the kernel's returns (DOS-324). There the barrier (IBPB) and a fill of the return buffer do the same work at each way in (DOS-315,
 [#1178](https://github.com/PsychoTed/Toren-OS/issues/1178)), for the same programs. That also makes the kernel's returns safe from what the program taught (Retbleed), which IBRS would not there. The program has STIBP meanwhile, if
 the processor has it. The program's own branches are forgotten as well, so it goes on more slowly after each call. Interrupts and exceptions meet a few branches before the barrier, which a system
 call does not. Older AMD processors without IBRS stay open: on an E2-9000e one barrier takes about 48 µs. `security` says so.

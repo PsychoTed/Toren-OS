@@ -827,7 +827,7 @@ impl<H: X86HostOps> SvmVcpu<H> {
     fn handle_cpuid(&mut self) -> X86VcpuResult {
         const FALLBACK_TSC_FREQUENCY_MHZ: u32 = 3_000;
         let regs = *self.regs();
-        let res = crate::cpuid::guest_cpuid(regs.rax as u32, regs.rcx as u32, || {
+        let res = crate::cpuid::guest_cpuid(regs.rax as u32, regs.rcx as u32, H::verw_clears, || {
             crate::host_tsc_frequency_mhz::<H>().unwrap_or(FALLBACK_TSC_FREQUENCY_MHZ)
         });
 
