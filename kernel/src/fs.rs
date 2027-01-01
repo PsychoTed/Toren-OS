@@ -540,7 +540,7 @@ pub fn start() -> Result<(), Error> {
     Ok(())
 }
 
-/// Start the program that keeps stowed memory on the disk, if the disk that Toren runs from is inside the computer. It ends again when that disk has no
+/// Start the program that keeps stowed memory on the disk, if the disk that Toren runs from is inside the computer. It waits until that disk has a
 /// swap partition.
 #[inline(never)]
 fn start_swap() {
@@ -1329,8 +1329,8 @@ fn start_manager(requests: Grant, asked: Grant) -> Result<Arc<Process>, Error> {
         grants.push(Grant { name, object: Object::Endpoint(disk.block.clone()), rights: rights::SEND | rights::GRANT, under: None, flags: 0 });
         grants.push(disk.way.0.key(disk.way.1, key));
     }
-    let args = if usb_disk() { "disk=usb" } else { "" };
-    let process = crate::programs::start_module(module(DISK_MANAGER)?, args, &grants).map_err(Error::Start)?;
+    let args = alloc::format!("memory-mib={}{}", crate::mm::stats().phys_total >> 20, if usb_disk() { " disk=usb" } else { "" });
+    let process = crate::programs::start_module(module(DISK_MANAGER)?, &args, &grants).map_err(Error::Start)?;
     let mut drivers: Vec<Arc<Process>> = Vec::new();
     for driver in disks.iter().filter_map(|disk| disk.way.0.driver.as_ref()) {
         let is_used = own.as_ref().is_some_and(|(own, _)| own.driver.as_ref().is_some_and(|used| Arc::ptr_eq(used, driver)));

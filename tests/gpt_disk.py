@@ -53,7 +53,7 @@ Toren's own parser and writer (user/gpt.rs), so the two cross-check each other.
       encrypted pool made by tfs-server's `write_unlock_test_pool`), POOL copied into it.
       For the unlock cases.
   gpt_disk.py swap IMG
-      64 MiB for Toren TFS (1) and 1 GiB to swap to (2), all zero.
+      64 MiB for Toren TFS (1) and 3 GiB to swap to (2), which is more than Toren uses with 512 MiB of memory. All zero.
   gpt_disk.py swapped IMG
       Exit 0 if the swap partition has been written and shows nothing of what the programs of `test=swap` had in memory.
   gpt_disk.py find IMG TEXT
@@ -155,11 +155,11 @@ def build(img, corrupt, swaps=False):
 
 def swap(img):
     with open(img, "wb") as f:
-        f.truncate(1090 * MIB)
+        f.truncate(3138 * MIB)
     sgdisk(
         "-o",
         "-n", "1:2048:+64M", "-t", f"1:{TOREN}", "-c", "1:Toren TFS",
-        "-n", "2:0:+1024M", "-t", f"2:{SWAP}", "-c", "2:Toren swap",
+        "-n", "2:0:+3072M", "-t", f"2:{SWAP}", "-c", "2:Toren swap",
         img,
     )
 

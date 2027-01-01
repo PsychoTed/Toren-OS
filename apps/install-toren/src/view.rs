@@ -622,10 +622,17 @@ impl<S: System> Setup<S> {
                 Act::Format => &[Format::ExFat, Format::Fat32],
                 _ => Format::ALL,
             };
-            let formats = formats.iter().map(|format| {
-                button(shown::format_name(*format))
+            let swaps = self.plan.as_ref().is_some_and(Plan::may_swap);
+            let formats = formats.iter().filter(|f| **f != Format::Swap || swaps);
+            let formats = formats.map(|format| {
+                let choice = button(shown::format_name(*format))
                     .on_press(Msg::Format(*format))
-                    .selected(self.format == *format)
+                    .selected(self.format == *format);
+                // The rest of the row is for the longer ones.
+                match format {
+                    Format::ExFat | Format::Fat32 => choice.length(Length::Fixed(90)),
+                    _ => choice,
+                }
             });
             let formats = row(formats.collect()).spacing(8);
             page.push(formats.length(Length::Fixed(FIELD)));
@@ -639,6 +646,7 @@ impl<S: System> Setup<S> {
                 Format::Fat32 => ids::ABOUT_FAT32,
                 Format::Windows => ids::ABOUT_WINDOWS,
                 Format::Linux => ids::ABOUT_LINUX,
+                Format::Swap => ids::ABOUT_SWAP,
             };
             page.push(hint(about));
         }

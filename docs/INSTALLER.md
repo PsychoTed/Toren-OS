@@ -284,8 +284,8 @@ its entry in the partition table is never changed. The slots have a partition ty
 **The swap partition** ([ADR-0039](adr/0039-shared-memory-model-and-swap.md), [MEMORY.md](MEMORY.md) "Stowed pages") has the type
 `D1C43838-BBC4-45D1-B0FF-448DD7AC9694` and lies after Toren TFS. It is as large as the memory, twice that below 2 GiB of memory, at most 16 GiB, and at
 most an eighth of what Toren gets of the disk. The plan shows its size. A USB disk and a memory card (SD, eMMC) get none: they are slow, wear out and can be pulled
-out. What is in it is encrypted with a key that is gone after a restart, also when the files are not encrypted. A Toren that was installed before this has none, and
-neither an update nor Disks makes one: that takes a new installation.
+out. What is in it is encrypted with a key that is gone after a restart, also when the files are not encrypted. An update makes none, so a Toren that was installed
+before this has none until its user makes one with the app Disks ("Disks in the running system").
 
 **Two images** (`make esp-image`) are built into the installer: the selector (FAT32, 36 MiB) and the system (FAT32, 109 MiB,
 the same for both slot sizes; the slot's last MiB is kept for the manifest of step 3). Toren still never writes into a FAT:
@@ -626,11 +626,17 @@ The app Disks (`apps/disks`) shows the computer's disks in the desktop of an ins
 * **After a power cut** during a change the disk's line says that the table's two copies differ, and "Repair the partition table" makes them the same, as `install repair` does. In a change of several steps the
   ones before the cut stay.
 * When Toren runs from a USB disk, only that disk is shown.
+* **A swap partition for a Toren that has none** is the choice "For Toren’s memory" for a new partition. Any free space on the disk that Toren runs from will do, and the size
+  that suits the computer's memory is filled in. Toren uses it at once: `swap-service` waits at the partition server until there is one. The partition server makes only one, and only
+  on that disk. Like the installer, the engine offers none on a USB disk or a memory card. It uses at most four times the computer's memory,
+  however large the partition is. **Free space has to be there already:** an installation that took the whole disk has none, and nothing makes Toren's own partition smaller. Such a
+  computer needs a new installation, or another partition to delete.
 
 **Tests.** `apps/check-disks.py`, on disk images: nothing is written before the code or after a wrong one; every write that QEMU saw went to the table or to the new partition, and the disk has a whole
 copy of the table after each of them; two disks that a power cut left half changed are repaired; a disk that somebody else changed or that was pulled out before the code was typed is not
 written to; a window that closes takes its question with it; and the engine can die between two changes. In that build the engine also tries what it must not be able to
-(`user/disk-manager/src/guard.rs`): without a key, with another disk's key, and with the right one for what Toren runs from. Not tried: a real computer.
+(`user/disk-manager/src/guard.rs`): without a key, with another disk's key, and with the right one for what Toren runs from, and for a swap partition on another disk or a second one.
+A Toren without a swap partition gets one and uses it. Not tried: a real computer.
 
 ### On a USB disk
 

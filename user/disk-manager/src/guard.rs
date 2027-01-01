@@ -6,10 +6,11 @@
 
 use crate::block::call;
 use crate::blockproto::{
-    CREATE, DATA_BASIC, DELETE, EMPTY, ERR_BUSY, ERR_DENIED, ERR_MALFORMED, ERR_NO_VOLUME, MEND,
-    OPEN, PART_DATA,
+    CREATE, DATA_BASIC, DATA_SWAP, DELETE, EMPTY, ERR_BUSY, ERR_DENIED, ERR_MALFORMED,
+    ERR_NO_VOLUME, MEND, OPEN, PART_DATA,
 };
-use crate::disk_changes::{Disk, Way, describe, entries, free};
+use crate::disk_changes::{Disk, Entry, Way, describe, entries, free};
+use crate::gpt;
 use alloc::format;
 use alloc::vec::Vec;
 use libtoren::{Endpoint, Handle, OwnedHandle, debug_write, flags, rights};
@@ -42,13 +43,13 @@ impl Tally {
     }
 }
 
-/// For a partition in `area`, with the table's checksum.
-fn create(crc: u32, area: (u64, u64)) -> [u8; 24] {
+/// For a partition in `area`, with the table's checksum. `purpose`: `DATA_*`.
+fn create(crc: u32, area: (u64, u64), purpose: u32) -> [u8; 24] {
     let mut payload = [0u8; 24];
     payload[..4].copy_from_slice(&crc.to_le_bytes());
     payload[4..12].copy_from_slice(&area.0.to_le_bytes());
     payload[12..20].copy_from_slice(&area.1.to_le_bytes());
-    payload[20..].copy_from_slice(&DATA_BASIC.to_le_bytes());
+    payload[20..].copy_from_slice(&purpose.to_le_bytes());
     payload
 }
 
@@ -102,7 +103,8 @@ fn one(tally: &mut Tally, ways: &[Way], at: usize, way: &Way, disk: &Disk) {
     for (key, why) in keys {
         tally.refuses(way.block, key, MEND, &[], why);
         if let Some(area) = space {
-            tally.refuses(way.block, key, CREATE, &create(crc, area), why);
+            let payload = create(crc, area, DATA_BASIC);
+            tally.refuses(way.block, key, CREATE, &payload, why);
         }
         if let Some(part) = first {
             tally.refuses(way.block, key, DELETE, &pair(crc, part.number), why);
@@ -110,6 +112,14 @@ fn one(tally: &mut Tally, ways: &[Way], at: usize, way: &Way, disk: &Disk) {
         if !parts.iter().any(|part| part.runs) {
             tally.refuses(way.block, key, EMPTY, &sectors, why);
         }
+    }
+    // With its own key, but a swap partition where Toren does not run from, or a second one.
+    let swaps = |part: &Entry| part.kind == gpt::TOREN_SWAP && !part.is_mbr;
+    if let Some(area) = space
+        && (parts.iter().any(swaps) || !parts.iter().any(|part| part.runs))
+    {
+        let payload = create(crc, area, DATA_SWAP);
+        tally.refuses(way.block, way.key, CREATE, &payload, ERR_DENIED);
     }
     // With its own key, but Toren runs from it.
     for part in parts.iter().filter(|part| part.runs) {

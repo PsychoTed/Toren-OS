@@ -357,7 +357,9 @@ fn swap_case(fails: bool) -> bool {
     let mut programs: alloc::vec::Vec<_> = (0..3).filter_map(|_| crate::programs::start_any(probe.clone(), &args).ok()).collect();
     // It ends only if its memory is needed for what others were promised.
     let mut sleeps = fails.then(|| crate::programs::start_any(probe.clone(), &alloc::format!("{args} stay")).ok()).flatten();
-    let mut ok = started && there > 0 && programs.len() == 3 && sleeps.is_some() == fails && 3 * EACH > stats.phys_total >> 20;
+    // The partition is larger than what the computer's memory has room for the records of.
+    let bounded = there <= crate::mm::stow::MOST_TIMES * (stats.phys_total >> 20);
+    let mut ok = started && there > 0 && bounded && programs.len() == 3 && sleeps.is_some() == fails && 3 * EACH > stats.phys_total >> 20;
     let mut files = 0;
     while !programs.is_empty() && crate::time::uptime_ms() - from < 400_000 {
         // Who holds a program that has ended holds its memory too.

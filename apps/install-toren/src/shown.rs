@@ -38,6 +38,7 @@ pub fn name(part: &Part) -> Text {
         Use::Linux => ids::USE_LINUX,
         Use::Toren => ids::USE_TOREN,
         Use::System => ids::USE_SYSTEM,
+        Use::Swap => ids::USE_SWAP,
         Use::Recovery => ids::USE_RECOVERY,
         Use::Other => ids::USE_OTHER,
     })
@@ -58,6 +59,7 @@ pub fn format_name(format: Format) -> Text {
         Format::Fat32 => Text::data("FAT32"), // i18n: data (its name)
         Format::Windows => Text::id(ids::FOR_WINDOWS),
         Format::Linux => Text::id(ids::FOR_LINUX),
+        Format::Swap => Text::id(ids::FOR_SWAP),
     }
 }
 

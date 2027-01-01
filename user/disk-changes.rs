@@ -7,9 +7,9 @@
 use crate::block::{BlockClient, call};
 use crate::blockproto::{
     self, BLOCK, CREATE, D_DRIVER, D_MODEL, D_SECTOR_SIZE, D_SECTORS, D_STATUS, D_TABLE, D_TOTAL,
-    D_UPDATE, DATA_BASIC, DATA_LINUX, DELETE, DESCRIBE_HEADER, EMPTY, ERR_DENIED, ERR_NO_VOLUME,
-    FREE, LABEL, MEND, PART_DATA, R_FIRST, R_LAST, R_MBR_TYPE, R_NUMBER, R_RUNS, R_TYPE, RECORD,
-    TABLE_GPT,
+    D_UPDATE, DATA_BASIC, DATA_LINUX, DATA_SWAP, DELETE, DESCRIBE_HEADER, EMPTY, ERR_DENIED,
+    ERR_NO_VOLUME, FREE, LABEL, MEND, PART_DATA, R_FIRST, R_LAST, R_MBR_TYPE, R_NUMBER, R_RUNS,
+    R_TYPE, RECORD, TABLE_GPT,
 };
 use crate::{gpt, volume_label};
 use alloc::string::String;
@@ -261,7 +261,7 @@ pub fn kind(format: Format) -> Option<Kind> {
     match format {
         Format::ExFat => Some(Kind::ExFat),
         Format::Fat32 => Some(Kind::Fat32),
-        Format::Windows | Format::Linux => None,
+        Format::Windows | Format::Linux | Format::Swap => None,
     }
 }
 
@@ -325,10 +325,10 @@ pub fn carry_out(way: Way, disk: &Disk, step: &Step<'_>) -> Result<(), &'static 
             payload[..4].copy_from_slice(&crc.to_le_bytes());
             payload[4..12].copy_from_slice(&area.0.to_le_bytes());
             payload[12..20].copy_from_slice(&area.1.to_le_bytes());
-            let purpose = if new == Format::Linux {
-                DATA_LINUX
-            } else {
-                DATA_BASIC
+            let purpose = match new {
+                Format::ExFat | Format::Fat32 | Format::Windows => DATA_BASIC,
+                Format::Linux => DATA_LINUX,
+                Format::Swap => DATA_SWAP,
             };
             payload[20..].copy_from_slice(&purpose.to_le_bytes());
             let mut out = [0u8; 8];
@@ -383,7 +383,8 @@ fn usage(kind: &[u8; 16]) -> Use {
         gpt::MS_BASIC_DATA => Use::Data,
         gpt::LINUX_FS => Use::Linux,
         gpt::TOREN_TFS => Use::Toren,
-        gpt::TOREN_SLOT | gpt::TOREN_SWAP => Use::System,
+        gpt::TOREN_SLOT => Use::System,
+        gpt::TOREN_SWAP => Use::Swap,
         gpt::MS_RECOVERY => Use::Recovery,
         _ => Use::Other,
     }
@@ -435,7 +436,13 @@ pub fn look(block: Handle, room: impl FnOnce(&Disk) -> Option<Room>) -> Option<S
         parts,
         free: table.map_or_else(Default::default, |(_, spaces)| spaces),
         whole: gpt::new_partition(disk.sector_size, disk.sectors).unwrap_or((0, 0)),
+        swap: 0,
     })
+}
+
+/// A swap partition is made or asked for.
+pub fn is_swap(change: &Change) -> bool {
+    matches!(change, Change::New { format, .. } | Change::Format { format, .. } if *format == Format::Swap)
 }
 
 /// Every reason not to begin with the order's changes, before anything is written. The partition server checks the rest,
@@ -445,6 +452,18 @@ pub fn check(block: Handle, order: &Order) -> Result<Disk, Refusal> {
     let table = free(block, 0).map_or(0, |(crc, _)| crc);
     if disk.sectors != order.sectors || table != order.table {
         return Err(Refusal::Changed);
+    }
+    let swaps = order
+        .changes
+        .iter()
+        .filter(|change| is_swap(change))
+        .count();
+    if swaps > 0 {
+        let all = entries(block, usize::MAX).ok_or(Refusal::Disk)?;
+        let has = |entry: &Entry| !entry.is_mbr && entry.kind == gpt::TOREN_SWAP;
+        if swaps > 1 || all.iter().any(has) || !all.iter().any(|entry| entry.runs) {
+            return Err(Refusal::Order);
+        }
     }
     let is_empty = order.changes.contains(&Change::Empty);
     if is_empty
@@ -473,6 +492,9 @@ pub fn check(block: Handle, order: &Order) -> Result<Disk, Refusal> {
                 format,
                 name,
             } => {
+                if *format == Format::Swap {
+                    return Err(Refusal::Order);
+                }
                 let found = find(*number)?;
                 if found.runs {
                     return Err(Refusal::Runs);
