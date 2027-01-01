@@ -44,8 +44,10 @@ pub fn over(
 /// (`Display::mask`): after those of 20 and 30 pixels.
 const DRAWING: usize = 40;
 const BEFORE: usize = 20 * 20 + 30 * 30;
-/// What it lies on, so that it can be read on any background, and how round the corners are.
-const PLATE: [u8; 3] = [0x2b, 0x35, 0x45];
+/// What it lies on, so that it can be read on any background, the drawing itself, and how round the corners are. Always
+/// those of Toren Night, as the picture is a file that stays when the theme changes.
+const PLATE: [u8; 3] = toren_settings::NIGHT.surface_raised;
+const LINES: [u8; 3] = toren_settings::NIGHT.text_bright;
 const ROUND: usize = 14;
 
 /// Pixel (`x`, `y`) of the picture that a shortcut has for one of Toren's own programs, whose icon is only a mask.
@@ -62,7 +64,9 @@ pub fn own(mask: &[u8; 12900], (x, y): (usize, usize)) -> [u8; 4] {
         (Some(x), Some(y)) => u32::from(mask[BEFORE + y * DRAWING + x]),
         _ => 0,
     };
-    let [r, g, b] = PLATE.map(|c| ((u32::from(c) * (255 - alpha) + 255 * alpha) / 255) as u8);
+    let [r, g, b] = core::array::from_fn(|i| {
+        ((u32::from(PLATE[i]) * (255 - alpha) + u32::from(LINES[i]) * alpha) / 255) as u8
+    });
     [r, g, b, 255]
 }
 
