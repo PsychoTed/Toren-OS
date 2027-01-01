@@ -3,7 +3,7 @@
 //! that has its own, the places beside the folder, and the line that answers
 //! the user.
 
-use crate::files::{APPS, Access, Ask, FOLDER, Files, Msg, PLACES, SYSTEM, Shown};
+use crate::files::{APPS, Access, Ask, FOLDER, Files, Msg, Naming, PLACES, SYSTEM, Shown};
 use crate::format::{self, Column, leaf, parent};
 use crate::icons::{Icon, icon};
 use crate::ids;
@@ -249,6 +249,7 @@ fn commands(files: &Files) -> Commands {
     let chosen = files.chosen().is_some();
     let mut place = vec![
         command(ids::NEW_FOLDER, ready, Msg::NewFolder).keys(ids::KEYS_NEW_FOLDER),
+        command(ids::NEW_DOCUMENT, ready, Msg::NewDocument),
         command(ids::PASTE, ready && files.clip.is_some(), Msg::Paste).keys(ids::KEYS_PASTE),
     ];
     if files.private() {
@@ -319,6 +320,26 @@ fn menu_button(files: &Files) -> Element<'_, Msg> {
     let refresh = command(ids::REFRESH, true, Msg::Refresh).keys(ids::KEYS_REFRESH);
     all.extend(items(vec![refresh]));
     drawn(ids::MENU, Icon::Menu, true, None).popup(menu(all))
+}
+
+/// The menu of the selected entry, and that of the place.
+pub fn menus(files: &Files) -> (Vec<MenuItem<Msg>>, Vec<MenuItem<Msg>>) {
+    let Commands { mut entry, place } = commands(files);
+    if let Some(index) = files.selected {
+        entry.insert(0, command(ids::OPEN, true, Msg::Open(index)));
+    }
+    (items(entry), items(place))
+}
+
+/// What the menu of the desktop has besides.
+pub fn desktop_items(files: &Files) -> [MenuItem<Msg>; 2] {
+    let shortcut = menu_item(Text::id(ids::NEW_SHORTCUT));
+    let shortcut = match files.ready() {
+        true => shortcut.on_press(Msg::NewShortcut),
+        false => shortcut,
+    };
+    let show = menu_item(Text::id(ids::SHOW_IN_FILES)).on_press(Msg::ShowInFiles);
+    [shortcut, show]
 }
 
 /// The list of a place with its menus: of the selected entry, and of the
@@ -542,7 +563,7 @@ fn question<'a>(asked: Element<'a, Msg>, yes: MsgId, on: bool) -> Element<'a, Ms
 
 /// The bottom line: the question that waits, the work that runs, the answer
 /// to what the user did, or what is selected.
-fn answer(files: &Files) -> Element<'_, Msg> {
+pub fn answer(files: &Files) -> Element<'_, Msg> {
     let line = |text: Text, role: Role| {
         label(text)
             .align(Align::Start)
@@ -557,10 +578,11 @@ fn answer(files: &Files) -> Element<'_, Msg> {
     };
     let mut items: Vec<Element<'_, Msg>> = refused.into_iter().collect();
     items.push(match (&files.ask, &files.job, &files.notice) {
-        (Some(Ask::Name { old, text }), ..) => {
-            let id = match old {
-                Some(_) => ids::RENAME_TO,
-                None => ids::NEW_FOLDER_NAME,
+        (Some(Ask::Name { what, text }), ..) => {
+            let (id, yes) = match what {
+                Naming::Old(_) => (ids::RENAME_TO, ids::RENAME),
+                Naming::NewFolder => (ids::NEW_FOLDER_NAME, ids::CREATE),
+                Naming::NewDocument => (ids::NEW_DOCUMENT_NAME, ids::CREATE),
             };
             // The end is where the user types, so a long name loses its start.
             let shown = format::name(text.as_bytes());
@@ -569,11 +591,6 @@ fn answer(files: &Files) -> Element<'_, Msg> {
             if skip > 0 {
                 end.insert(0, '…');
             }
-            let yes = if old.is_some() {
-                ids::RENAME
-            } else {
-                ids::CREATE
-            };
             let field = line(Text::id(id).with("name", end), Role::TextBright);
             question(field, yes, !text.is_empty())
         }

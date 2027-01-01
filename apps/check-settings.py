@@ -122,8 +122,8 @@ def selected(toren, theme):
 def import_file(toren, status, down=1):
     focus(toren, "Import a theme...")
     open_dialog(toren, OPEN_DIALOG)
-    # The folder `settings` comes first in the list.
-    for _ in range(down):
+    # The folders `Desktop` and `settings` come first in the list.
+    for _ in range(down + 1):
         toren.key("down")
     toren.key("ret")
     toren.wait_for("Status", status)

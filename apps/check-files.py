@@ -50,7 +50,7 @@ from toren_qemu import Toren
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 TEXT = "the same bytes"
 # Rows in the sidebar, which come before the open folder's in the tree.
-PLACES = 10
+PLACES = 11
 
 
 def command(toren, line, folder="/"):
@@ -409,7 +409,7 @@ def start_program(iso, picture):
                 foreign_copy(toren, name, f"{RUNTIME}/{path}")
             toren.launch("files", timeout=120)
             toren.home()
-            wait_rows(toren, "alone", "linked", "setup.exe", "text", "window")
+            wait_rows(toren, "Desktop", "alone", "linked", "setup.exe", "text", "window")
             # Enter alone starts nothing, nor does Cancel.
             for answer in (("ret", "esc"), ("tab", "ret")):
                 mark = ask_start(toren, "alone", answer, picture)
@@ -523,7 +523,7 @@ def main():
                      f"write /user/Documents/old/a.txt {TEXT}", f"write /user/notes.txt {TEXT}"):
             command(toren, line)
         toren.launch("files", timeout=120)
-        wait_rows(toren, "Documents", "notes.txt")
+        wait_rows(toren, "Desktop", "Documents", "notes.txt")
         print("Files: the home shows the user's files, and no settings or app data")
         width, pixels = toren.picture()
         window = b"".join(pixels[(y * width + 40) * 3:(y * width + 220) * 3]
@@ -537,17 +537,17 @@ def main():
         toren.click(row(toren, "Documents"))
         wait_rows(toren, "old")
         toren.key("backspace")
-        wait_rows(toren, "Documents", "notes.txt")
+        wait_rows(toren, "Desktop", "Documents", "notes.txt")
         print("Files: a double click opens a folder, and Backspace goes back up")
 
         toren.key("ctrl", "shift", "n")
         type_name(toren, "abc")
         toren.key("ret")
-        wait_rows(toren, "abc", "Documents", "notes.txt")
+        wait_rows(toren, "abc", "Desktop", "Documents", "notes.txt")
         toren.key("end")
         toren.key("ctrl", "c")
         toren.key("ctrl", "v")
-        wait_rows(toren, "abc", "Documents", "notes (2).txt", "notes.txt")
+        wait_rows(toren, "abc", "Desktop", "Documents", "notes (2).txt", "notes.txt")
         if args.screenshot:
             toren.key("home")
             toren.key("down")
@@ -559,7 +559,7 @@ def main():
             toren.key("backspace")
         type_name(toren, "b.txt")
         toren.key("ret")
-        wait_rows(toren, "abc", "Documents", "b.txt", "notes.txt")
+        wait_rows(toren, "abc", "Desktop", "Documents", "b.txt", "notes.txt")
         toren.key("ctrl", "x")
         toren.key("home")
         toren.key("ret")
@@ -571,24 +571,25 @@ def main():
         print("Files: a copy, a new name and a move reach the file service")
 
         toren.key("backspace")
-        wait_rows(toren, "abc", "Documents", "notes.txt")
+        wait_rows(toren, "abc", "Desktop", "Documents", "notes.txt")
+        toren.key("down")
         toren.key("down")
         toren.key("shift", "delete")
         toren.wait(lambda nodes: any("everything in it" in n.name for n in nodes))
         toren.click(toren.find("Button", "Cancel"))
         # Or the next wait sees this question's tree, not the new one's.
-        toren.wait_for("Status", "3 items")
+        toren.wait_for("Status", "4 items")
         toren.key("shift", "delete")
         toren.wait(lambda nodes: any("everything in it" in n.name for n in nodes))
         toren.click(toren.find("Button", "Delete for good"))
-        wait_rows(toren, "abc", "notes.txt")
+        wait_rows(toren, "abc", "Desktop", "notes.txt")
         if TEXT in command(toren, "cat /user/Documents/old/a.txt"):
             raise AssertionError("the folder's file is still there")
         print("Files: Shift+Delete asks, and takes everything in the folder")
 
         toren.click(row(toren, "abc"))
         toren.key("delete")
-        wait_rows(toren, "notes.txt")
+        wait_rows(toren, "Desktop", "notes.txt")
         if TEXT in command(toren, "cat /user/abc/b.txt"):
             raise AssertionError("the removed file is still there")
         place(toren, "Trash")
@@ -602,7 +603,7 @@ def main():
         if TEXT not in command(toren, "cat /user/abc/b.txt"):
             raise AssertionError("the restored folder lost its file")
         place(toren, "Home")
-        wait_rows(toren, "abc", "notes.txt")
+        wait_rows(toren, "abc", "Desktop", "notes.txt")
         # The menu of a row, and the button that has every command.
         toren.click(row(toren, "abc"), button="right")
         toren.wait_for("MenuItem", "Delete")
@@ -656,7 +657,7 @@ def main():
         # The home in it opens as the home: `ls` lists the trash and the apps' data here, Files does not.
         toren.click(row(toren, "user"))
         toren.key("ret")
-        wait_rows(toren, "Pictures")
+        wait_rows(toren, "Desktop", "Pictures")
         print("Files: System shows the volume, and changes nothing")
 
         change_system_file(toren, args.screenshot)

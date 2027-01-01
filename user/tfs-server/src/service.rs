@@ -635,6 +635,19 @@ impl<D: BlockDevice> Service<D> {
         out: &mut [u8],
         now_ns: u64,
     ) -> (u32, usize) {
+        self.with_room(out, |service, out| {
+            service.handle_once(access, op, payload, out, now_ns)
+        })
+    }
+
+    fn handle_once(
+        &mut self,
+        access: Access,
+        op: u32,
+        payload: &[u8],
+        out: &mut [u8],
+        now_ns: u64,
+    ) -> (u32, usize) {
         if !matches!(op, LIST | READ) {
             self.settle();
         }

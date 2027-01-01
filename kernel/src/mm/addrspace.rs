@@ -113,6 +113,9 @@ pub struct AddressSpace {
     /// process holds them. Shared with the objects, which subtract
     /// themselves when they go.
     object_pages: Arc<AtomicU64>,
+    /// In a trusted program's space: the pages of its objects in memory for ordinary programs (`create_object_for_apps`),
+    /// counted in the same way, but not in its quota.
+    object_pages_for_apps: Arc<AtomicU64>,
     /// The memory objects mapped here, with how many of their pages are
     /// mapped. Holds them alive until their last page here is unmapped (and
     /// shot down). Locked only with `tables` held (order `tables` →
@@ -144,7 +147,18 @@ const _: () = {
     assert!(left_beside(gib / 8, gib) == gib / 16 && left_beside(gib / 8 + 1, gib) == gib / 4);
 };
 
-/// So much has to be left for ordinary programs when a trusted one asks for pages for their windows.
+/// The page tables for all of those pages (a 512th), and what the program that lends them remembers about each 64 KiB (less than
+/// 256 bytes). They are its own.
+pub const fn tables_to_lend(total: u64) -> u64 {
+    total / 2 / 512 * 3
+}
+
+/// The pages that the objects of a trusted program may have in memory for ordinary programs: a quarter of the machine's memory.
+pub fn most_in_objects() -> u64 {
+    frame::stats().0 / 4
+}
+
+/// So much has to be left for ordinary programs when a trusted one asks for pages for their windows or files.
 pub fn left_beside_lent() -> u64 {
     frame::stats().0 / 16
 }
@@ -239,6 +253,7 @@ impl AddressSpace {
         let tables = UserTables::new(account)?;
         let root = tables.root();
         let object_pages = super::try_arc(AtomicU64::new(0)).map_err(|_| MapError::OutOfMemory)?;
+        let object_pages_for_apps = super::try_arc(AtomicU64::new(0)).map_err(|_| MapError::OutOfMemory)?;
         super::try_arc(AddressSpace {
             tables: Mutex::new(tables),
             root,
@@ -246,6 +261,7 @@ impl AddressSpace {
             active: AtomicU64::new(0),
             pages: AtomicU64::new(0),
             object_pages,
+            object_pages_for_apps,
             shared: Mutex::new(alloc::vec::Vec::new()),
             to_lend: AtomicU64::new(0),
             lends: AtomicBool::new(false),
@@ -1269,6 +1285,19 @@ impl AddressSpace {
         MemObject::create(self.account, pages, charge, used, limit)
     }
 
+    /// A new memory object in memory for ordinary programs, for a trusted program that keeps something for them: the file
+    /// service, the files that they have mapped (DOS-351). It is not in the program's budget (`most_in_objects` instead), and
+    /// there is none when little memory is left (`left_beside_lent`).
+    pub fn create_object_for_apps(&self, pages: u64) -> Result<TryArc<MemObject>, CreateError> {
+        if self.account != Account::Trusted {
+            return Err(CreateError::BadSize);
+        }
+        if frame::available(Account::Apps) < left_beside_lent().saturating_add(pages) {
+            return Err(CreateError::NoMemory);
+        }
+        MemObject::create(Account::Apps, pages, &self.object_pages_for_apps, 0, most_in_objects())
+    }
+
     pub fn account(&self) -> Account {
         self.account
     }
@@ -1278,6 +1307,7 @@ impl AddressSpace {
     pub fn charged_pages(&self) -> u64 {
         let (used, objects) = self.object_charge();
         used.saturating_add(objects.load(Ordering::Acquire)).saturating_add(self.to_lend.load(Ordering::Acquire))
+            .saturating_add(self.object_pages_for_apps.load(Ordering::Acquire))
     }
 
     /// Page-table pages this space owns, the root included (DOS-038).

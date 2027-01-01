@@ -407,6 +407,12 @@ pub fn mem_create(pages: u64) -> Result<OwnedHandle, Error> {
     OwnedHandle::from_result(call(21, [pages, 0, 0, 0, 0, 0]))
 }
 
+/// Like [`mem_create`], in memory for ordinary programs and beside this program's budget, for what it keeps for them. Only for a
+/// program that Toren itself needs. `NoMemory` when little is left for ordinary programs (ABI `objects-for-programs`).
+pub fn mem_create_for_apps(pages: u64) -> Result<OwnedHandle, Error> {
+    OwnedHandle::from_result(call(21, [pages, 1, 0, 0, 0, 0]))
+}
+
 /// A memory object with `pages` pages of this program's own from `address`, for others to map with [`mem_map_lent`] (ABI 0.83).
 /// They are pages from [`mem_map_to_lend`], or in an ordinary program any that it can read, and neither write nor run.
 /// Whoever writes to such a page later, this program too, gets one of its own.

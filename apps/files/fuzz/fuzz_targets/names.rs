@@ -6,6 +6,8 @@
 
 extern crate alloc;
 
+#[path = "../../src/desk.rs"]
+mod desk;
 #[path = "../../src/files.rs"]
 mod files;
 #[path = "../../src/format.rs"]
@@ -26,11 +28,11 @@ use arbitrary::Arbitrary;
 use libfuzzer_sys::fuzz_target;
 use std::sync::Mutex;
 use std::time::Duration;
-use toren_gui::Size;
 use toren_gui::app::{
     Button, EntryKind, Environment, FileError, Home, HomeAccess, HomeEntry, Layout, Palette,
     Pointer, SemanticRole, SystemLock, SystemSaved, TrashEntry, Ui, visible,
 };
+use toren_gui::{Size, WindowState};
 
 const TRANSLATIONS: [(&str, &str); 2] = [
     ("en", include_str!("../../i18n/en.ftl")),
@@ -68,9 +70,13 @@ enum Step {
 #[derive(Arbitrary, Debug)]
 struct Input {
     swedish: bool,
+    /// Files is the desktop itself.
+    desktop: bool,
     entries: Vec<Entry>,
     /// What the file service answers to changes, one after the other.
     answers: Vec<u8>,
+    /// What a shortcut holds after its first bytes.
+    shortcut: Vec<u8>,
     steps: Vec<Step>,
 }
 
@@ -79,6 +85,7 @@ struct State {
     answers: Vec<u8>,
     trash: Vec<TrashEntry>,
     lock: SystemLock,
+    shortcut: Vec<u8>,
 }
 
 impl State {
@@ -133,6 +140,25 @@ impl HomeAccess for Disk {
             modified_ns: 1,
         });
         Ok(())
+    }
+
+    fn make_file(&self, path: &[u8], _: &[u8]) -> Result<(), FileError> {
+        let mut state = self.state();
+        state.next()?;
+        state.entries.push(HomeEntry {
+            name: leaf(path).to_vec(),
+            kind: EntryKind::File,
+            size: 0,
+            modified_ns: 1,
+        });
+        Ok(())
+    }
+
+    fn read_file(&self, _: &[u8], max: usize) -> Result<Vec<u8>, FileError> {
+        let mut file = toren_gui_proto::shortcut::MAGIC.to_vec();
+        file.extend(&self.state().shortcut);
+        file.truncate(max);
+        Ok(file)
     }
 
     fn remove(&self, path: &[u8]) -> Result<(), FileError> {
@@ -223,7 +249,10 @@ fn entries(from: Vec<Entry>) -> Vec<HomeEntry> {
     for entry in from.into_iter().take(12) {
         let mut name = entry.text.map_or(entry.name, String::into_bytes);
         name.retain(|&b| b != b'/' && b != 0);
-        name.truncate(255);
+        name.truncate(240);
+        if entry.kind & 0x80 != 0 {
+            name.extend(toren_gui_proto::shortcut::ENDING.as_bytes());
+        }
         if name.is_empty() || entries.iter().any(|other| other.name == name) {
             continue;
         }
@@ -250,6 +279,9 @@ fuzz_target!(|input: Input| {
         fonts: Vec::new(),
     };
     let mut ui = Ui::new(files::Files::default(), environment, SIZE).unwrap();
+    if input.desktop {
+        ui.set_window_state(WindowState::Desktop);
+    }
     ui.set_data_ready(false);
     assert!(ui.take_pick().unwrap().home);
     let state = State {
@@ -257,6 +289,7 @@ fuzz_target!(|input: Input| {
         answers: input.answers,
         trash: Vec::new(),
         lock: SystemLock::Locked,
+        shortcut: input.shortcut,
     };
     let home = Home::new(Disk(Mutex::new(state)));
     ui.set_home_opened(Ok(home.clone()));

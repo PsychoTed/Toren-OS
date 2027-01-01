@@ -96,6 +96,8 @@ pub(crate) struct Look<'a> {
     pub localizer: &'a Localizer,
     /// The whole buffer.
     pub window: Rect,
+    /// The window is the desktop itself.
+    pub see_through: bool,
 }
 
 /// The window's background, the first piece of a frame.
@@ -266,7 +268,8 @@ pub(crate) fn canvas<M>(
             (place(bounds), cut || visible != rect)
         }));
     }
-    if let Some(focus) = focus {
+    // On the desktop itself only a part shows the focus: a ring around all of it says nothing.
+    if let Some(focus) = focus.filter(|focus| focus.is_some() || !look.see_through) {
         let ring = match focus.and_then(|id| canvas.find(id)) {
             Some(region) => map.to_pixels(region.area, local),
             None => local,

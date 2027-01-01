@@ -946,6 +946,47 @@ impl Display {
         Ok(())
     }
 
+    /// Draw a frame of premultiplied pixels, whose fourth byte is how much of what is composed below they cover.
+    #[cfg(target_os = "none")]
+    pub fn present_over(&self, x: u32, y: u32, width: u32, frame: &[u8]) -> Result<(), Error> {
+        let (x, y) = (scale::physical(x), scale::physical(y));
+        let height = (frame.len() as u32 / 4).checked_div(width).unwrap_or(0);
+        let inside = |Rect(x, y, width, height): Rect| {
+            let Output {
+                width: w,
+                height: h,
+                ..
+            } = self.drawn();
+            x.checked_add(width).is_some_and(|right| right <= w)
+                && y.checked_add(height).is_some_and(|bottom| bottom <= h)
+        };
+        if frame.len() != width as usize * height as usize * 4 || !inside(Rect(x, y, width, height))
+        {
+            return Err(Error::InvalidArgument);
+        }
+        let Some(Rect(left, top, columns, rows)) = self.clipped(Rect(x, y, width, height)) else {
+            return Ok(());
+        };
+        let pixels = frame.as_chunks::<4>().0;
+        for row in top..top + rows {
+            let start = ((row - y) * width + (left - x)) as usize;
+            for (column, &pixel) in (left..).zip(&pixels[start..start + columns as usize]) {
+                let [blue, green, red, cover] = pixel;
+                let over = match cover {
+                    0 => continue,
+                    255 => [red, green, blue],
+                    _ => {
+                        let below = self.decode_rgb(self.staged(column, row));
+                        crate::rect::over([red, green, blue], cover, below)
+                    }
+                };
+                self.write_pixel(column, row, &self.encode_rgb(over));
+            }
+        }
+        self.flush_if_unclipped();
+        Ok(())
+    }
+
     #[cfg(target_os = "none")]
     /// Draw a frame of `width` x `height` pixels stretched over a logical rectangle: a window whose
     /// app has not drawn for the scale in use yet.

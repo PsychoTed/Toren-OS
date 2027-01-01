@@ -112,7 +112,9 @@ and returns `Result`:
 - **The system's reserve (ADR-0039, section 2):** `mm::reserve` is computed at boot: a part for the kernel and one for the
   trusted programs. Another program gets a page only if what is left of both parts stays free, so it can have all the
   rest, and `NO_MEMORY` after that. The kernel and the trusted programs may take any free page. A trusted program has a
-  fixed budget too (`process::TRUSTED_PAGES`), so a leak in one shows. Self-test `memory_reserve`, and the QEMU case
+  fixed budget too (`process::TRUSTED_PAGES`), so a leak in one shows. What the file service holds for other programs is not in
+  the reserve: the pages of files that it lends, and since DOS-351 the parts of files that they map (`mem_create` with 1 as `source`).
+  Its page tables for the pages to lend are, 0.3 % of the memory. Self-test `memory_reserve`, and the QEMU case
   `memory-full`, where one program takes everything while the desktop is used.
 - **Bootloader memory (DOS-022):** there is no function that adds an arbitrary region
   as free. Before selecting allocator metadata, the kernel checks whole-page ranges against

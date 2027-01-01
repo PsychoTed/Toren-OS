@@ -371,7 +371,11 @@ mod tests {
     fn closed_while_in_use() {
         let byte = |i: usize| (i % 251) as u8;
         let mut moved = 0;
-        for round in 0..200usize {
+        for round in 0usize.. {
+            // On a busy computer the threads get less done in the time that they have.
+            if round >= 200 && moved > 1 << 20 {
+                break;
+            }
             let words = new();
             let ring = Ring(&words);
             ring.start(&[], 0, 0);
@@ -411,6 +415,5 @@ mod tests {
             assert!(read.iter().enumerate().all(|(i, b)| *b == byte(i)));
             moved += written;
         }
-        assert!(moved > 1 << 20, "{moved}");
     }
 }
