@@ -1429,6 +1429,7 @@ sys.exit(0 if ok else 1)
             ! grep -aqF 'nvme: out-of-range requests refused' "$OUT/$name.log" ||
             ! grep -aqF 'nvme: read-only refuses writes' "$OUT/$name.log" ||
             ! grep -aqE 'nvme: interrupts=([1-9][0-9]*) requests=\1([^0-9]|$)' "$OUT/$name.log" ||
+            ! grep -aq 'nvme: 448 KiB transfer as 4 commands at once OK' "$OUT/$name.log" ||
             ! grep -aqE 'nvme: disk model="QEMU NVMe Ctrl" serial="TOREN0001" .* size=1 MiB' "$OUT/$name.log" ||
             ! grep -aqF 'msix_off=true halted=true' "$OUT/$name.log" ||
             ! grep -aqF 'was reset and can be used again' "$OUT/$name.log" ||
@@ -1441,7 +1442,7 @@ def pattern(sector):
     return bytes((((sector & 0xff) * 31) ^ i ^ 0x5a) & 0xff for i in range(512))
 last = len(data) // 512 - 1
 ok = data.startswith(b"TOREN-NVME-TEST") and all(
-    data[s * 512:(s + 1) * 512] == pattern(s) for s in [1, 2, 3, 4, last] + list(range(8, 136)))
+    data[s * 512:(s + 1) * 512] == pattern(s) for s in [1, 2, 3, 4, last] + list(range(8, 136)) + list(range(512, 1408)))
 sys.exit(0 if ok else 1)
 ' "$OUT/$name-disk.raw"; then
             verdict="FAIL (NVMe writes, interrupts or retirement)"

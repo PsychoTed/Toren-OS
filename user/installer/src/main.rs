@@ -82,6 +82,7 @@ mod wifi;
 mod block;
 
 #[cfg(target_os = "none")]
+#[allow(dead_code)] // the file service reads behind as well
 #[path = "../../tfs-server/src/together.rs"]
 mod together;
 
@@ -135,7 +136,7 @@ mod target {
     use crate::secrets::confirmed;
     use crate::service::{self, NewKeys, Service};
     use crate::settings::Settings;
-    use crate::together::WritesTogether;
+    use crate::together::{Background, WritesTogether};
     use alloc::string::String;
     use alloc::vec;
     use core::fmt::Write;
@@ -151,6 +152,8 @@ mod target {
 
     /// The partition for TFS. Setup writes a lot in small pieces, which USB sticks are often slow at.
     type Pool = WritesTogether<BlockClient>;
+
+    impl Background for BlockClient {}
 
     libtoren::entry!(run);
 
@@ -822,7 +825,8 @@ mod target {
     /// The Toren partition, for TFS: what follows each other is written in one request.
     fn open_pool(block: Handle) -> Result<Pool, &'static str> {
         let tfs = BlockClient::open_with(block, &PART_TOREN.to_le_bytes())?;
-        Ok(WritesTogether::new(tfs, blockproto::WINDOW_BYTES as usize))
+        let most = tfs.most();
+        Ok(WritesTogether::new(tfs, most))
     }
 
     /// Steps 4 and 5: the partition table, read back.

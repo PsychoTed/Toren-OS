@@ -3,33 +3,45 @@
 //!
 //! TFS stores a file in chunks of 16 KiB, mostly side by side, and reads them one at a time. Each read is a message to
 //! the driver and a request to the disk, and that takes longer than the bytes do. So a read that starts where the last
-//! one ended gets as much as fits in one request, and the reads after it find their blocks here. If they did come, the
+//! one ended gets 64 KiB, and the reads after it find their blocks here. If they did come, the
 //! first read somewhere else gets as much too: programs that are started want 64 KiB here and 64 KiB there.
+//!
+//! When the reads go on after that, each request is twice as long as the one before, up to the most that the disk takes, and the one
+//! after it is started at the same time ([`Background`]): then the disk reads while TFS checks and decrypts.
 //!
 //! Every block is given out once. TFS checks what it reads, and if it asks for the same block again, it wants to know
 //! what the disk says now.
 
+use crate::together::Background;
 use alloc::vec::Vec;
 use tfs::dev::{BlockDevice, IoError, check_range};
 use tfs::format::BLOCK_SIZE;
 
+/// The blocks of the first request that is longer than the read it is for.
+const FIRST: u64 = 16;
+
 pub struct ReadsAhead<D> {
-    device: D,
+    pub(crate) device: D,
     /// The most to ask for at once, in blocks.
     most: u64,
     /// The block after the last read of a file's contents. A single block somewhere else is a node of the tree, and
     /// the file goes on after it.
     next: u64,
-    /// What was read ahead: the blocks before `kept_to`, at the end of `kept`.
+    /// What was read ahead: the blocks from `kept_at` on. The memory can be longer.
     kept: Vec<u8>,
-    kept_to: u64,
-    /// The first of them that nobody has asked for yet.
+    kept_at: u64,
+    /// The first of them that nobody has asked for yet, and the block after the last.
     kept_from: u64,
+    kept_to: u64,
     /// Somebody wanted more of what was read ahead last than the read that it was for.
     was_wanted: bool,
+    /// The blocks that the next request gets, while the reads follow each other.
+    size: u64,
+    /// The first block and the number of blocks that the device reads meanwhile.
+    started: Option<(u64, u64)>,
 }
 
-impl<D: BlockDevice> ReadsAhead<D> {
+impl<D: Background> ReadsAhead<D> {
     /// `most` is how many bytes one request to the device can have.
     pub fn new(device: D, most: usize) -> ReadsAhead<D> {
         ReadsAhead {
@@ -37,20 +49,21 @@ impl<D: BlockDevice> ReadsAhead<D> {
             most: (most / BLOCK_SIZE) as u64,
             next: u64::MAX,
             kept: Vec::new(),
+            kept_at: 0,
             kept_from: 0,
             kept_to: 0,
             was_wanted: false,
+            size: FIRST,
+            started: None,
         }
     }
 
     /// The bytes of blocks `kept_from..end`.
     fn take(&mut self, end: u64) -> Option<&[u8]> {
-        let bytes = |blocks: u64| blocks as usize * BLOCK_SIZE;
-        let rest = bytes(self.kept_to.checked_sub(end)?);
-        let len = bytes(end.checked_sub(self.kept_from)?);
-        let to = self.kept.len().checked_sub(rest)?;
+        let at = |block: u64| Some(block.checked_sub(self.kept_at)? as usize * BLOCK_SIZE);
+        let range = at(self.kept_from)?..at(end)?;
         self.kept_from = end;
-        self.kept.get(to.checked_sub(len)?..to)
+        self.kept.get(range)
     }
 
     fn forget(&mut self) {
@@ -59,36 +72,64 @@ impl<D: BlockDevice> ReadsAhead<D> {
 
     /// The blocks from `block` on are about to change.
     fn changes(&mut self, block: u64, count: u64) {
-        if block < self.kept_to && self.kept_from < block.saturating_add(count) {
+        let end = block.saturating_add(count);
+        if block < self.kept_to && self.kept_from < end {
             self.forget();
+        }
+        if self
+            .started
+            .is_some_and(|(at, count)| block < at + count && at < end)
+        {
+            self.started = None;
         }
     }
 
-    /// Get as many blocks as one request can have, for a read of fewer. Whether it worked out.
-    fn read_ahead(&mut self, block: u64) -> bool {
+    /// Get more blocks than the `count` that a read is for. Whether it worked out.
+    fn read_ahead(&mut self, block: u64, count: u64, follows: bool) -> bool {
         self.forget();
-        let end = self
-            .device
-            .block_count()
-            .min(block.saturating_add(self.most));
+        if !follows {
+            self.size = FIRST;
+        }
+        let blocks = self.device.block_count();
+        let started = self
+            .started
+            .take()
+            .filter(|(at, started)| *at == block && *started >= count);
+        let size = started.map_or(
+            self.size.clamp(count, self.most.max(count)),
+            |(_, count)| count,
+        );
+        let end = blocks.min(block.saturating_add(size));
         let len = end.saturating_sub(block) as usize * BLOCK_SIZE;
-        self.kept.clear();
-        // The memory stays, so this only asks for it the first time.
-        if self.kept.try_reserve_exact(len).is_err() {
-            return false;
+        if self.kept.len() < len {
+            // The memory stays, so this only asks for it while the requests become longer.
+            if self.kept.try_reserve_exact(len - self.kept.len()).is_err() {
+                return false;
+            }
+            self.kept.resize(len, 0);
         }
-        self.kept.resize(len, 0);
+        let kept = &mut self.kept[..len];
         // A block after the ones that are wanted can be the one that cannot be read.
-        if self.device.read(block, &mut self.kept).is_err() {
+        if !(started.is_some() && self.device.finish_read(block, kept))
+            && self.device.read(block, kept).is_err()
+        {
             return false;
         }
-        (self.kept_from, self.kept_to) = (block, end);
+        (self.kept_at, self.kept_from, self.kept_to) = (block, block, end);
         self.was_wanted = false;
+        if follows {
+            let is_first = self.size == FIRST;
+            self.size = (self.size * 2).min(self.most).max(FIRST);
+            let count = self.size.min(blocks - end);
+            if !is_first && count > 0 && self.device.start_read(end, count) {
+                self.started = Some((end, count));
+            }
+        }
         true
     }
 }
 
-impl<D: BlockDevice> BlockDevice for ReadsAhead<D> {
+impl<D: Background> BlockDevice for ReadsAhead<D> {
     fn block_count(&self) -> u64 {
         self.device.block_count()
     }
@@ -104,7 +145,7 @@ impl<D: BlockDevice> BlockDevice for ReadsAhead<D> {
         let is_kept = block == self.kept_from && end <= self.kept_to;
         self.was_wanted |= is_kept;
         let pays = follows || is_file && self.was_wanted;
-        if (is_kept || pays && count < self.most && self.read_ahead(block))
+        if (is_kept || pays && count < self.most && self.read_ahead(block, count, follows))
             && let Some(data) = self.take(end)
         {
             buf.copy_from_slice(data);
@@ -143,6 +184,8 @@ mod tests {
         reads: Vec<(u64, u64)>,
         broken: Option<u64>,
     }
+
+    impl Background for Disk {}
 
     impl BlockDevice for Disk {
         fn block_count(&self) -> u64 {

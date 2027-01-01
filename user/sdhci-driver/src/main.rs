@@ -428,6 +428,10 @@ mod target {
             false
         }
 
+        fn most(&self) -> u64 {
+            crate::layout::DATA_BYTES
+        }
+
         fn model(&self) -> &str {
             self.name.text()
         }
