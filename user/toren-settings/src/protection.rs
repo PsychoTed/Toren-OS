@@ -17,7 +17,7 @@ pub enum Threads {
     /// Never two different programs.
     Apart,
     /// A virtual machine, or a program that locked itself in as browsers do for web pages, never beside anything
-    /// else. Toren's own choice.
+    /// else. With at most two cores that holds for virtual machines only. Toren's own choice.
     Guard,
     /// Anything.
     Shared,

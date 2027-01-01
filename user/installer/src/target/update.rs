@@ -24,6 +24,7 @@ use super::write::{self, Images};
 use super::*;
 use crate::blockproto::{UPDATE_CONVERT, UPDATE_NONE, UPDATE_SLOTS};
 use crate::boot_slots::{LOCATOR_AT, Locator, Numbers};
+use crate::loader::Failure;
 use crate::slot::TOO_LARGE;
 use alloc::vec::Vec;
 use tfs::keys::read_area;
@@ -228,9 +229,20 @@ pub fn update(block: Handle, expected: &str, typed: &str) -> u32 {
                 let unfinished = found.from == From::CutOff && why == TOO_LARGE;
                 if unfinished { FINISH_FIRST } else { why }
             })?;
-            Ok((found, plan, numbers))
+            // A start partition that cannot be read keeps its boot loader: it may start all the same.
+            let loader = match plan {
+                Plan::Slot(..) => write::newer_loader(block, &images).unwrap_or_else(|why| {
+                    say!(
+                        "installer: WARNING {why}: the program that shows the first start menu is \
+                         left as it is\n"
+                    );
+                    None
+                }),
+                Plan::Whole { .. } => None,
+            };
+            Ok((found, plan, numbers, loader))
         });
-    let (mut found, plan, numbers) = match ready {
+    let (mut found, plan, numbers, loader) = match ready {
         Ok(ready) => ready,
         Err(why) => {
             say!("installer: {why}: nothing was written\n");
@@ -244,7 +256,7 @@ pub fn update(block: Handle, expected: &str, typed: &str) -> u32 {
         }
     }
     if list {
-        explain(&disk, &found, &plan, expected);
+        explain(&disk, &found, &plan, loader.is_some(), expected);
         return 0;
     }
     if !confirmed(typed, expected) {
@@ -285,6 +297,22 @@ pub fn update(block: Handle, expected: &str, typed: &str) -> u32 {
     if result.is_err() {
         return 1;
     }
+    if let Some(loader) = loader {
+        say!("installer: replacing the program that shows the first start menu\n");
+        match write::write_loader(block, &loader) {
+            Ok(()) => {}
+            Err(Failure::Kept(why)) => say!(
+                "installer: WARNING {why}. The one you had is still there, and the rest is done.\n"
+            ),
+            Err(Failure::Unsure(why)) => {
+                say!(
+                    "installer: FAIL {why}. The disk may not start. Run the update from the stick \
+                     again. Your files were not touched.\n"
+                );
+                return 1;
+            }
+        }
+    }
     match plan {
         Plan::Slot(..) => say!(
             "installer: done. The new version is on the disk. Remove the USB stick, restart, and \
@@ -301,7 +329,7 @@ pub fn update(block: Handle, expected: &str, typed: &str) -> u32 {
 }
 
 /// What `update` without a code says about the disk.
-fn explain(disk: &Disk, found: &Found, plan: &Plan, expected: &str) {
+fn explain(disk: &Disk, found: &Found, plan: &Plan, loader: bool, expected: &str) {
     say!(
         "\nUpdating puts the system on this USB stick on {} (",
         disk.name()
@@ -339,6 +367,12 @@ fn explain(disk: &Disk, found: &Found, plan: &Plan, expected: &str) {
             "The disk's start menu cannot be read. It is made again, with the system on this \
              stick as the usual one.\n"
         ),
+    }
+    if loader {
+        say!(
+            "The program that shows the first start menu is replaced too, by the one on \
+             this stick.\n"
+        );
     }
     if found.from == From::ThisBoot {
         say!("The disk's start settings cannot be read, so they are taken from this start.\n");

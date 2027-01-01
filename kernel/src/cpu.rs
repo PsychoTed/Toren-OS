@@ -74,6 +74,7 @@ pub enum Threads {
     /// All work, but only on what belongs together (`crate::sched`).
     Apart = 2,
     /// All work. A program that has locked itself in, as browsers do with web pages, and a virtual machine have a core for themselves.
+    /// With too few cores only the virtual machine does (`crate::sched::pages_have_cores`).
     /// This is what nothing chosen means.
     Guard = 3,
     /// All work, on anything.

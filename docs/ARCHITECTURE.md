@@ -462,7 +462,7 @@ Real programs have not been measured on either. In the test of the core's two th
 ### The two threads of a core (SMT, DOS-267)
 
 What a CPU clears when it changes program does not help against a program that runs on the core's other thread at the same time.
-So a program that has locked itself in, as browsers do for web pages, and a virtual machine never share a core with anything else at the same time. All other programs do: `sched.rs`, "Two threads of one core".
+So a program that has locked itself in, as browsers do for web pages, and a virtual machine never share a core with anything else at the same time. With at most two cores only the virtual machine is kept apart, since video in a browser stops otherwise. All other programs share: `sched.rs`, "Two threads of one core".
 The user can choose more or less with `threads=` on the boot line or in `toren/boot.conf`: one thread per core, all programs apart, or nothing apart. On processors that leak between the threads
 (L1TF, MDS, TAA, MMIO Stale Data) only one thread per core protects the kernel, and that is not the default.
 [ADR-0075](adr/0075-the-threads-of-a-core.md) has the rules, what is not covered, and what it costs. `security` shows the state.
