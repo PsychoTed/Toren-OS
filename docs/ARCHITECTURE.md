@@ -284,8 +284,8 @@ Toren's own programs are built without SSE, except those that gain from it
 ([ADR-0060](adr/0060-programs-that-use-sse-and-aes.md)): `tfs-server`.
 AVX stays off (CR4.OSXSAVE clear, #UD) until the area is saved with XSAVE.
 * **Limitations (still true on `main`):** memory only at fixed addresses and without executable (JIT
-comes with its own capability); no PCID (every switch of space flushes the TLB); shootdown to all
-cores; no AVX in programs (see above).
+comes with its own capability); no PCID (every switch of space flushes the TLB);
+no AVX in programs (see above).
 
 ## Synchronization (0.3)
 

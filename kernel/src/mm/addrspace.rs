@@ -25,8 +25,8 @@
 //!   sidtabellscacher, så en kärna som lämnat rymden har inget kvar av den.
 //!   `Drop` kontrollerar att masken är 0 (`address_space_active` annars).
 //! - **TLB vid `unmap`:** posten tas bort under låset, sedan TLB-shootdown
-//!   (till alla kärnor tills vidare, riktad efter `active` senare), och först
-//!   därefter lämnas sidan tillbaka.
+//!   till kärnorna i `active` (`forget`), och först därefter lämnas sidan
+//!   tillbaka.
 //!
 //! Låsordning: `tables` → `mm::frame`. Aldrig schemaläggarens lås samtidigt.
 //!
@@ -234,13 +234,6 @@ fn steps(virt: u64, pages: u64) -> impl Iterator<Item = (u64, u64)> {
 
 /// A core has its interrupts off for so many pages at a time.
 const SHOOTDOWN_BATCH: u64 = 64;
-
-/// A TLB shootdown for a range of any size.
-fn shootdown_in_batches(virt: u64, pages: u64) {
-    for done in (0..pages).step_by(SHOOTDOWN_BATCH as usize) {
-        crate::arch::smp::tlb_shootdown(virt + done * PAGE_SIZE, (pages - done).min(SHOOTDOWN_BATCH));
-    }
-}
 
 impl AddressSpace {
     /// The space of an ordinary program.
@@ -569,7 +562,7 @@ impl AddressSpace {
         frames.for_each(frame::free_block);
         let Some(err) = err else { return Ok(()) };
         if !undo.is_empty() {
-            crate::arch::smp::tlb_shootdown(virt, undo.len() as u64);
+            self.forget(virt, undo.len() as u64);
             if !for_apps {
                 self.pages.fetch_sub(undo.len() as u64, Ordering::Relaxed);
             }
@@ -800,6 +793,13 @@ impl AddressSpace {
         crate::arch::smp::tlb_shootdown_on(self.active.load(Ordering::SeqCst), virt, pages);
     }
 
+    /// `forget` for a range of any size.
+    fn forget_in_batches(&self, virt: u64, pages: u64) {
+        for done in (0..pages).step_by(SHOOTDOWN_BATCH as usize) {
+            self.forget(virt + done * PAGE_SIZE, (pages - done).min(SHOOTDOWN_BATCH));
+        }
+    }
+
     /// A new space with what the program has here, at the same addresses and with the same access, but
     /// without the pages of memory objects (ADR-0050). Each page is shared until one of the two
     /// writes to it (`own`). Both count it, and the memory for the copies is promised now.
@@ -965,7 +965,7 @@ impl AddressSpace {
             self.pages.fetch_sub(untouched, Ordering::Relaxed);
             // No TLB has an untouched page.
             if count + borrowed > 0 {
-                crate::arch::smp::tlb_shootdown(start, n);
+                self.forget(start, n);
                 let lent = if self.account == Account::Apps { 0 } else { phys[..count].iter().filter(|p| frame::is_for_apps(**p)).count() };
                 self.to_lend.fetch_sub(lent as u64, Ordering::AcqRel);
                 let kept = if self.lends.load(Ordering::Acquire) { lent as u64 } else { 0 };
@@ -1027,7 +1027,7 @@ impl AddressSpace {
             (virt..end).step_by(PAGE_SIZE as usize).for_each(|v| t.remove_write(v));
         }
         // Another core may still have the writable translation.
-        shootdown_in_batches(virt, pages);
+        self.forget_in_batches(virt, pages);
         true
     }
 
@@ -1102,7 +1102,7 @@ impl AddressSpace {
         // was only added (a write through an old read-only translation would
         // fault), and when the entry was as wanted or not present: another
         // thread may have changed it just now, and not come to this line yet.
-        shootdown_in_batches(virt, pages);
+        self.forget_in_batches(virt, pages);
         Ok(())
     }
 
@@ -1129,7 +1129,7 @@ impl AddressSpace {
             }
             if !batch().all(|v| t.untouched(v)) {
                 batch().for_each(|v| t.protect(v, Access::None));
-                crate::arch::smp::tlb_shootdown(start, n);
+                self.forget(start, n);
             }
             batch().for_each(|v| t.protect(v, access));
             Ok(())
@@ -1206,7 +1206,7 @@ impl AddressSpace {
             if mapped > 0 {
                 // Nothing to free (the pages are the object's), but no core
                 // may keep them in its TLB.
-                crate::arch::smp::tlb_shootdown(virt, mapped);
+                self.forget(virt, mapped);
             }
             return Err(e);
         }
@@ -1257,7 +1257,7 @@ impl AddressSpace {
                 }
             }
             if here > 0 {
-                crate::arch::smp::tlb_shootdown(start, n);
+                self.forget(start, n);
             }
             cut += here;
             done += n;

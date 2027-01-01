@@ -56,7 +56,7 @@ but **not everything should reside in the kernel**, because then the kernel grow
   node in the tree. If revoked, it is delivered as an invalid handle, and the recipient receives the error code
   `CAP_REVOKED` when it is used.
 - **Shared memory:** if a memory capability is revoked, the mapping is removed in all address spaces and the TLB
-  is flushed on all cores (TLB shootdown) before the revocation returns.
+  is flushed on all cores that run the program (TLB shootdown) before the revocation returns.
 - **DMA:** if a DMA capability is revoked, the IOMMU mapping is removed and the IOTLB is flushed before the revocation
   returns. When a driver crashes, revocation is not enough: the device is also silenced, and without
   IOMMU the buffers are quarantined (see [HARDWARE_PORTABILITY.md](HARDWARE_PORTABILITY.md), "When a
