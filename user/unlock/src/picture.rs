@@ -370,6 +370,8 @@ fn turn(show: &mut Show, out: &Console, asks: Notification, loading: bool) {
     match show.sees {
         Sees::Picture => {
             show.sees = Sees::Text;
+            // Typed recovery words may be in it, and nothing is drawn until the picture is back.
+            show.screen.canvas().pixels.fill(0);
             if loading {
                 out.say(BACK);
             }

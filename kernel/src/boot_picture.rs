@@ -205,6 +205,8 @@ pub fn unlock_disk() {
         }
         let ended = RUNNING.lock().take();
         drop(ended);
+        // Its last wish may have been the picture, which nobody draws now.
+        console::resume();
         println!("Boot: the boot picture ended before the disk was unlocked");
     }
     crate::user_shell::unlock_disk();

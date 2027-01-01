@@ -212,7 +212,14 @@ mod target {
 
         /// `checking` is called before a try, which can take seconds.
         pub fn key(&mut self, k: u32, out: &Console, checking: &mut dyn FnMut(&Entry)) -> Answer {
+            let words_typed =
+                self.entry.mode() == Mode::Recovery && !self.entry.text().is_empty();
             let action = self.entry.key(k);
+            if words_typed && matches!(action, Action::Switched(_) | Action::Skip) {
+                // As after a try: the echoed words go from the text, also while the picture hides it.
+                out.say("\x1b[2J");
+                header(out, self.budget);
+            }
             if !matches!(action, Action::None) {
                 self.refusal = None;
             }

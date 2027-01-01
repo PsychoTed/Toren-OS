@@ -10,8 +10,9 @@ ISO starts an entry with `gui-desktop` by itself. POOL is the encrypted pool of 
 
 1. The logo and the bar are on the screen before the question, and no text.
 2. A wrong password gives a red line, in the picture and in the text.
-3. Esc shows the text and, pressed again, the picture. A password that is begun in the one is finished in the other.
-4. The right password opens the disk, and the desktop takes the screen.
+3. Typed recovery words are taken out of the text that the picture hides.
+4. Esc shows the text and, pressed again, the picture. A password that is begun in the one is finished in the other.
+5. The right password opens the disk, and the desktop takes the screen.
 
 Without the desktop's program the text comes by itself, and the shell takes commands.
 """
@@ -132,7 +133,14 @@ def login(folder, iso, pool):
         toren.type("n", "o", "ret")
         toren.wait("a wrong password is refused", said(b"Wrong password"))
         toren.wait("with a red line", lambda t: t.frame().count(ERROR) > 20 and t.frame().is_picture(), name="wrong")
-        toren.type("t", "e", "esc")
+        cleared = b"\x1b[2J"
+        before = toren.text().count(cleared)
+        toren.type("tab", *"able", "tab")
+        toren.wait("half-typed recovery words leave the hidden text with Tab", said(cleared, before + 1))
+        toren.type("tab", *"able", "ret")
+        toren.wait("too few words are refused", said(b"the recovery key has 24"))
+        toren.wait("and leave it too, with the picture still there", lambda t: said(cleared, before + 2)(t) and t.frame().is_picture())
+        toren.type("tab", "t", "e", "esc")
         toren.wait("Esc shows the text", lambda t: t.frame().is_text(), name="text")
         toren.type("s", "esc")
         toren.wait("and the picture again", lambda t: t.frame().is_picture())
