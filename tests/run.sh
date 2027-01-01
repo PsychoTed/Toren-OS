@@ -51,6 +51,8 @@ BUDGET=tests/budget.txt
 if [ "$VIRTUAL_GUEST" = 1 ]; then
     OUT=build/test-virtual-guest
 fi
+# KERNEL_CASES without symbols, as a kernel lies on a disk: the system partition has no room for them (DOS-355).
+KERNEL_INSTALLED=$OUT/installed/kernel
 
 if [ "$LIST" != 1 ]; then
     if [ "$VIRTUAL_GUEST" != 1 ]; then
@@ -71,6 +73,7 @@ if [ "$LIST" != 1 ]; then
         if [ "$GROUP" != timer ]; then
             python3 -I tests/check-kernel-simd.py "$KERNEL_CASES" || exit 1
             python3 -I tests/check-shipped-kernel.py "$KERNEL" --cases "$KERNEL_CASES" || exit 1
+            tools/strip-programs.sh "${KERNEL_INSTALLED%/*}" "${KERNEL_INSTALLED%/*}" "$KERNEL_CASES" || exit 1
         fi
         python3 -I tests/check-kernel-simd.py "$KERNEL" "$KERNEL_SELFTEST" || exit 1
     fi
@@ -635,7 +638,7 @@ update_check() {
     if [[ "$name" = install-nvme ]]; then
         mtype -i "$disk@@1M" ::/toren/boot.conf | grep -qx 'time = "off"' || { echo "a boot setting was lost"; return; }
     fi
-    mcopy -o -i "$disk@@147M" "$conf" ::/boot/limine/limine.conf && mcopy -o -i "$disk@@147M" "$KERNEL_CASES" ::/boot/kernel &&
+    mcopy -o -i "$disk@@147M" "$conf" ::/boot/limine/limine.conf && mcopy -o -i "$disk@@147M" "$KERNEL_INSTALLED" ::/boot/kernel &&
         extra_boot updated &&
         grep -aqE '^TEST: tfs_disk phase=read pass' "$OUT/$name-updated.log" &&
         grep -aqF 'Boot settings (toren/boot.conf): lang=sv keymap=se' "$OUT/$name-updated.log" ||
@@ -1750,7 +1753,7 @@ sys.exit(0 if ok else 1)
                 printf '    module_path: boot():/boot/user/%s\n' "${m##*/}" >> "$conf"
             done
             mcopy -o -i "$disk@@65M" "$conf" ::/boot/limine/limine.conf &&
-                mcopy -o -i "$disk@@65M" "$KERNEL_CASES" ::/boot/kernel || boots_ok=0
+                mcopy -o -i "$disk@@65M" "$KERNEL_INSTALLED" ::/boot/kernel || boots_ok=0
         fi
         for n in 1 2; do
             [[ "$boots_ok" = 1 ]] || break
@@ -2459,7 +2462,7 @@ run_case() {
 }
 
 export -f run_case_once run_case update_file_case install_by_hand_case install_beside_case install_disks_case install_partitions_case tfs_recovery_check extra_boot installed_sum same_files update_check menu_of new_system new_selector
-export TEST_FILES TEST_UPDATE_CHECK NEXT_CHECK TEST_SHELL NOTICES ISO_ROOT TFS_RECOVERY SIGN_UPDATE UPDATE_KEYS TEST_UPDATER NEXT_UPDATER LINUX_PROGRAMS LINUX_DISK LINUX_SHELL LINUX_APPS LINUX_WINE LINUX_WINDOWS LINUX_WINDOWS_APPS LINUX_GTK LINUX_SOUND LINUX_SOUND_APPS OUT TIMEOUT OVMF ISO KERNEL KERNEL_SELFTEST KERNEL_CASES SELFTESTS VIRTUAL_GUEST VIRTUAL_GUEST_ACCEL
+export TEST_FILES TEST_UPDATE_CHECK NEXT_CHECK TEST_SHELL NOTICES ISO_ROOT TFS_RECOVERY SIGN_UPDATE UPDATE_KEYS TEST_UPDATER NEXT_UPDATER LINUX_PROGRAMS LINUX_DISK LINUX_SHELL LINUX_APPS LINUX_WINE LINUX_WINDOWS LINUX_WINDOWS_APPS LINUX_GTK LINUX_SOUND LINUX_SOUND_APPS OUT TIMEOUT OVMF ISO KERNEL KERNEL_SELFTEST KERNEL_CASES KERNEL_INSTALLED SELFTESTS VIRTUAL_GUEST VIRTUAL_GUEST_ACCEL
 # Keep the timer and 20-vCPU parking cases away from the parallel batch.
 # DOS-192: the parking case has aborted in QEMU's host RAM code under load.
 # Keep the vCPU count and accelerator, and propagate any repeat abort.
