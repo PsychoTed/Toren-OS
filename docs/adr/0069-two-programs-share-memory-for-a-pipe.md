@@ -21,18 +21,19 @@ what is left is the way itself.
 1. **A pipe that is used much moves to memory that both programs have.** Each writes and reads there, and wakes the other one when that sleeps. The service has
    nothing to do with it as long as they only write and read.
 2. **The service decides, and can end it at any time.** It offers the memory after 32 writes, and only if all of this is true:
-   - exactly one process has the end that reads, and exactly one other process the end that writes
+   - exactly one process has the end that reads, and exactly one other process the end that writes (changed on 2027-01-01, see
+     "A reader that kept the other end")
    - it is a stream of bytes: no messages, no open files on their way, nobody who wants to know who wrote
    - neither process is confined (ADR-0063)
 3. **Anything else ends it first.** A copy of a process, an end that is sent on, closed or shut, a write that does not fit, a process that locks itself in or dies: the
    service closes the memory, takes back what nobody has read, and the pipe is an ordinary one again. So the rules for all of that are still in one place, and
    nothing has to be written twice. A pipe that had to be closed is offered again later, after four times as many writes each time. That starts over
-   once 16 KiB went through the memory.
+   once 4 KiB went through the memory (16 KiB until 2027-01-01).
 4. **Closing cannot lose or double anything.** The two positions in the memory are only moved with compare-and-exchange, and closing sets a bit in both. After that no such
    exchange succeeds, so what was moved before counts, and what was not is done again through the service.
 5. **Nobody trusts what the other one wrote.** See the next section.
 
-The memory is 16 KiB for each pipe, and there are at most 256 in one command. The kernel is not changed.
+The memory is 16 KiB for each pipe, and there are at most 384 in one command (256 until 2027-01-01). The kernel is not changed.
 
 ## What this protects against, and what not
 
@@ -92,6 +93,18 @@ time, for what other threads ask. **Not measured on real hardware.**
 
 Nothing in the table of what can go wrong changes: the only one who can write nonsense in that memory is the program that reads it. A confined process still gets none. A process does not wake itself,
 because the library looks at all its threads that sleep after every call.
+
+## A reader that kept the other end (2027-01-01)
+
+Each thread of a Windows program in Wine has a pipe on which Wine's server tells it that something is ready. The program keeps the end that writes too, after it has sent it to
+the server. So two processes could write, and none of these pipes got the memory. While Steam starts they were 47 % of what Wine's server wrote through the service.
+
+Now the process that reads may have the end that writes as well. Only the other one writes in the memory, because two at once would write over each other. If the reader writes, it does so
+through the service, and like every other call about the pipe that ends the memory first. A third process with either end still rules it out.
+
+Nothing in the table above changes: the same two processes have the memory.
+
+A pipe also starts over sooner. Wine's messages are often 64 bytes, and 16 KiB of them are 256 messages.
 
 ## Alternatives considered
 

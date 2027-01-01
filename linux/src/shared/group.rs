@@ -142,7 +142,7 @@ pub(super) struct Process {
     /// One was, and it has not been woken yet.
     pub(super) has_news: bool,
     /// For [`AnswerEnd::direct`].
-    pub(super) offered: Vec<Pipe>,
+    pub(super) offered: Vec<(Pipe, bool)>,
 }
 
 /// What a process was told since [`Call::WakeMe`].
