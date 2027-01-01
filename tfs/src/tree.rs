@@ -978,29 +978,6 @@ fn disk_blocks(p: &BlockPtr) -> u64 {
     p.blocks() * copies
 }
 
-/// Blocks the next commit writes for the dirty nodes and data under `node` (two copies per
-/// node, one per data block). Clean children write nothing.
-fn pending_alloc(node: &Node) -> u64 {
-    let mut n = 2;
-    match &node.entries {
-        Entries::Interior(e) => {
-            for (_, c) in e {
-                if let Child::Dirty(d) = c {
-                    n += pending_alloc(d);
-                }
-            }
-        }
-        Entries::Leaf(e) => {
-            for (_, v) in e {
-                if let Val::Data(Data::Dirty(b)) = v {
-                    n += b.len().div_ceil(BLOCK_SIZE) as u64;
-                }
-            }
-        }
-    }
-    n
-}
-
 /// What the next commit allocates, in the pool's own tree and every subtree (see
 /// [`Tree::pending_writes`]).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -1062,21 +1039,29 @@ fn pending_writes_in(node: &Node, out: &mut PendingWrites) {
     }
 }
 
-/// Adds the pending writes of every dirty subtree under the pool-tree node `node` to its
-/// owner (the object number of its key).
-fn pending_subtrees(node: &Node, out: &mut BTreeMap<u64, (u64, u64)>) {
+/// Adds the pending writes under the pool-tree node `node`, as [`pending_writes_in`] does, and the blocks
+/// of each dirty subtree to its owner (the object number of its key).
+fn pending_in_pool(node: &Node, out: &mut PendingWrites, by_owner: &mut BTreeMap<u64, (u64, u64)>) {
+    out.add_nodes(1);
     match &node.entries {
         Entries::Interior(e) => {
             for (_, c) in e {
                 if let Child::Dirty(d) = c {
-                    pending_subtrees(d, out);
+                    pending_in_pool(d, out, by_owner);
                 }
             }
         }
         Entries::Leaf(e) => {
             for (k, v) in e {
-                if let Val::Tree(Some(Child::Dirty(d))) = v {
-                    out.entry(k.obj).or_default().0 += pending_alloc(d);
+                match v {
+                    Val::Data(Data::Dirty(b)) => out.add_value(b.len().div_ceil(BLOCK_SIZE) as u64),
+                    Val::Tree(Some(Child::Dirty(d))) => {
+                        let mut own = PendingWrites::default();
+                        pending_writes_in(d, &mut own);
+                        by_owner.entry(k.obj).or_default().0 += own.blocks;
+                        *out = out.plus(own);
+                    }
+                    _ => {}
                 }
             }
         }
@@ -2263,27 +2248,29 @@ impl<D: BlockDevice> Tree<D> {
     /// block the commit writes for a subtree and every block it frees from one is counted, so
     /// a counter kept from these values equals what the owner's subtrees hold. No I/O.
     pub fn pending_space(&self) -> BTreeMap<u64, (u64, u64)> {
-        let mut out = BTreeMap::new();
-        if let Some(Child::Dirty(top)) = &self.root {
-            pending_subtrees(top, &mut out);
-        }
-        for (owner, p) in &self.to_free {
-            if let Some(o) = owner {
-                out.entry(*o).or_default().1 += disk_blocks(p);
-            }
-        }
-        out
+        self.pending().1
     }
 
     /// Every allocation the next commit makes as things stand, the pool's own tree included:
     /// exact, no I/O. Clones are not counted (a clone writes its source, which is counted when
     /// dirty).
     pub fn pending_writes(&self) -> PendingWrites {
-        let mut out = PendingWrites::default();
+        self.pending().0
+    }
+
+    /// [`Tree::pending_writes`] and [`Tree::pending_space`] with one walk of the changed nodes, for what is asked before
+    /// every write (DOS-366).
+    pub fn pending(&self) -> (PendingWrites, BTreeMap<u64, (u64, u64)>) {
+        let (mut out, mut by_owner) = (PendingWrites::default(), BTreeMap::new());
         if let Some(Child::Dirty(top)) = &self.root {
-            pending_writes_in(top, &mut out);
+            pending_in_pool(top, &mut out, &mut by_owner);
         }
-        out
+        for (owner, p) in &self.to_free {
+            if let Some(o) = owner {
+                by_owner.entry(*o).or_default().1 += disk_blocks(p);
+            }
+        }
+        (out, by_owner)
     }
 
     /// Levels of the pool's own tree (`sub = None`) or of the subtree at `sub`: 0 when empty,

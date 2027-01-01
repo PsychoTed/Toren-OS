@@ -1693,18 +1693,23 @@ impl<D: BlockDevice> Fs<D> {
     /// `vol`'s space (see [`VolumeSpace`]): the committed count plus what the next commit
     /// writes and frees for it.
     pub fn volume_space(&mut self, vol: VolId) -> Result<VolumeSpace, FsError> {
+        let by_owner = self.tree.pending_space();
+        self.volume_space_with(vol, &by_owner)
+    }
+
+    /// The same with what [`Tree::pending_space`] says now.
+    fn volume_space_with(
+        &mut self,
+        vol: VolId,
+        by_owner: &BTreeMap<u64, (u64, u64)>,
+    ) -> Result<VolumeSpace, FsError> {
         self.check_volume(vol)?;
         let raw = self
             .tree
             .get(vol_space_key(vol))?
             .ok_or(FsError::InvalidVolume { vol })?;
         let mut sp = decode_vol_space(&raw).ok_or(FsError::InvalidVolume { vol })?;
-        let (written, freed) = self
-            .tree
-            .pending_space()
-            .get(&vol.0)
-            .copied()
-            .unwrap_or_default();
+        let (written, freed) = by_owner.get(&vol.0).copied().unwrap_or_default();
         sp.used = sp
             .used
             .checked_add(written)
@@ -1746,11 +1751,11 @@ impl<D: BlockDevice> Fs<D> {
         if quota > 0 && reservation > quota {
             return Err(FsError::InvalidLimits);
         }
-        let mut sp = self.volume_space(vol)?;
+        let (pending, by_owner) = self.tree.pending();
+        let mut sp = self.volume_space_with(vol, &by_owner)?;
         // The unused part of a reservation is held from the free space.
         if reservation > sp.reservation
-            && self.pool_room(vol, self.tree.pending_writes().blocks)?
-                < reservation.saturating_sub(sp.used)
+            && self.pool_room(vol, pending.blocks, &by_owner)? < reservation.saturating_sub(sp.used)
         {
             return Err(FsError::PoolFull);
         }
@@ -1771,9 +1776,13 @@ impl<D: BlockDevice> Fs<D> {
 
     /// Free blocks `vol` may still take: the allocator's free blocks less what the next commit
     /// writes (`pending`, the pool's own tree included), the pool reserve, and the unused part
-    /// of every other volume's reservation.
-    fn pool_room(&mut self, vol: VolId, pending: u64) -> Result<u64, FsError> {
-        let by_owner = self.tree.pending_space();
+    /// of every other volume's reservation. `by_owner`: what [`Tree::pending_space`] says now.
+    fn pool_room(
+        &mut self,
+        vol: VolId,
+        pending: u64,
+        by_owner: &BTreeMap<u64, (u64, u64)>,
+    ) -> Result<u64, FsError> {
         let mut held = pending.saturating_add(self.pool_reserve());
         let keys = self
             .tree
@@ -1824,8 +1833,7 @@ impl<D: BlockDevice> Fs<D> {
         let root = self.view(vol)?.st.root;
         let h_vol = u64::from(self.tree.height(Some(root))?);
         let h_pool = u64::from(self.tree.height(None)?);
-        let pending = self.tree.pending_writes();
-        let by_owner = self.tree.pending_space();
+        let (pending, by_owner) = self.tree.pending();
         let vols =
             (by_owner.len() as u64).saturating_add(u64::from(!by_owner.contains_key(&vol.0)));
         let vol_nodes = leaves
@@ -1840,13 +1848,13 @@ impl<D: BlockDevice> Fs<D> {
         let change = data
             .blocks
             .saturating_add(vol_nodes.saturating_add(pool_nodes).saturating_mul(2));
-        let sp = self.volume_space(vol)?;
+        let sp = self.volume_space_with(vol, &by_owner)?;
         if sp.quota > 0 && sp.used.saturating_add(to_vol) > sp.quota {
             return Err(FsError::QuotaExceeded { vol });
         }
         // Inside its own reservation a volume needs no room from the pool.
         if sp.used.saturating_add(to_vol) > sp.reservation
-            && self.pool_room(vol, pending.blocks)? < change
+            && self.pool_room(vol, pending.blocks, &by_owner)? < change
         {
             return Err(FsError::PoolFull);
         }
