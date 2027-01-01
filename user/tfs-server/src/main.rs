@@ -59,8 +59,12 @@ mod blockproto;
 mod access;
 #[cfg(any(test, target_os = "none", toren))]
 mod ahead;
+#[cfg(any(test, target_os = "none", toren))]
+mod behind;
 #[cfg(any(target_os = "none", toren))]
 mod block;
+#[cfg(any(target_os = "none", toren))]
+mod hand;
 #[cfg_attr(not(any(target_os = "none", toren)), allow(dead_code))]
 // only the host tests use it there
 mod service;
@@ -88,7 +92,9 @@ mod peak;
 mod target {
     use crate::access::{self, Access};
     use crate::ahead::ReadsAhead;
+    use crate::behind::Behind;
     use crate::block::BlockClient;
+    use crate::hand::{self, TwoHands};
     use crate::protocol::{
         self, ERR_MALFORMED, FAILURE, SHARED_BYTES, TREE_COUNTS, TREE_DOOR, TREE_MAP, TREE_PAGES,
         TREE_READ, TREE_READ_SHARED, TREE_WRITE, TREE_WRITE_SHARED,
@@ -132,6 +138,10 @@ mod target {
     const SECRETS_STACK_BASE: u64 = TREES_STACK_BASE + STACK_SIZE + 0x1000;
     /// The `tfs-apps` thread's stack.
     const APPS_STACK_BASE: u64 = SECRETS_STACK_BASE + STACK_SIZE + 0x1000;
+
+    /// The stack of the thread in `hand.rs`.
+    const HAND_STACK_BASE: u64 = APPS_STACK_BASE + STACK_SIZE + 0x1000;
+    const HAND_STACK_SIZE: u64 = 32 * 1024;
 
     /// Handles set by `run` before the serving threads exist: `tfs`, `block` and
     /// `tfs-settings` (0: none), and the lock (a notification, see [`with_service`]).
@@ -404,9 +414,16 @@ mod target {
     /// `base..base + STACK_SIZE` must be reserved for this thread's stack.
     unsafe fn start_thread(base: u64, entry: u64) -> Result<u64, Error> {
         // SAFETY: see the function's contract.
+        unsafe { start_small_thread(base, STACK_SIZE, entry) }
+    }
+
+    /// # Safety
+    /// As [`start_thread`], with a stack of `size` bytes.
+    unsafe fn start_small_thread(base: u64, size: u64, entry: u64) -> Result<u64, Error> {
+        // SAFETY: see the function's contract.
         unsafe {
-            libtoren::mem_map(base, STACK_SIZE, crate::heap::MAP_WRITE)
-                .and_then(|_| libtoren::thread_create(entry, base + STACK_SIZE, 0))
+            libtoren::mem_map(base, size, crate::heap::MAP_WRITE)
+                .and_then(|_| libtoren::thread_create(entry, base + size, 0))
         }
     }
 
@@ -417,6 +434,7 @@ mod target {
     libtoren::thread_entry!("tfs_trees_start", trees_main);
     libtoren::thread_entry!("tfs_secrets_start", secrets_main);
     libtoren::thread_entry!("tfs_apps_start", apps_main);
+    libtoren::thread_entry!("tfs_hand_start", hand::main);
     unsafe extern "C" {
         #[link_name = "tfs_serve_start"]
         fn serve_start();
@@ -432,6 +450,8 @@ mod target {
         fn secrets_start();
         #[link_name = "tfs_apps_start"]
         fn apps_start();
+        #[link_name = "tfs_hand_start"]
+        fn hand_start();
     }
 
     /// The `tfs` thread: open the pool, start the `tfs-settings` thread if there is that
@@ -1349,7 +1369,7 @@ mod target {
     /// The pool's device: one type for both, so TFS is compiled once.
     enum Device {
         Ram(MemDevice),
-        Disk(ReadsAhead<WritesTogether<BlockClient>>),
+        Disk(ReadsAhead<WritesTogether<Behind<TwoHands>>>),
     }
 
     impl BlockDevice for Device {
@@ -1386,9 +1406,21 @@ mod target {
     }
 
     fn on_disk(disk: BlockClient) -> Device {
-        let most = crate::blockproto::WINDOW_BYTES as usize;
+        let most = disk.most();
         let together = if disk.read_only() { 0 } else { most };
-        Device::Disk(ReadsAhead::new(WritesTogether::new(disk, together), most))
+        let (base, entry) = (
+            libtoren::window(HAND_STACK_BASE),
+            hand_start as *const () as u64,
+        );
+        // SAFETY: the range is reserved for this stack, and `hand::start` makes the thread once.
+        let hand = || unsafe { start_small_thread(base, HAND_STACK_SIZE, entry) };
+        let behind = if disk.half() > 0 && hand::start(hand) {
+            most
+        } else {
+            0
+        };
+        let disk = WritesTogether::new(Behind::new(TwoHands(disk), behind), together);
+        Device::Disk(ReadsAhead::new(disk, most))
     }
 
     /// The pool on the disk behind `block`, or `None` (with a console line saying why) when

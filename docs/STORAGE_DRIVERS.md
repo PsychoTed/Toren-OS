@@ -17,8 +17,8 @@ service between a driver and `tfs-server`.
   The kernel touches only the one `device_status` byte, after checking that
   it lies in a decoded memory BAR outside any MSI-X table or PBA.
 * The driver maps the common, notify and device structures from the BARs,
-  allocates one 32 KiB DMA region (virtqueue of 8 entries, request header,
-  status byte, 16 KiB bounce buffer) and hands the device only the address
+  allocates one 512 KiB DMA region (virtqueue of 8 entries, request header,
+  status byte, 496 KiB bounce buffer) and hands the device only the address
   the kernel returned. Features: `VERSION_1` required; `ACCESS_PLATFORM`
   and `FLUSH` accepted when offered; `RO` is honoured (writes refused).
 * Own implementation instead of the `virtio-drivers` crate (0.13.0, MIT):
@@ -187,8 +187,9 @@ virtio-blk and AHCI. Read-only on real hardware first (ROADMAP 0.6).
   first active namespace (512 or 4096-byte LBA format, no metadata; a
   WARNING line names the others, which are not used), Set
   Features Number of Queues, one I/O queue pair of 8 entries, one command
-  in flight. PRP1/PRP2 plus one PRP list page for the 64 KiB block service
-  window, capped by `MDTS`. One DMA grant of 32 pages (21 used; the kernel
+  in flight, or up to 7 for a request over 112 KiB (or `MDTS`): it is split, and
+  the disk works on the parts at the same time. PRP1/PRP2 plus a PRP list for each of them.
+  One DMA grant of 128 pages (the bounce buffer has 448 KiB; the kernel
   grants power-of-two counts). Completion is MSI-X entry 0 (QEMU's NVMe
   has only MSI-X) or MSI, polling if there is none. Every wait has a
   timeout; `CSTS.CFS`, a timeout or a completion for another command
@@ -207,8 +208,8 @@ virtio-blk and AHCI. Read-only on real hardware first (ROADMAP 0.6).
   The partition server serves the Toren TFS partition writable and foreign
   partitions read-only (FAT/exFAT only through `block-fat`), and the table
   fence in `user/disk-serve.rs` refuses writes to the GPT areas outside the
-  install boot. Write requests larger than the 64 KiB bounce buffer (or
-  `MDTS`) are split. Flush is sent only when the controller reports a
+  install boot. Write requests larger than the 448 KiB bounce buffer
+  are split. Flush is sent only when the controller reports a
   volatile write cache (`VWC`); without one a completed write is already on
   the media (as Linux). The install boot starts the NVMe driver too, so the
   installer can install onto an NVMe disk (QEMU case `install-nvme`: the
@@ -243,17 +244,17 @@ check: `user/block-protocol.rs`. Server side: `user/block-serve.rs` in the parti
 protocol; client side: `user/tfs-server/src/block.rs`.
 
 * **Transport:** an IPC endpoint (protocol 4) plus one shared memory object
-  (the data window, 64 KiB to start) that the client creates and passes in
-  `OPEN` (READ, WRITE, MAP, transferable; it must be exactly 16 pages).
+  (the data window) that the client creates and passes in
+  `OPEN` (READ, WRITE, MAP, transferable; 16 or 224 pages are used of it).
   Requests carry only block numbers and window offsets, so the
   4 KiB IPC message limit does not limit transfers. The driver copies
-  between the window and its DMA bounce buffer (16 KiB per device
-  request); zero-copy (the client granting DMA-capable pages) is later
+  between the window and its DMA bounce buffer (448 KiB per device
+  request, 64 KiB for USB disks and SD cards); zero-copy (the client granting DMA-capable pages) is later
   work and needs an ABI change. Both sides touch the window through raw
   pointers only, never Rust references.
 * **Requests** (reply op `OK` = 0, or `FAILURE` with a `u32` `ERR_*` code):
   * `OPEN(window)` → `u64 blocks`, `u32 block_size` (4096), `u32 flags`
-    (`READ_ONLY`, `FLUSH`, `DISCARD`). One client per driver run: a
+    (`READ_ONLY`, `FLUSH`, `DISCARD`), `u32 most` (the bytes that the disk is given at once). One client per driver run: a
     second `OPEN` is refused with `ERR_BUSY`.
   * `READ(u64 block, u32 count, u32 window_offset)`
   * `WRITE(u64 block, u32 count, u32 window_offset)`
@@ -304,8 +305,10 @@ protocol; client side: `user/tfs-server/src/block.rs`.
   server exists.
   The driver never interprets block contents (TFS encrypts them), so a
   compromised driver can lose or corrupt data but not read plaintext.
-* **Open questions:** queue depth above one (needed for the 0.6
-  performance gate); the latency the extra IPC hop through the partition
+* **Two requests at once:** the large window is two halves of 448 KiB, and the file service has a thread of its own for the second
+  (docs/TFS.md, "Speed"). The partition server still does one request at a time, so what is gained is that the disk works while the file
+  service checks and decrypts, and while the next request is on its way.
+* **Open questions:** several requests from different programs at once (the file service has one lock); the latency the extra IPC hop through the partition
   server adds (not measured yet, part of the same gate); whether the window should become a
   per-request grant; driver restart and reset after `ERR_IO`; the AHCI
   and NVMe drivers use the same protocol.

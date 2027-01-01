@@ -1771,23 +1771,38 @@ mod tests {
     fn block_requests_stay_on_the_disk_and_in_the_window() {
         use crate::blockproto::{ERR_MALFORMED, ERR_RANGE, WINDOW_BYTES, check};
         let window = (WINDOW_BYTES / 4096) as u32;
-        assert_eq!(check(100, 0, 1, 0), Ok(()));
-        assert_eq!(check(100, 99, 1, 0), Ok(()));
-        assert_eq!(check(100, 100 - u64::from(window), window, 0), Ok(()));
-        assert_eq!(check(100, 0, 1, (WINDOW_BYTES - 4096) as u32), Ok(()));
-        assert_eq!(check(100, 100, 1, 0), Err(ERR_RANGE));
-        assert_eq!(check(100, 99, 2, 0), Err(ERR_RANGE));
-        assert_eq!(check(100, u64::MAX, 2, 0), Err(ERR_RANGE));
-        assert_eq!(check(100, 0, window + 1, 0), Err(ERR_RANGE));
-        assert_eq!(check(100, 0, 1, WINDOW_BYTES as u32), Err(ERR_RANGE));
+        assert_eq!(check(100, 0, 1, WINDOW_BYTES, 0), Ok(()));
+        assert_eq!(check(100, 99, 1, WINDOW_BYTES, 0), Ok(()));
         assert_eq!(
-            check(100, 0, 2, (WINDOW_BYTES - 4096) as u32),
+            check(100, 100 - u64::from(window), window, WINDOW_BYTES, 0),
+            Ok(())
+        );
+        assert_eq!(
+            check(100, 0, 1, WINDOW_BYTES, (WINDOW_BYTES - 4096) as u32),
+            Ok(())
+        );
+        assert_eq!(check(100, 100, 1, WINDOW_BYTES, 0), Err(ERR_RANGE));
+        assert_eq!(check(100, 99, 2, WINDOW_BYTES, 0), Err(ERR_RANGE));
+        assert_eq!(check(100, u64::MAX, 2, WINDOW_BYTES, 0), Err(ERR_RANGE));
+        assert_eq!(check(100, 0, window + 1, WINDOW_BYTES, 0), Err(ERR_RANGE));
+        assert_eq!(
+            check(100, 0, 1, WINDOW_BYTES, WINDOW_BYTES as u32),
             Err(ERR_RANGE)
         );
-        assert_eq!(check(u64::MAX, 0, u32::MAX, 0), Err(ERR_RANGE));
-        assert_eq!(check(100, 0, 1, u32::MAX - 4095), Err(ERR_RANGE));
-        assert_eq!(check(100, 0, 0, 0), Err(ERR_MALFORMED));
-        assert_eq!(check(100, 0, 1, 512), Err(ERR_MALFORMED));
+        assert_eq!(
+            check(100, 0, 2, WINDOW_BYTES, (WINDOW_BYTES - 4096) as u32),
+            Err(ERR_RANGE)
+        );
+        assert_eq!(
+            check(u64::MAX, 0, u32::MAX, WINDOW_BYTES, 0),
+            Err(ERR_RANGE)
+        );
+        assert_eq!(
+            check(100, 0, 1, WINDOW_BYTES, u32::MAX - 4095),
+            Err(ERR_RANGE)
+        );
+        assert_eq!(check(100, 0, 0, WINDOW_BYTES, 0), Err(ERR_MALFORMED));
+        assert_eq!(check(100, 0, 1, WINDOW_BYTES, 512), Err(ERR_MALFORMED));
     }
 }
 

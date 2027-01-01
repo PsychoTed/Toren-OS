@@ -18,11 +18,13 @@
 use libtoren::wire::{DecodeError, Packet, header};
 
 pub const PROTOCOL: u16 = 6;
-pub const VERSION: u16 = 1;
+pub const VERSION: u16 = 2;
 
-/// The window size: 64 KiB, the same as the block protocol's.
+/// The two sizes that a window can have, the same as the block protocol's. `ATTACH` maps the larger one if the object has so
+/// many pages.
 pub const WINDOW_PAGES: u64 = 16;
 pub const WINDOW_BYTES: u64 = WINDOW_PAGES * 4096;
+pub const LARGE_WINDOW_PAGES: u64 = 224;
 /// Window slots. 0: the partition server's scratch window; 1: the Toren partition's client
 /// (`tfs-server` or `installer`); 2: the read-only foreign endpoint's client (`fsread`); 3:
 /// the FAT/exFAT write endpoint's client (`block-fat`); 4: the system slot's client (`updater`); 5: the disk
@@ -41,11 +43,12 @@ pub const SLOT_MANAGE: u32 = 5;
 pub const TABLE_KEY: u64 = 1 << 8;
 
 /// Empty. Reply: `u64` sectors, `u32` sector size (512 or 4096), `u32` flags (`FLAG_*`),
-/// the model (`MODEL` bytes, ASCII, zero-padded) and the driver's name (`NAME` bytes).
+/// the model (`MODEL` bytes, ASCII, zero-padded), the driver's name (`NAME` bytes) and `u32` the bytes that the driver gives
+/// the device at once: a longer request is allowed, but it is several for the device, one after the other.
 /// Allowed at any time, also after a device error (then with `FLAG_FAILED`).
 pub const INFO: u32 = 1;
 /// One capability (the window), `u32 slot`. Maps the window into that slot, replacing the one
-/// there. Reply: empty.
+/// there. Reply: `u32`, how many bytes of it requests can use.
 pub const ATTACH: u32 = 2;
 /// `u64 sector`, `u32 count` (sectors), `u32 slot`, `u32 window_offset` (a multiple of the
 /// sector size). The driver fills the window. Reply: empty.
@@ -60,7 +63,9 @@ pub const PROOF: u32 = 6;
 pub const PROOF_BYTES: usize = 16;
 
 /// Bytes of an `INFO` reply.
-pub const INFO_BYTES: usize = 16 + MODEL + NAME;
+pub const INFO_BYTES: usize = INFO_MOST + 4;
+/// Where the last number in it is.
+pub const INFO_MOST: usize = 16 + MODEL + NAME;
 pub const MODEL: usize = 40;
 pub const NAME: usize = 12;
 
@@ -109,15 +114,22 @@ pub fn touches_table(size: u64, sectors: u64, sector: u64, count: u64) -> bool {
 
 /// The range check of `READ` and `WRITE`, shared by both ends: `count` sectors from `sector`
 /// lie on a disk of `sectors` sectors, and `count` sectors of `size` bytes from `offset` lie in
-/// the window.
-pub fn check(sectors: u64, size: u64, sector: u64, count: u32, offset: u32) -> Result<(), u32> {
+/// a window of `window` bytes.
+pub fn check(
+    sectors: u64,
+    size: u64,
+    sector: u64,
+    count: u32,
+    window: u64,
+    offset: u32,
+) -> Result<(), u32> {
     let count = u64::from(count);
     let offset = u64::from(offset);
     let on_disk = sector.checked_add(count).is_some_and(|end| end <= sectors);
     let in_window = count
         .checked_mul(size)
         .and_then(|bytes| offset.checked_add(bytes))
-        .is_some_and(|end| end <= WINDOW_BYTES);
+        .is_some_and(|end| end <= window);
     if count == 0 || size == 0 || !offset.is_multiple_of(size) {
         Err(ERR_MALFORMED)
     } else if !on_disk || !in_window {

@@ -14,8 +14,24 @@ use alloc::vec::Vec;
 use tfs::dev::{BlockDevice, IoError, check_range};
 use tfs::format::BLOCK_SIZE;
 
+/// A device that may be able to do one request while TFS works. Who has it can ask, and has to do without if the answer is no.
+pub trait Background: BlockDevice {
+    /// Start to read `count` blocks from `block` on. Whoever changes any of them before they are fetched must not fetch them.
+    fn start_read(&mut self, _block: u64, _count: u64) -> bool {
+        false
+    }
+    /// What the started read of exactly these blocks got. `false`: read them again.
+    fn finish_read(&mut self, _block: u64, _buf: &mut [u8]) -> bool {
+        false
+    }
+    /// Start to write. `false`: nothing was done. Later requests see what was written, and `flush` says if it failed.
+    fn start_write(&mut self, _block: u64, _data: &[u8]) -> Result<bool, IoError> {
+        Ok(false)
+    }
+}
+
 pub struct WritesTogether<D> {
-    device: D,
+    pub(crate) device: D,
     /// The most to write at once, in bytes. 0: every write goes on at once.
     most: usize,
     /// What waits, from the block `start` on.
@@ -25,7 +41,7 @@ pub struct WritesTogether<D> {
     failed: Option<IoError>,
 }
 
-impl<D: BlockDevice> WritesTogether<D> {
+impl<D: Background> WritesTogether<D> {
     /// `most` is how many bytes one request to the device can have. With 0 nothing waits: for a device that cannot be written,
     /// so that who tries is told at once.
     pub fn new(device: D, most: usize) -> WritesTogether<D> {
@@ -60,6 +76,25 @@ impl<D: BlockDevice> WritesTogether<D> {
         written
     }
 
+    /// The same, and if the device can it goes on while TFS makes the next.
+    fn start_waiting(&mut self) -> Result<(), IoError> {
+        self.check()?;
+        if self.waiting.is_empty() {
+            return Ok(());
+        }
+        match self.device.start_write(self.start, &self.waiting) {
+            Ok(true) => {
+                self.waiting.clear();
+                Ok(())
+            }
+            Ok(false) => self.write_waiting(),
+            Err(error) => {
+                self.failed = Some(error);
+                Err(error)
+            }
+        }
+    }
+
     /// The same, if any of the blocks from `block` on are among it.
     fn settle(&mut self, block: u64, count: u64) -> Result<(), IoError> {
         self.check()?;
@@ -70,7 +105,16 @@ impl<D: BlockDevice> WritesTogether<D> {
     }
 }
 
-impl<D: BlockDevice> BlockDevice for WritesTogether<D> {
+impl<D: Background> Background for WritesTogether<D> {
+    fn start_read(&mut self, block: u64, count: u64) -> bool {
+        self.settle(block, count).is_ok() && self.device.start_read(block, count)
+    }
+    fn finish_read(&mut self, block: u64, buf: &mut [u8]) -> bool {
+        self.check().is_ok() && self.device.finish_read(block, buf)
+    }
+}
+
+impl<D: Background> BlockDevice for WritesTogether<D> {
     fn block_count(&self) -> u64 {
         self.device.block_count()
     }
@@ -86,7 +130,7 @@ impl<D: BlockDevice> BlockDevice for WritesTogether<D> {
         check_range(self.device.block_count(), block, buf.len())?;
         let fits = self.waiting.len().saturating_add(buf.len()) <= self.most;
         if block != self.end() || !fits {
-            self.write_waiting()?;
+            self.start_waiting()?;
         }
         // The memory stays, so this only asks for it the first time.
         if buf.len() >= self.most || self.waiting.try_reserve_exact(self.most).is_err() {
@@ -132,6 +176,8 @@ mod tests {
         did: Vec<Did>,
         broken: Option<u64>,
     }
+
+    impl Background for Disk {}
 
     impl BlockDevice for Disk {
         fn block_count(&self) -> u64 {

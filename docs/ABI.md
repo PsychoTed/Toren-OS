@@ -383,7 +383,9 @@ Retirement sets the Function Mask, clears MSI-X Enable and masks entry 0 again. 
 of a virtio function leaves MSI-X disabled and masked until a driver binds. Multiple
 vectors, legacy INTx and interrupt remapping are separate work.
 
-Each route delivers at most 256 notifications in a 10 ms kernel tick. Exceeding that
+Each route delivers at most 2,048 notifications in a 10 ms kernel tick, and at most 256 that come before
+the driver has picked up the one before (ABI `heard-interrupts`; before that, 256 in all, which a fast disk with short
+requests can reach). Exceeding either
 limit suppresses further notifications and queues kernel retirement and quarantine
 for the assignment. The hardware source is disabled by the retirement worker, so
 interrupts may still reach the APIC before the worker runs. Behind an IOMMU that

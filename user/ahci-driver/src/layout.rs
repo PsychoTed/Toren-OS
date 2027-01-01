@@ -63,8 +63,9 @@ pub const DISKS_MAX: usize = 8;
 /// One DMA allocation of `DMA_PAGES`: a page for each disk, with its port's
 /// command list (1 KiB aligned), received-FIS area (256 bytes aligned) and one
 /// command table (128 bytes aligned) with its single PRDT entry; the rest is
-/// the bounce buffer, which the disks share (one command at a time).
-pub const DMA_PAGES: u64 = 16;
+/// the bounce buffer, which the disks share (one command at a time): room for the longest request of the file service, which is then
+/// one command.
+pub const DMA_PAGES: u64 = 128;
 pub const COMMAND_LIST: u64 = 0;
 pub const RECEIVED_FIS: u64 = 0x400;
 pub const COMMAND_TABLE: u64 = 0x800;

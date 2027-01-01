@@ -803,6 +803,8 @@ impl BlockDevice for Counted {
 /// Counts the requests that write, and the flushes.
 struct Written(MemDevice, Rc<core::cell::Cell<[usize; 2]>>);
 
+impl crate::together::Background for Written {}
+
 impl BlockDevice for Written {
     fn block_count(&self) -> u64 {
         self.0.block_count()
