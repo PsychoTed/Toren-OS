@@ -1805,6 +1805,20 @@ mod target {
                         {
                             menu_action = Some(MenuAction::Launch { index, place });
                         }
+                        // One that is still to be fetched has nothing to start, pin or move. The app library shows how far it is.
+                        if let Some(
+                            MenuAction::Installed(app, _)
+                            | MenuAction::Shortcut(Program::Installed(app))
+                            | MenuAction::Pin(Program::Installed(app), _)
+                            | MenuAction::Move(Program::Installed(app), _),
+                        ) = menu_action
+                            && let Some(managed) = pixels.managed.as_deref()
+                            && managed.menu.as_ref().is_some_and(|m| m.apps.waits(app))
+                            && let Some(library) = super::apps::installer()
+                        {
+                            let index = library as u32;
+                            menu_action = Some(MenuAction::Launch { index, place: "" });
+                        }
                         if let Some(MenuAction::Power(action)) = menu_action {
                             trusted_power.request(action);
                         }

@@ -129,6 +129,11 @@ So one signature covers everything, and it does not matter which server or cache
     with the library's window, installs them as if the user had pressed the button, one at a time. While there is no network it waits longer each time, at most 10 minutes, and says nothing. An app leaves the list when it is there, when the user stops it, and when Flathub does
     not have it. So Toren asks Flathub for its list without a window open only until what was chosen is there.
 
+    *Changed 2027-01-01*, after the owner's first installation with programs chosen: they were on their way, and nothing said so. The library was empty until they had come, and "Stop" gave one up for good. Now the list comes first, then the programs, Proton last. What the user
+    asks for goes before them. The Apps menu has them from the start, with "(being fetched)" after the name, and the last page of the installer tells about it. Without a network it tries every 15 seconds, and only a server that does not answer makes the pause longer.
+    The library's "Installed" has them too, with why one did not come yet. If the service cannot read what was chosen, it says so there and tries again every 2
+    seconds; before, it forgot them until the next start.
+
 ### What an app may do
 
 John, 2026-12-29: the user decides what each app may do. On the desktop the padlock with the app's name (ADR-0070) opens the Permissions page of an installed app, as it does for Toren's own

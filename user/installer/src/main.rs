@@ -20,24 +20,24 @@
 //!
 //! In the "Update Toren OS" boot (`mode=update` before the other arguments, the shell's
 //! `update`) it replaces only the system on an installed disk (`target/update.rs`, ADR-0058).
-#![cfg_attr(target_os = "none", no_std)]
-#![cfg_attr(target_os = "none", no_main)]
+#![cfg_attr(any(target_os = "none", toren), no_std)]
+#![cfg_attr(any(target_os = "none", toren), no_main)]
 
 extern crate alloc;
 
-#[cfg(not(target_os = "none"))]
+#[cfg(not(any(target_os = "none", toren)))]
 extern crate std;
 
-#[cfg(not(target_os = "none"))]
+#[cfg(not(any(target_os = "none", toren)))]
 fn main() {}
 
-#[cfg_attr(not(target_os = "none"), allow(dead_code))] // the host runs only its tests
+#[cfg_attr(not(any(target_os = "none", toren)), allow(dead_code))] // the host runs only its tests
 mod image;
 
-#[cfg_attr(not(target_os = "none"), allow(dead_code))] // the host runs only its tests
+#[cfg_attr(not(any(target_os = "none", toren)), allow(dead_code))] // the host runs only its tests
 mod secrets;
 
-#[cfg_attr(not(target_os = "none"), allow(dead_code))] // the host runs only its tests
+#[cfg_attr(not(any(target_os = "none", toren)), allow(dead_code))] // the host runs only its tests
 mod settings;
 
 // For its tests: the programs in `boot/selector` that use it have none.
@@ -48,79 +48,79 @@ mod boot_list;
 #[path = "../../boot-slots.rs"]
 mod boot_slots;
 
-#[cfg(target_os = "none")]
+#[cfg(any(target_os = "none", toren))]
 #[path = "../../volume-label.rs"]
 #[allow(dead_code)] // the partition server reads the names
 mod volume_label;
 
-#[cfg(target_os = "none")]
+#[cfg(any(target_os = "none", toren))]
 mod ask;
 
-#[cfg(target_os = "none")]
+#[cfg(any(target_os = "none", toren))]
 #[path = "../../gpt.rs"]
 #[allow(dead_code)] // shared with the drivers
 mod gpt;
 
-#[cfg(target_os = "none")]
+#[cfg(any(target_os = "none", toren))]
 #[path = "../../block-protocol.rs"]
 #[allow(dead_code)] // shared with the drivers
 mod blockproto;
 
-#[cfg(target_os = "none")]
+#[cfg(any(target_os = "none", toren))]
 #[path = "../../tfs-protocol.rs"]
 #[allow(dead_code)] // shared with the file service
 mod protocol;
 
-#[cfg(target_os = "none")]
+#[cfg(any(target_os = "none", toren))]
 #[path = "../../wifi-protocol.rs"]
 #[allow(dead_code)] // the driver VM's host answers the rest
 mod wifi;
 
-#[cfg(target_os = "none")]
+#[cfg(any(target_os = "none", toren))]
 #[path = "../../tfs-server/src/block.rs"]
 #[allow(dead_code)] // shared with the file service
 mod block;
 
-#[cfg(target_os = "none")]
+#[cfg(any(target_os = "none", toren))]
 #[allow(dead_code)] // the file service reads behind as well
 #[path = "../../tfs-server/src/together.rs"]
 mod together;
 
-#[cfg(target_os = "none")]
+#[cfg(any(target_os = "none", toren))]
 #[path = "../../disk-changes.rs"]
 mod disk_changes;
 
-#[cfg(target_os = "none")]
+#[cfg(any(target_os = "none", toren))]
 mod slot;
 
-#[cfg(target_os = "none")]
+#[cfg(any(target_os = "none", toren))]
 #[path = "../../tfs-server/src/access.rs"]
 #[allow(dead_code)] // shared with the file service
 mod access;
 
-#[cfg(target_os = "none")]
+#[cfg(any(target_os = "none", toren))]
 #[path = "../../tfs-server/src/service.rs"]
 #[allow(dead_code)] // shared with the file service
 mod service;
 
 // The package service's, which gives back what unpacking the apps needed.
-#[cfg(target_os = "none")]
+#[cfg(any(target_os = "none", toren))]
 #[path = "../../packages/src/heap.rs"]
 mod heap;
 
-#[cfg(target_os = "none")]
+#[cfg(any(target_os = "none", toren))]
 #[path = "../../packages/src/lock.rs"]
 mod lock;
 
-#[cfg(target_os = "none")]
+#[cfg(any(target_os = "none", toren))]
 #[path = "../../packages/src/disk.rs"]
 #[allow(dead_code)] // shared with the package service
 mod disk;
 
-#[cfg_attr(not(target_os = "none"), allow(dead_code))]
+#[cfg_attr(not(any(target_os = "none", toren)), allow(dead_code))]
 mod commands;
 
-#[cfg(target_os = "none")]
+#[cfg(any(target_os = "none", toren))]
 mod target {
     use crate::ask::{self, Console, Protection, Secrets, Stop};
     use crate::block::{BlockClient, call};

@@ -349,7 +349,7 @@ pub mod target {
     }
 
     /// `debug_write` in pieces it takes whole.
-    fn write(mut text: &str) {
+    pub fn write(mut text: &str) {
         const PIECE: usize = 512;
         while !text.is_empty() {
             let mut n = text.len().min(PIECE);

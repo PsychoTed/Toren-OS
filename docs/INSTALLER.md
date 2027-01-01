@@ -594,8 +594,10 @@ sections above describe. Both use the same installer, `user/installer`, with the
   It tells before the installation that, for example, a RAID controller or a Wi-Fi card has no driver. Toren's drivers come with Toren: there is nothing to download yet. Driver packages that are
   fetched for the computer's devices are decided ([ADR-0071](adr/0071-graphics-sound-and-other-devices.md), section 3) and not built. What is on USB, as Bluetooth and cameras, is not listed.
 * **Programs:** Proton for Windows games, and Firefox. They are not fetched during the installation, which would take many minutes longer and need a network. The installer
-  notes them as empty files in `/apps/.wanted` on the new disk, and the package service of the installed Toren fetches them when it reaches the server
-  ([ADR-0065](adr/0065-an-app-library-with-flathub.md)): the first attempt 15 seconds after the desktop has started, then with longer pauses, at most 10 minutes. One that the user stops, or that
+  notes them as files in `/apps/.wanted` on the new disk, with the chosen language in them, and the package service of the installed Toren fetches them when it reaches the server
+  ([ADR-0065](adr/0065-an-app-library-with-flathub.md)): the first attempt 15 seconds after the desktop has started, every 15 seconds until there is a network, and with longer pauses, at most 10 minutes, if the server
+  does not answer. The list of apps comes first, so that the app library has something to show meanwhile, and Proton, by far the largest, last. Until a program is here, the Apps menu has it with "(being fetched)"
+  after its name, and a click opens the app library, which says how far it is. The last page of the installer tells about this. What the user installs or removes meanwhile goes first. One that the user stops, or that
   does not exist any more, is not tried again.
 * **A USB disk and the stick itself:** "Install Toren OS on a USB disk" and "Set up Toren OS on this stick" open the same window, with one disk to choose and no driver for
   the disks inside the computer (the two sections below). The same entries with "(text)" have the commands. On the stick only the whole of it can be chosen, and the window says that the installer on it is erased.

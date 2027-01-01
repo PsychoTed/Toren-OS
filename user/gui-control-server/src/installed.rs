@@ -19,6 +19,8 @@ struct App {
     opens: bool,
     /// Its shortcut is to come on the desktop (`toren_gui_proto::installed::App::desktop`).
     desktop: bool,
+    /// It is still to be fetched (`toren_gui_proto::installed::App::waits`).
+    waits: bool,
     /// What it asks for, and what it had of that when the list was made (`toren_gui_proto::installed::rights`).
     rights: [u8; 2],
     /// The group of the menu that it is in.
@@ -111,6 +113,7 @@ impl List {
             name: 0,
             opens: false,
             desktop: false,
+            waits: false,
             rights: [0; 2],
             kind: Kind::Program,
             icon: Icon::Unknown,
@@ -164,6 +167,7 @@ impl List {
             name: (end - at - id.len()) as u8,
             opens,
             desktop: false,
+            waits: false,
             rights,
             kind: Kind::Program,
             icon: Icon::Unknown,
@@ -234,6 +238,32 @@ impl List {
     pub fn set_for_desktop(&mut self, index: usize, desktop: bool) {
         if let Some(app) = self.apps[..self.len].get_mut(index) {
             app.desktop = desktop;
+        }
+    }
+
+    /// Whether it is still to be fetched.
+    pub fn waits(&self, index: usize) -> bool {
+        self.apps[..self.len]
+            .get(index)
+            .is_some_and(|app| app.waits)
+    }
+
+    /// The one that was added last is still to be fetched, and says so after its name.
+    pub fn last_waits(&mut self) {
+        let more = crate::i18n::text("app-waits").as_bytes();
+        let Some(app) = self.apps[..self.len].last_mut() else {
+            return;
+        };
+        app.waits = true;
+        let len = usize::from(app.name) + 1 + more.len();
+        let Ok(name) = u8::try_from(len) else {
+            return;
+        };
+        if let Some(to) = self.text.get_mut(self.used..self.used + 1 + more.len()) {
+            let (space, text) = to.split_at_mut(1);
+            space.fill(b' ');
+            text.copy_from_slice(more);
+            (app.name, self.used) = (name, self.used + 1 + more.len());
         }
     }
 
@@ -636,6 +666,27 @@ mod tests {
             names,
             [linux, format!("{own} (Windows)"), format!("{own} 2")]
         );
+    }
+
+    #[test]
+    fn an_app_that_is_still_to_be_fetched_says_so() {
+        let mut list = Box::new(List::EMPTY);
+        list.last_waits();
+        for (id, waits) in [("org.b", false), ("org.a", true), ("org.c", false)] {
+            assert!(list.add(id, &name(id), false, [0; 2]));
+            if waits {
+                list.last_waits();
+            }
+        }
+        list.sort();
+        let more = crate::i18n::text("app-waits");
+        let names: Vec<_> = (0..3).map(|at| (list.name(at), list.waits(at))).collect();
+        let first = format!("org.a {more}");
+        assert_eq!(names, [(&*first, true), ("org.b", false), ("org.c", false)]);
+        assert_eq!((list.id(0), list.id(2)), ("org.a", "org.c"));
+        for more in crate::i18n::all("app-waits") {
+            assert!(NAME + more.len() + 11 <= u8::MAX.into(), "{more}");
+        }
     }
 
     #[test]

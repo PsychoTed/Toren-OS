@@ -30,6 +30,10 @@ pub trait Files {
         buffer: &'a mut [u8; MAX_MESSAGE],
         end: usize,
     ) -> Result<&'a [u8]>;
+
+    /// Writes all of `data`, in larger pieces than a request holds: TFS encrypts a whole chunk anew for each piece of it. `None`:
+    /// there is no way to, or not any more, and all of it has to go in requests.
+    fn write(&mut self, file: Node, offset: u64, data: &[u8]) -> Option<Result<()>>;
 }
 
 pub struct Folder<F> {
@@ -154,6 +158,11 @@ impl<F: Files> Disk for Folder<F> {
     }
 
     fn write(&mut self, file: Node, offset: u64, data: &[u8]) -> Result<()> {
+        if data.len() > PIECE
+            && let Some(done) = self.files.write(file, offset, data)
+        {
+            return done;
+        }
         let mut at = offset;
         for piece in data.chunks(PIECE) {
             let parts = [&file.to_le_bytes()[..], &at.to_le_bytes(), piece];
