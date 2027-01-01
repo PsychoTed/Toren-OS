@@ -1146,6 +1146,26 @@ impl Shell {
         }
     }
 
+    /// The boot entry "Log issues": the logs of the start go to the USB stick without a command.
+    pub(crate) fn log_start(&mut self) {
+        /// The services and the driver VM start beside the shell, and what they say belongs to the start.
+        const SETTLES_NS: u64 = 15_000_000_000;
+        out!(self, "{YELLOW}{}{NORMAL}\n", self.t(Msg::LogStart));
+        self.out.flush();
+        let end = libtoren::clock_get()
+            .unwrap_or(0)
+            .saturating_add(SETTLES_NS);
+        while libtoren::clock_get().is_ok_and(|now| now < end) {
+            // A key is kept for the next line.
+            if self.wake.wait(libtoren::Deadline::At(end)).is_err() {
+                break;
+            }
+            self.read_keys();
+        }
+        self.save_log();
+        out!(self, "{}\n", self.t(Msg::LogStarted));
+    }
+
     /// `log save`: every log as text, in a new file on a USB stick (ADR-0046 section 4).
     fn save_log(&mut self) {
         let Some(launcher) = self.launcher() else {

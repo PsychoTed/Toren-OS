@@ -45,11 +45,11 @@ runs" below, which gives whole-disk writes only to the install boot
 ([#646](https://github.com/PsychoTed/Toren-OS/issues/646)). The first entry is the
 desktop since 2027-01-01, with a graphical unlock screen ([user/README.md](../user/README.md), "Unlocking the disk at boot").
 
-**The start menu of the stick** (John, 2027-01-01) has four lines: Toren OS (the desktop, which starts by itself after 5 seconds),
-Toren OS (text), and two folders that Enter opens. **Install or update** has every entry of this document. **More** has the
+**The start menu of the stick** (John, 2027-01-01) has five lines: Toren OS (the desktop, which starts by itself after 5 seconds),
+Toren OS (text), Log issues, and two folders that Enter opens. **Log issues** is the shell, and the whole start is written to the stick
+by itself ([BOOT.md](BOOT.md), `log-start`). **Install or update** has every entry of this document. **More** has the
 desktop in Swedish, the start without the user's changes to the system, and the entries for a computer where something does not
-work ([BOOT.md](BOOT.md), "Diagnosing an x86 boot stall"). An installed disk has the same menu without "Install or update". Still to
-come: a third line that writes the whole start to the stick, for when something goes wrong.
+work ([BOOT.md](BOOT.md), "Diagnosing an x86 boot stall"). An installed disk has the same menu without "Install or update".
 
 ## The EFI system partition
 

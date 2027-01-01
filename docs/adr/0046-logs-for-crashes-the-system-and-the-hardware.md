@@ -34,8 +34,9 @@ start. The kernel cannot read settings, so the first shell or log worker of a bo
 itself is always logged. `log hw on|off` in the shell lasts until the next start. The boot entry below has the log on
 whatever is saved.
 
-The boot entry ("Toren OS (hardware log)", `hwlog` on the boot line) also shows each line on the screen, where a photo
+The boot entry ("Log issues", `hwlog log-start` on the boot line) also shows each line on the screen, where a photo
 can be taken of it: a machine whose USB fails has no keyboard to type a command on and no stick to save the log to.
+Where USB works it does `log save` by itself: to choose the entry is to ask for it, and it says first that the file is not encrypted.
 
 A driver asks the kernel at most four times a second whether the log is on, and formats nothing while it is off. The
 hardware log holds commands, state changes, slow requests and errors, not every read, write or report.

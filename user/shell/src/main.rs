@@ -649,6 +649,8 @@ mod target {
         /// Script mode (`script=json`, module comment).
         script: bool,
         boot: Boot,
+        /// Writes the logs to the USB stick by itself: the boot entry "Log issues".
+        logs_start: bool,
     }
 
     /// `first` and `second` as one text in `buf`.
@@ -739,6 +741,9 @@ mod target {
                 out!(shell, "{BRIGHT}{hint}{NORMAL}\n");
             }
         }
+        if shell.logs_start {
+            shell.log_start();
+        }
         while !shell.exit {
             if shell.script {
                 let line = shell.script_line();
@@ -825,6 +830,7 @@ mod target {
                 exit: false,
                 script: arg(args, "script") == Some("json"),
                 boot: Boot::from_args(args),
+                logs_start: args.split_whitespace().any(|word| word == "log-start"),
             })
         }
 
@@ -1144,6 +1150,9 @@ mod target {
             } else {
                 Msg::ShuttingDown
             };
+            if self.logs_start {
+                self.log("save");
+            }
             out!(self, "{YELLOW}{}{NORMAL}\n", self.t(msg));
             self.out.flush();
             self.desktop_ran();
