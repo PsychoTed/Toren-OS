@@ -188,6 +188,7 @@ phase-table = Partitionstabell
 phase-checks = Läser tillbaka allt
 done = Toren är installerat
 done-hint = Ta ut USB-stickan och starta om.
+done-programs = Programmen du valde hämtas när Toren har nätverk. Tills de är här står de i menyn som ”hämtas”, och appbiblioteket visar hur långt de har kommit. Det kan ta från några minuter till en halvtimme.
 done-usb-hint = Ta ut stickan som du startade från, men låt USB-disken sitta i, och starta om. Välj USB-disken i datorns egen startmeny.
 done-stick-hint = Toren körs från den här stickan nu. Låt den sitta i och starta om.
 restart = Starta om

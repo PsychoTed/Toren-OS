@@ -33,6 +33,8 @@ const DECODER: &str = "image-decoder";
 const ICON_FILE: u64 = 512 * 1024;
 /// The longest that the decoder may take for one.
 const ICON_TIME: u64 = 5_000_000_000;
+/// The browser that the installer offers, until it is here and says its name itself.
+const FIREFOX: &str = "org.mozilla.firefox";
 /// For an app that is no Windows program: nobody has this one.
 const NO_KEY: PickKey = [0; 16];
 /// The bit for requests, which nothing else in this process uses: there are no keys.
@@ -312,6 +314,12 @@ fn id_of(tfs: Handle, index: u32) -> Option<Id> {
     Id::new(name_at(tfs, folder.as_str(), index)?.as_str())
 }
 
+/// The app at place `index` of those that the package service is to fetch (`user/toren-packages/src/wanted.rs`).
+fn waiting(tfs: Handle, index: u32) -> Option<Id> {
+    let folder = super::apps::text(format_args!("{}/.wanted", super::apps::FOLDER)).ok()?;
+    Id::new(name_at(tfs, folder.as_str(), index)?.as_str())
+}
+
 /// The version of the app at `place`: Wine's, for its `C:`.
 fn version(place: &str) -> &str {
     place.rsplit('/').next().unwrap_or_default()
@@ -448,6 +456,7 @@ impl Shell {
                         has: 0,
                         kind: Kind::default(),
                         desktop: false,
+                        waits: false,
                     });
                     encode_app(app, &mut out)
                 }
@@ -521,9 +530,10 @@ impl Shell {
         index: u32,
         out: &mut [u8],
     ) -> Result<usize, libtoren::wire::DecodeError> {
-        /// Where the Windows programs begin.
+        /// Where the apps that are still to be fetched begin, and the Windows programs.
+        const WAITING: u32 = 1 << 30;
         const FIRST: u32 = 1 << 31;
-        for index in index..FIRST {
+        for index in index..WAITING {
             let Some(id) = self.tfs.and_then(|tfs| id_of(tfs, index)) else {
                 break;
             };
@@ -543,6 +553,33 @@ impl Shell {
                     has,
                     kind: self.group_of(id, place.as_str()),
                     desktop: false,
+                    waits: false,
+                };
+                return encode_app(Some(app), out);
+            }
+        }
+        for index in index.max(WAITING)..FIRST {
+            let waits = self.tfs.and_then(|tfs| waiting(tfs, index - WAITING));
+            let Some(id) = waits else {
+                break;
+            };
+            let id = id.as_str();
+            if self.find_app(id).is_err() {
+                let (name, kind) = match id {
+                    PROTON => ("Proton", Kind::Game),
+                    FIREFOX => ("Firefox", Kind::Program),
+                    _ => (id, Kind::Program),
+                };
+                let app = App {
+                    next: index + 1,
+                    id,
+                    name: Name::clean(name).unwrap_or(Name::EMPTY),
+                    opens: false,
+                    asks: 0,
+                    has: 0,
+                    kind,
+                    desktop: false,
+                    waits: true,
                 };
                 return encode_app(Some(app), out);
             }
@@ -565,6 +602,7 @@ impl Shell {
                     has,
                     kind: self.group(id.as_str(), None).unwrap_or_default(),
                     desktop: desktop.is_some_and(|wants| wants.unwrap_or(false)),
+                    waits: false,
                 };
                 encode_app(Some(app), out)
             }

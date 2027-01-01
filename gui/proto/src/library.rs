@@ -14,18 +14,19 @@
 //! | 8 `ICONS` | | as for `SHELF`: the apps' pictures, as `toren_shelf::icons` reads them |
 //! | 9 `UPDATE` | | as for `INSTALL`: every installed app that has a newer version |
 //!
-//! The service does one thing at a time and goes on with it when the window closes. The pictures make way for everything else.
+//! The service does one thing at a time and goes on with it when the window closes. The pictures make way for everything else, and
+//! what was chosen when Toren was installed for `INSTALL`, `REMOVE` and `UPDATE` ([`State::gives_way`]).
 //! The window asks for the state now and
 //! then. There is one window; the kernel lets no other program ask.
 
 use libtoren::wire::{DecodeError, HEADER_SIZE, Packet, header};
 
 pub const PROTOCOL: u16 = 15;
-pub const VERSION: u16 = 1;
+pub const VERSION: u16 = 2;
 /// As long as a file's name can be.
 pub const ID: usize = 255;
 /// What comes before the id in a state.
-const NUMBERS: usize = 4 + 4 + 4 + 1 + 4 + 8 + 8;
+const NUMBERS: usize = 4 + 4 + 4 + 1 + 4 + 8 + 8 + 1;
 /// The longest message in either direction.
 pub const MAX_ENCODED: usize = HEADER_SIZE + NUMBERS + ID;
 
@@ -99,6 +100,9 @@ pub struct State<'a> {
     /// Bytes, of those that are fetched now.
     pub done: u64,
     pub of: u64,
+    /// The service does it by itself, for what the user chose when Toren was installed. It makes way for what the user wants now,
+    /// and goes on with it afterwards.
+    pub gives_way: bool,
     /// The app that this is about. Empty for the list.
     pub id: &'a str,
 }
@@ -251,7 +255,8 @@ impl<'a> State<'a> {
         numbers[12] = self.work as u8;
         numbers[13..17].copy_from_slice(&self.trouble.to_le_bytes());
         numbers[17..25].copy_from_slice(&self.done.to_le_bytes());
-        numbers[25..].copy_from_slice(&self.of.to_le_bytes());
+        numbers[25..33].copy_from_slice(&self.of.to_le_bytes());
+        numbers[33] = self.gives_way.into();
         encode(STATE, [&numbers, self.id.as_bytes()], out)
     }
 
@@ -266,7 +271,8 @@ impl<'a> State<'a> {
         let ([work], rest) = rest.split_first_chunk().ok_or(DecodeError::Length)?;
         let (trouble, rest) = rest.split_first_chunk().ok_or(DecodeError::Length)?;
         let (done, rest) = rest.split_first_chunk().ok_or(DecodeError::Length)?;
-        let (of, id) = rest.split_first_chunk().ok_or(DecodeError::Length)?;
+        let (of, rest) = rest.split_first_chunk().ok_or(DecodeError::Length)?;
+        let (gives_way, id) = rest.split_at_checked(1).ok_or(DecodeError::Length)?;
         let mut all = Work::ALL.into_iter();
         Ok(State {
             shelf: u32::from_le_bytes(*shelf),
@@ -278,6 +284,7 @@ impl<'a> State<'a> {
             trouble: u32::from_le_bytes(*trouble),
             done: u64::from_le_bytes(*done),
             of: u64::from_le_bytes(*of),
+            gives_way: flag(gives_way)?,
             id: text(id)?,
         })
     }
@@ -359,6 +366,7 @@ mod tests {
                     trouble: 3 << 24,
                     done: 4,
                     of: 5 << 40,
+                    gives_way: !id.is_empty(),
                     id,
                 };
                 let len = state.encode(&mut bytes).unwrap();

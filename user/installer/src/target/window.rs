@@ -420,6 +420,11 @@ fn network_ok(network: &[u8]) -> bool {
         || wifi::is_join(network) && !name.is_empty() && network.len() > 2 + name.len()
 }
 
+/// The language that the person chose.
+pub fn language(out: &mut [u8; 8]) -> &str {
+    unpack(LANG.load(Ordering::Acquire), "en", out)
+}
+
 /// What the person chose for the new system, where its services look for it.
 pub fn save_choices(files: &mut Service<Pool>) {
     use crate::access::Access;

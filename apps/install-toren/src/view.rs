@@ -24,6 +24,7 @@ type View<'a> = Element<'a, Msg>;
 /// One line, and two, of ordinary text.
 const LINE: u32 = 24;
 const TWO_LINES: u32 = 46;
+const THREE_LINES: u32 = 68;
 const FIELD: u32 = 36;
 
 fn left<'a>(text: Text) -> View<'a> {
@@ -175,6 +176,10 @@ impl<S: System> Setup<S> {
                 }
                 buttons.push(rest());
                 page.push(row(buttons).length(Length::Fixed(38)));
+                if !self.only_disk() && self.programs != 0 {
+                    let coming = left(Text::id(ids::DONE_PROGRAMS));
+                    page.push(coming.length(Length::Fixed(THREE_LINES)));
+                }
                 if let Some(why) = self.trouble {
                     let why = left(Text::id(why)).status().color(Role::Warning);
                     page.push(why.length(Length::Fixed(TWO_LINES)));

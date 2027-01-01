@@ -84,6 +84,7 @@ fn beside_windows_with_a_shared_partition() {
     test.world.0.borrow_mut().state.phase = Phase::Done;
     test.wait();
     assert!(test.has("Toren is installed"));
+    assert!(test.has("The programs you chose are fetched when Toren has a network."));
 }
 
 #[test]
@@ -484,6 +485,8 @@ fn every_page_fits_in_every_language() {
         test.fits("5-size");
         test.click(&next);
         test.fits("6-programs");
+        let browser = app(&test, "program-browser");
+        test.click(&browser);
         test.click(&next);
         test.write("weak");
         let suggest = app(&test, "suggest");
@@ -510,6 +513,18 @@ fn every_page_fits_in_every_language() {
         test.wait();
         test.fits("9-check");
         assert!(test.has("K7PQ"), "{language}");
+        let world = test.world.clone();
+        test.write("k7pq");
+        let install = app(&test, "install");
+        test.click(&install);
+        world.0.borrow_mut().state = State {
+            phase: Phase::Done,
+            why: "not all apps are installed".into(),
+            ..State::default()
+        };
+        test.wait();
+        assert!(test.has(&toren_text(&test, "done-programs")), "{language}");
+        test.fits("11-done");
     }
 }
 

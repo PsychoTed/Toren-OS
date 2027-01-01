@@ -20,6 +20,8 @@ use toren_shelf::{About, apps, at, find};
 
 /// How often the service is asked how far it is. Only while it does something.
 const POLL: Duration = Duration::from_millis(500);
+/// While the service does nothing. It begins by itself with what was chosen when Toren was installed.
+const POLL_IDLE: Duration = Duration::from_secs(3);
 /// The names of the list of apps, for the focus. It has the other one when it shows something else: a new list begins at its
 /// top.
 const LISTS: [&str; 2] = ["list", "other-list"];
@@ -57,6 +59,7 @@ pub struct Now {
     pub trouble: u32,
     pub done: u64,
     pub of: u64,
+    pub gives_way: bool,
     pub id: String,
 }
 
@@ -70,6 +73,7 @@ impl From<State<'_>> for Now {
             trouble: state.trouble,
             done: state.done,
             of: state.of,
+            gives_way: state.gives_way,
             id: state.id.into(),
         }
     }
@@ -189,6 +193,11 @@ impl<S: System> Library<S> {
     /// Whether the service would do something now. It leaves the pictures for that.
     fn is_free(&self) -> bool {
         self.now.is_some() && matches!(self.work(), Work::Nothing | Work::FetchesIcons)
+    }
+
+    /// Whether it would install or remove an app now. What was chosen when Toren was installed waits for that.
+    fn can_change(&self) -> bool {
+        self.is_free() || self.now.as_ref().is_some_and(|now| now.gives_way)
     }
 
     /// An app's picture, or its first letter.
@@ -507,7 +516,7 @@ impl<S: System> Library<S> {
         if self.tab == Tab::Installed && outdated > 0 {
             let count = i64::try_from(outdated).unwrap_or(i64::MAX);
             let mut update = button(Text::id(ids::UPDATE_ALL));
-            if self.is_free() {
+            if self.can_change() {
                 update = update.on_press(Msg::UpdateAll);
             }
             let text = label(Text::id(ids::OUTDATED).with("n", count)).align(Align::Start);
@@ -518,9 +527,12 @@ impl<S: System> Library<S> {
             );
         }
         right.push(if self.shown().is_empty() {
+            // Wine comes with Toren, so what is installed says nothing about the list.
+            let has_list =
+                !self.shelf.is_empty() || self.tab == Tab::Installed && !self.all.is_empty();
             let id = match self.tab {
-                _ if self.all.is_empty() && self.work() == Work::Looks => ids::FIRST_TIME,
-                _ if self.all.is_empty() => ids::NO_LIST,
+                _ if !has_list && self.work() == Work::Looks => ids::FIRST_TIME,
+                _ if !has_list => ids::NO_LIST,
                 Tab::Installed if self.typed.is_empty() && self.category == 0 => {
                     ids::NONE_INSTALLED
                 }
@@ -608,17 +620,17 @@ impl<S: System> Library<S> {
         let name = app.name(language).unwrap_or(plain_name(app.id));
         let picture = self.picture(app.id, name, 40);
         let name = label(Text::data(name)); // i18n: data (the app's own words)
-        let is_free = self.is_free();
+        let can_change = self.can_change();
         let act = if installed.is_some() {
             let remove = button(Text::id(ids::REMOVE));
-            if is_free {
+            if can_change {
                 remove.on_press(Msg::Remove)
             } else {
                 remove
             }
         } else {
             let install = button(Text::id(ids::INSTALL));
-            let can = is_free && listed.is_some_and(|app| !app.is_incomplete());
+            let can = can_change && listed.is_some_and(|app| !app.is_incomplete());
             if can {
                 install.on_press(Msg::Install)
             } else {
@@ -643,7 +655,7 @@ impl<S: System> Library<S> {
         let mut top = vec![picture, name.fill()];
         if self.is_outdated(id) {
             let mut update = button(Text::id(ids::UPDATE));
-            if is_free {
+            if can_change {
                 update = update.on_press(Msg::Install);
             }
             top.push(update.length(Length::Fixed(130)));
@@ -805,10 +817,11 @@ impl<S: System> App for Library<S> {
     }
 
     fn timers(&self) -> Vec<Timer<Msg>> {
-        match self.work() {
-            Work::Nothing => Vec::new(),
-            _ => vec![every("service", POLL, Msg::Poll)],
-        }
+        let period = match self.work() {
+            Work::Nothing => POLL_IDLE,
+            _ => POLL,
+        };
+        vec![every("service", period, Msg::Poll)]
     }
 
     /// Typing searches, whatever has the focus.

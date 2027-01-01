@@ -8,12 +8,13 @@
 use super::*;
 use crate::access::{Access, INSTALLED_ROOT};
 use crate::disk::{BROKEN, Files, Folder};
-use crate::protocol::{ERR_EXISTS, FAILURE, MKDIR};
+use crate::protocol::{ERR_EXISTS, FAILURE, MKDIR, SHARED_BYTES, TREE_WRITE};
+use alloc::vec::Vec;
 use app_bundle::Bundle;
 use libtoren::unix_time_ns;
 use libtoren::wire::HEADER_SIZE;
 use toren_flatpak::Keys;
-use toren_packages::{Error, Packages, Progress, Result};
+use toren_packages::{Error, Node, Packages, Progress, Result};
 
 /// The package service's.
 const KEY: &[u8] = include_bytes!("../../../packages/flathub.gpg");
@@ -45,6 +46,26 @@ impl Files for Own<'_> {
             .files
             .handle_tree(TREE, op, request, room, file_time_ns());
         payload(op, answer, &self.out[..len])
+    }
+
+    fn write(&mut self, file: Node, offset: u64, data: &[u8]) -> Option<Result<()>> {
+        // No message limits it here. As much as an app can share with the real service.
+        let mut request = Vec::with_capacity(SHARED_BYTES.min(data.len()) + 16);
+        let mut at = offset;
+        for piece in data.chunks(SHARED_BYTES) {
+            request.clear();
+            request.extend_from_slice(&file.to_le_bytes());
+            request.extend_from_slice(&at.to_le_bytes());
+            request.extend_from_slice(piece);
+            at = at.saturating_add(piece.len() as u64);
+            let (answer, len) =
+                self.files
+                    .handle_tree(TREE, TREE_WRITE, &request, &mut self.out, file_time_ns());
+            if let Err(error) = payload(TREE_WRITE, answer, &self.out[..len]) {
+                return Some(Err(error));
+            }
+        }
+        Some(Ok(()))
     }
 }
 
@@ -101,7 +122,9 @@ pub fn want(files: &mut Service<Pool>) {
     if window::programs().next().is_none() {
         return;
     }
-    let result = with_packages(files, NoServer, 0, |packages| {
+    let mut language = [0; 8];
+    let language = window::language(&mut language);
+    let result = with_packages(files, NoServer, 0, language, |packages| {
         window::programs().try_for_each(|id| packages.want(id))
     });
     if let Err(error) = result {
@@ -124,6 +147,7 @@ fn with_packages<S: toren_packages::Server>(
     files: &mut Service<Pool>,
     server: S,
     made: u64,
+    language: &str,
     work: impl FnOnce(&mut Packages<'_, S, Folder<Own<'_>>>) -> Result<()>,
 ) -> Result<()> {
     let mut out = [0; MAX_MESSAGE];
@@ -156,8 +180,7 @@ fn with_packages<S: toren_packages::Server>(
                 .map_or(0, |now| now / 1_000_000_000)
                 .max(made),
             spare: SPARE,
-            // What there is in the user's language comes from the app library.
-            language: "",
+            language,
         };
         work(&mut packages)
     });
@@ -167,7 +190,8 @@ fn with_packages<S: toren_packages::Server>(
 
 fn install_all(files: &mut Service<Pool>, bytes: &[u8]) -> Result<()> {
     let bundle = Bundle::parse(bytes).ok_or(BROKEN)?;
-    with_packages(files, &bundle, bundle.made, |packages| {
+    // What there is in the user's language comes from the app library.
+    with_packages(files, &bundle, bundle.made, "", |packages| {
         let mut result = Ok(());
         // Not known before the first percent: a large app's list of files is read and checked first.
         window::phase(Phase::Apps, 255);

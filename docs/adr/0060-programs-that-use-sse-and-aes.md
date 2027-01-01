@@ -36,6 +36,7 @@ transparent circle and the wallpaper's PNG.
    the loader are the same as before. `--cfg toren` tells our code that it is built for Toren.
 2. **First `tfs-server` only.** The Makefile has the list (`SSE_PROGRAMS`).
    *2026-12-28:* the app Music too (`SSE_APPS`): 125 seconds of MP3 take 0.25 s of one core with SSE and 10.2 s without.
+   *2027-01-01:* the installer too: it encrypts 2 GB when Wine comes with Toren.
 3. **`linux-runtime` never.** It works between a Linux program and the kernel, and Linux keeps the SSE registers in a system call. CI
    checks that it uses none.
 4. **The kernel stays as it is,** without SSE.
@@ -65,6 +66,6 @@ transparent circle and the wallpaper's PNG.
 
 ## Later
 
-- `installer`, which writes the encrypted disk, and the cryptography for TLS.
+- The cryptography for TLS.
 - ARM: `cpufeatures` finds nothing there either, so AES is software on a Raspberry Pi 5 too, whose processor has instructions for it. The same way is
   open with `aarch64-unknown-linux-musl`.

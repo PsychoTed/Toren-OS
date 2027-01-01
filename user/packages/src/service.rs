@@ -23,7 +23,8 @@ use libtoren::{
 };
 use toren_flatpak::Keys;
 use toren_gui_proto::library::{MAX_ENCODED, Request, State, Work};
-use toren_packages::{Error, Packages, Progress, Result};
+use toren_net::protocol::ERR_OFFLINE;
+use toren_packages::{Error, PROTON, Packages, Progress, Result};
 
 /// How long the list of apps is good without asking the server. Flathub's changes many times a day, and is 14 MB.
 const FRESH: u64 = 24 * 60 * 60;
@@ -32,6 +33,8 @@ const PAGE: u64 = 4096;
 /// network yet, or for a long time.
 const PAUSE: u64 = 15_000_000_000;
 const PAUSE_MAX: u64 = 600_000_000_000;
+/// Before the next step when the last one went well.
+const SOON: u64 = 1_000_000_000;
 /// Where a text is written before others can read it.
 const TEXT_AT: u64 = 0x6000_0000;
 
@@ -59,6 +62,10 @@ struct Board {
     id: String,
     /// The user's, from the window when it opens.
     language: String,
+    /// The service itself ordered what is being done ([`Wanted`]), so what the user wants goes first.
+    gives_way: bool,
+    /// It was stopped for that.
+    gave_way: bool,
 }
 
 static BOARD: Lock<Board> = Lock::new(Board {
@@ -77,6 +84,8 @@ static BOARD: Lock<Board> = Lock::new(Board {
     of: 0,
     id: String::new(),
     language: String::new(),
+    gives_way: false,
+    gave_way: false,
 });
 static STOP: AtomicBool = AtomicBool::new(false);
 static WAKE: AtomicU32 = AtomicU32::new(0);
@@ -170,6 +179,7 @@ impl Board {
             trouble: self.trouble,
             done: self.done,
             of: self.of,
+            gives_way: self.gives_way,
             id: &self.id,
         }
     }
@@ -201,8 +211,16 @@ impl Board {
             STOP.store(can_stop, Ordering::Release);
             return can_stop;
         }
-        if !matches!(self.work, Work::Nothing | Work::FetchesIcons) {
+        let is_free = matches!(self.work, Work::Nothing | Work::FetchesIcons);
+        // A window that only looks at the list does not stop anything.
+        let gives_way = self.gives_way && !matches!(request, Request::Look { .. });
+        if !is_free && !gives_way {
             return false;
+        }
+        if gives_way && self.work != Work::CleansUp && request == Request::Install(&self.id) {
+            // It is on its way already. From now on it is the user's.
+            self.gives_way = false;
+            return true;
         }
         let (work, id) = match request {
             Request::Look { now, language } => {
@@ -215,8 +233,10 @@ impl Board {
             Request::Update => (Work::Installs, ""),
             _ => return false,
         };
-        // The second thread ends what it does with the pictures, and clears this when it begins.
-        STOP.store(self.work == Work::FetchesIcons, Ordering::Release);
+        // The second thread ends what it does, and clears this when it begins with the next.
+        STOP.store(self.work != Work::Nothing, Ordering::Release);
+        self.gave_way |= !is_free;
+        self.gives_way = false;
         (self.work, self.is_new, self.id) = (work, true, id.into());
         (self.trouble, self.done, self.of) = (0, 0, 0);
         true
@@ -232,7 +252,7 @@ pub fn work() -> ! {
     {
         let _ = packages.clean();
         let _ = show_installed(&mut packages);
-        wanted.ids = packages.still_wanted().unwrap_or_default();
+        wanted.take(packages.still_wanted().unwrap_or_default());
     }
     loop {
         let (new, work, now, id) = BOARD.with(|board| {
@@ -252,8 +272,14 @@ pub fn work() -> ! {
             continue;
         }
         let result = do_it(work, now, &id);
-        let is_quiet = work == Work::Installs && wanted.heard(&id, result);
-        BOARD.with(|board| board.ends(work, if is_quiet { Ok(()) } else { result }));
+        let is_quiet = wanted.heard(work, &id, result);
+        let goes_on = BOARD.with(|board| {
+            board.ends(work, if is_quiet { Ok(()) } else { result });
+            board.work == Work::FetchesIcons
+        });
+        if goes_on && wanted.is_before_pictures() {
+            wanted.order();
+        }
     }
 }
 
@@ -263,8 +289,13 @@ struct Wanted {
     ids: Vec<String>,
     /// How long it waits now. 0: [`PAUSE`].
     pause: u64,
-    /// The service itself asked for the one that is being fetched.
+    /// The service itself asked for what is being done.
     asked: bool,
+    /// There is a list of apps for the window, or none to be had. It comes first: the window has nothing to show without it, and
+    /// an app can take a long time.
+    has_list: bool,
+    /// The user's language when Toren was installed.
+    language: String,
 }
 
 impl Wanted {
@@ -273,19 +304,67 @@ impl Wanted {
             return Deadline::Never;
         }
         let now = clock_get().unwrap_or(0);
-        Deadline::At(now.saturating_add(self.pause.max(PAUSE)))
+        let pause = if self.pause == 0 { PAUSE } else { self.pause };
+        Deadline::At(now.saturating_add(pause))
     }
 
-    /// Orders the first one, as the window does.
-    fn order(&mut self) {
-        if let Some(id) = self.ids.first() {
-            self.asked = BOARD.with(|board| board.order(Request::Install(id)));
+    /// The next one comes before the pictures of all apps, which take as long as a small app. Only Proton is for later.
+    fn is_before_pictures(&self) -> bool {
+        self.pause == SOON && self.ids.first().is_some_and(|id| id != PROTON)
+    }
+
+    fn take(&mut self, all: Vec<(String, String)>) {
+        for (id, language) in all {
+            self.language = language;
+            self.ids.push(id);
         }
+        // It is by far the largest, and the user can look for the others in the menu.
+        self.ids.sort_by_key(|id| id == PROTON);
     }
 
-    /// What became of `id`, whoever asked for it. `true`: nobody waits for it, and it is tried again.
-    fn heard(&mut self, id: &str, result: Result<()>) -> bool {
+    /// Orders the list of apps or the first app, as the window does.
+    fn order(&mut self) {
+        let Some(id) = self.ids.first() else { return };
+        self.asked = BOARD.with(|board| {
+            if board.language.is_empty() {
+                board.language.clone_from(&self.language);
+            }
+            self.has_list |= board.shelf.is_some();
+            let yes = match self.has_list {
+                true => board.order(Request::Install(id)),
+                false => {
+                    let language = board.language.clone();
+                    board.order(Request::Look {
+                        now: false,
+                        language: &language,
+                    })
+                }
+            };
+            board.gives_way |= yes && self.has_list;
+            yes
+        });
+    }
+
+    /// What became of `work`, and of `id`, whoever asked for it. `true`: nobody waits for it, and it is tried again.
+    fn heard(&mut self, work: Work, id: &str, result: Result<()>) -> bool {
         let asked = core::mem::take(&mut self.asked);
+        let (gives_way, gave_way) =
+            BOARD.with(|board| (board.gives_way, core::mem::take(&mut board.gave_way)));
+        let is_offline = result == Err(Error::Server(ERR_OFFLINE));
+        if work == Work::Looks && !gave_way {
+            // Without a network it costs nothing to ask again soon. Else the app can do without the list, which is tried again
+            // after it.
+            self.has_list = !is_offline;
+            self.pause = if is_offline { PAUSE } else { SOON };
+            return asked && matches!(result, Err(Error::Server(_)));
+        }
+        if work != Work::Installs || gave_way && result.is_err() {
+            return false;
+        }
+        // If there is one, `order` sees it.
+        self.has_list = false;
+        // Not if the user has asked for the same one since.
+        let asked = asked && gives_way;
         let Some(at) = self.ids.iter().position(|wanted| wanted == id) else {
             return false;
         };
@@ -293,7 +372,7 @@ impl Wanted {
             // It is there, the user stopped it, or it will never come.
             Ok(()) | Err(Error::Stopped | Error::Unknown | Error::Incomplete) => {
                 self.ids.remove(at);
-                self.pause = 0;
+                self.pause = SOON;
                 if let Ok(keys) = Keys::parse(KEY)
                     && let Ok(mut packages) = packages(&keys, "")
                 {
@@ -301,6 +380,10 @@ impl Wanted {
                     let _ = packages.not_wanted(id);
                 }
                 false
+            }
+            Err(_) if is_offline => {
+                self.pause = PAUSE;
+                asked
             }
             Err(_) => {
                 self.pause = self.pause.max(PAUSE).saturating_mul(2).min(PAUSE_MAX);
@@ -355,7 +438,11 @@ fn do_it(work: Work, now: bool, id: &str) -> Result<()> {
                 _ => install(&mut packages, id),
             };
             if installed.is_err() {
-                BOARD.with(|board| board.work = Work::CleansUp);
+                BOARD.with(|board| {
+                    if !board.is_new {
+                        board.work = Work::CleansUp;
+                    }
+                });
                 // Hundreds of megabytes, perhaps. If this fails, the next command does it.
                 let _ = packages.clean();
             }
@@ -396,6 +483,7 @@ impl Board {
         if self.is_new {
             return;
         }
+        self.gives_way = false;
         if work != Work::FetchesIcons {
             self.trouble = match result {
                 Ok(()) | Err(Error::Stopped) => 0,
@@ -410,6 +498,10 @@ impl Board {
     }
 
     fn show(&mut self, progress: Progress<'_>) {
+        if self.is_new {
+            // It is being stopped for something else, which the board tells of already.
+            return;
+        }
         match progress {
             Progress::Begins { name, bytes } => {
                 // What the app has apart from it is named after it.

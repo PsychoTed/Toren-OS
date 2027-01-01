@@ -340,6 +340,13 @@ fn an_app_is_installed_and_removed_from_its_page() {
     test.press(ENTER);
     test.click("Install");
     assert_eq!(test.orders(), [""; 0], "one thing at a time");
+    // What was chosen when Toren was installed makes way.
+    test.goes_on(Now {
+        gives_way: true,
+        ..works(Work::FetchesApp, "org.example.Abacus")
+    });
+    test.click("Install");
+    assert_eq!(test.orders(), ["Install(\"org.example.Mailer\")"]);
     test.world.0.borrow_mut().installed = MAILER.into();
     test.goes_on(Now {
         installed: 2,
@@ -509,6 +516,30 @@ fn the_first_time_and_a_service_that_does_not_answer() {
     test.click("Update the list");
     assert_eq!(test.orders(), ["Look { now: true, language: \"en\" }"]);
     assert_eq!(test.rows("Apps").len(), 2);
+
+    // Wine came with Toren, and the service begins by itself while the window does nothing.
+    let installed = Now {
+        installed: 1,
+        ..Now::default()
+    };
+    let mut test = Test::new("en", "", Some(installed.clone()));
+    test.world.0.borrow_mut().installed = MAILER.into();
+    test.goes_on(Now {
+        installed: 2,
+        ..works(Work::Looks, "")
+    });
+    test.time += Duration::from_secs(3);
+    test.goes_on(Now {
+        installed: 2,
+        shelf: 0,
+        ..works(Work::Looks, "")
+    });
+    assert_eq!(test.status(), "Fetching the list of apps…");
+    assert!(
+        test.shows("The list of apps is being fetched for the first time."),
+        "{:?}",
+        test.ui.semantics()
+    );
 
     let test = Test::new("en", "", None);
     assert_eq!(

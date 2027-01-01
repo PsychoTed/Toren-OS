@@ -188,6 +188,7 @@ phase-table = Partitionstabelle
 phase-checks = Alles wird zurückgelesen
 done = Toren ist installiert
 done-hint = Ziehen Sie den USB-Stick ab und starten Sie neu.
+done-programs = Die gewählten Programme werden geladen, sobald Toren ein Netzwerk hat. Bis sie da sind, stehen sie im Menü mit „wird geladen“, und die App-Bibliothek zeigt, wie weit sie sind. Das kann einige Minuten bis eine halbe Stunde dauern.
 done-usb-hint = Ziehen Sie den Stick ab, von dem Sie gestartet haben, lassen Sie den USB-Datenträger angeschlossen und starten Sie neu. Wählen Sie den USB-Datenträger im Startmenü des Computers.
 done-stick-hint = Toren läuft jetzt von diesem Stick. Lassen Sie ihn stecken und starten Sie neu.
 restart = Neu starten

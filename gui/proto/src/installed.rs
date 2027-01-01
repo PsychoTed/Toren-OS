@@ -4,7 +4,7 @@
 //!
 //! | Op | Request | Answer |
 //! |---|---|---|
-//! | 1 `APP` | the user's language in two letters (`sv`) and `u32` where to look: 0 for the first app | `u32` where to look for the next one, `u8` 1 if it opens files that the user chooses, else 0, `u8` the [`rights`] that it asks for and `u8` those that it has, with [`rights::SAID`], `u8` the [`Kind`] of the group it is in: what the user has chosen, or else what its maker says, `u8` 1 if its installer wants a shortcut on the desktop that has not been there ([`App::desktop`]), else 0, `u8` the id's length, the id and the name, in that language if the app has one; empty if there are no more |
+//! | 1 `APP` | the user's language in two letters (`sv`) and `u32` where to look: 0 for the first app | `u32` where to look for the next one, `u8` 1 if it opens files that the user chooses, else 0, `u8` the [`rights`] that it asks for and `u8` those that it has, with [`rights::SAID`], `u8` the [`Kind`] of the group it is in: what the user has chosen, or else what its maker says, `u8` 1 if its installer wants a shortcut on the desktop that has not been there ([`App::desktop`]), else 0, `u8` 1 if it is still to be fetched ([`App::waits`]), else 0, `u8` the id's length, the id and the name, in that language if the app has one; empty if there are no more |
 //! | 2 `START` | the user's language in two letters (`sv`), `u8` the length of the keyboard layout's name, the name (`se`), the app's id, and before the language the theme's colours and after it `u8` what a Windows program runs in ([`Engine`], or 0 for what it says of itself), with an endpoint for its windows ([`crate::windows`], send) | `u8` an [`Outcome`], and with [`Outcome::NoProton`] the id to start it with |
 //! | 4 `START_FILE` | the theme's colours, the user's language in two letters and the name of the keyboard layout, with the endpoint for its windows and then the file that the user chose, to read (`READ_AT` of the file service) | as `START` |
 //! | 5 `OPEN` | as `START_FILE`, for a Windows program, and after the layout, with its length before it, the name of the file | as `START`, and then the id of the Windows program ([`own_id`]) |
@@ -27,7 +27,7 @@
 use libtoren::wire::{DecodeError, HEADER_SIZE, Packet, header};
 
 pub const PROTOCOL: u16 = 14;
-pub const VERSION: u16 = 16;
+pub const VERSION: u16 = 17;
 /// As long as a file's name can be.
 pub const ID: usize = 255;
 /// More than fits in a row of the menu.
@@ -782,6 +782,8 @@ pub struct App<'a> {
     pub kind: Kind,
     /// Its installer has put a shortcut on the desktop of its `C:`, and Toren's has not had it yet (ADR-0083).
     pub desktop: bool,
+    /// It is not here yet: the user chose it when Toren was installed, and the package service fetches it. It cannot be started.
+    pub waits: bool,
 }
 
 /// `None`: there are no more.
@@ -799,6 +801,7 @@ pub fn encode_app(app: Option<App<'_>>, out: &mut [u8]) -> Result<usize, DecodeE
                 app.has,
                 app.kind as u8,
                 app.desktop.into(),
+                app.waits.into(),
             ];
             encode_two(APP, &before, (app.id, app.name.as_str()), out)
         }
@@ -817,9 +820,9 @@ pub fn decode_app(bytes: &[u8]) -> Result<Option<App<'_>>, DecodeError> {
                 [] => return Err(DecodeError::Length),
                 _ => return Err(DecodeError::Value),
             };
-            let (&[asks, has, kind, desktop], rest) =
+            let (&[asks, has, kind, desktop, waits], rest) =
                 rest.split_first_chunk().ok_or(DecodeError::Length)?;
-            let desktop = decode_bool(desktop)?;
+            let (desktop, waits) = (decode_bool(desktop)?, decode_bool(waits)?);
             let kind = Kind::from_number(kind).ok_or(DecodeError::Value)?;
             if asks & !rights::ALL != 0 || has & !(asks | rights::SAID) != 0 {
                 return Err(DecodeError::Value);
@@ -836,6 +839,7 @@ pub fn decode_app(bytes: &[u8]) -> Result<Option<App<'_>>, DecodeError> {
                 has,
                 kind,
                 desktop,
+                waits,
             }))
         }
         _ => Err(DecodeError::Operation),
@@ -1234,11 +1238,13 @@ mod tests {
             has: rights::HOME | rights::SAID_HOME,
             kind: Kind::Game,
             desktop: true,
+            waits: true,
         };
         for app in [
             App {
                 opens: false,
                 desktop: false,
+                waits: false,
                 ..app
             },
             app,
