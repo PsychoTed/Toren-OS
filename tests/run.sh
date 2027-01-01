@@ -2311,6 +2311,7 @@ linux-sockets sockets static
 linux-timers timers static
 linux-names names static
 linux-passing passing static
+linux-long long static
 linux-watching watching static
 linux-packets packets static
 linux-asking asking static
