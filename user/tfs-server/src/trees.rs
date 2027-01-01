@@ -16,7 +16,7 @@
 
 use super::doors::Doors;
 use super::home::Home;
-use super::kept::Kept;
+use super::kept::{Kept, Reader};
 use super::mapped::Mapped;
 use super::picked::Picks;
 use super::told::Counts;
@@ -28,8 +28,8 @@ use crate::protocol::{
     KIND_SOCKET, META_SIZE, NO_PERMISSIONS, TREE_ADD_NAME, TREE_CLOSE_DOOR, TREE_CREATE,
     TREE_CREATE_LINK, TREE_DOOR_FILE, TREE_HOLD, TREE_IN_USE, TREE_LIST, TREE_LOOKUP,
     TREE_MAKE_ROOM, TREE_MODIFIED, TREE_PERMISSIONS, TREE_PICKS, TREE_READ, TREE_READ_LINK,
-    TREE_RELEASE, TREE_REMOVE, TREE_RENAME, TREE_SIZE, TREE_SPACE, TREE_STAT, TREE_SYNC, TREE_WALK,
-    TREE_WRITE, TREE_WRITE_SHARED,
+    TREE_RELEASE, TREE_REMOVE, TREE_RENAME, TREE_SIZE, TREE_SPACE, TREE_STAT, TREE_SYNC,
+    TREE_TO_READ, TREE_WALK, TREE_WRITE, TREE_WRITE_SHARED,
 };
 use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, BTreeSet};
@@ -105,6 +105,8 @@ pub(super) struct Tree {
     pub(super) root: u64,
     /// From `TREE_TO_READ`.
     only_to_read: bool,
+    /// As whose what it reads is kept (`kept.rs`).
+    pub(super) reader: Reader,
     /// Whether it is [`access::INSTALLED_ROOT`], for the package service.
     is_apps: bool,
     /// Of an app, once it asked for them.
@@ -491,6 +493,19 @@ impl<D: BlockDevice> Service<D> {
         self.add_tree(id, path, now_ns, only_to_read)
     }
 
+    /// `TREE_FOR_APP`: as [`Self::open_tree`].
+    #[allow(dead_code)] // the installer, which shares this file, starts no apps
+    pub fn open_app_tree(&mut self, id: usize, payload: &[u8], now_ns: u64) -> Result<u64, Code> {
+        let (app, op, path) = access::for_app(payload).ok_or(ERR_MALFORMED)?;
+        access::check_tree(super::path(app)?)?;
+        let (fs, vol) = self.fs()?;
+        let own = fs.resolve(vol, app).map_err(code)?;
+        let root = self.open_tree(id, path, now_ns, op == TREE_TO_READ)?;
+        // Its number, which nothing else ever gets, also when the app goes and another gets its folder.
+        self.tree(id)?.reader = Reader::App(own);
+        Ok(root)
+    }
+
     /// `path` was checked.
     pub(super) fn add_tree(
         &mut self,
@@ -519,6 +534,7 @@ impl<D: BlockDevice> Service<D> {
         self.finish(made)?;
         let tree = Tree {
             root,
+            reader: Reader::Tree(id),
             only_to_read,
             is_apps,
             ..Tree::default()

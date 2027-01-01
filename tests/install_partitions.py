@@ -84,7 +84,7 @@ def change(pc, line, plan, code=True):
 def main():
     out, iso = (Path(a) for a in sys.argv[1:3])
     qemu = sys.argv[3:]
-    names = [line[1:].strip() for line in hand.menu(iso, out).splitlines() if line.startswith("/")]
+    names = hand.entries(hand.menu(iso, out))
     disk = out / "disk.raw"
     with open(disk, "wb") as f:
         f.truncate(SIZE)

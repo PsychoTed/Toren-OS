@@ -411,13 +411,13 @@ with open(sys.argv[1], "r+b") as file:
     [[ "$value" = @(driver_vm_sound|driver_vm_attack_sound) ]] && cmdline+=" sound-tone=5:1024,512"
     # What Linux says is in the hardware log, which this shows on the screen.
     [[ "$value" = @(driver_vm_usb|driver_vm_pci|driver_vm_attack*|driver_vm_sound) ]] && cmdline+=" hwlog"
-    printf 'timeout: 0\n\n/Toren OS (test)\n    protocol: limine\n    path: boot():/boot/kernel\n    kaslr: yes\n    cmdline: %s\n' \
+    printf 'timeout: 0\n\n/Toren OS (test)\n    protocol: limine\n    path: boot():/boot/kernel\n    kaslr: yes\n    randomise_hhdm_base: no\n    cmdline: %s\n' \
         "$cmdline" > "$dir/boot/limine/limine.conf"
     # The install and update boots get exactly the programs of the real boot entry, so a disk
     # driver missing there fails its case (DOS-263).
     local entry=
-    [[ "$cmdline" = *" install" ]] && entry='/Install Toren OS (text)'
-    [[ "$cmdline" = *" update" ]] && entry='/Update Toren OS'
+    [[ "$cmdline" = *" install" ]] && entry='//Install Toren OS (text)'
+    [[ "$cmdline" = *" update" ]] && entry='//Update Toren OS'
     if [[ "$value" = @(core_threads_one|core_threads_shared) ]]; then
         # The boot line wins over the file, which says the same in both.
         mkdir -p "$dir/toren"
@@ -1882,14 +1882,14 @@ sys.exit(0 if ok else 1)
         if python3 -I tests/gpt_disk.py extract "$disk" 3 "$esp" && fsck.fat -n "$esp" >/dev/null; then
             mtype -i "$esp" ::/boot/limine/limine.conf | grep -qx '/Toren OS' || wrong+="; no Toren OS in the system's menu"
             mtype -i "$esp" ::/boot/limine/limine.conf | grep -qx '    module_path: boot(001):/toren/boot.conf' || wrong+="; no boot.conf in the system's menu"
-            mtype -i "$esp" ::/boot/limine/limine.conf | grep -q '^/Install' && wrong+="; installation in the system's menu"
+            mtype -i "$esp" ::/boot/limine/limine.conf | grep -qE '^//?(Install|Update|Set up|Start) ' && wrong+="; installation in the system's menu"
             same_files "$esp" build/system.img || wrong+="; files of the system"
         else
             wrong+="; partition 3"
         fi
         [[ -z "$wrong" ]] || boots_ok=0
         if [[ "$boots_ok" = 1 ]]; then
-            printf 'timeout: 0\n\n/Toren OS (test)\n    protocol: limine\n    path: boot():/boot/kernel\n    kaslr: yes\n    cmdline: test=tfs_disk\n    module_path: boot(1):/toren/boot.conf\n' > "$conf"
+            printf 'timeout: 0\n\n/Toren OS (test)\n    protocol: limine\n    path: boot():/boot/kernel\n    kaslr: yes\n    randomise_hhdm_base: no\n    cmdline: test=tfs_disk\n    module_path: boot(1):/toren/boot.conf\n' > "$conf"
             for m in $(mdir -b -i "$esp" ::/boot/user); do
                 printf '    module_path: boot():/boot/user/%s\n' "${m##*/}" >> "$conf"
             done

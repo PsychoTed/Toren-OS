@@ -40,7 +40,7 @@ def image(root, linux, ramdisk, work, names="driver-vm-"):
     shutil.copy(linux, programs / f"{names}linux")
     shutil.copy(ramdisk, programs / f"{names}ramdisk")
     entry = ["timeout: 0", "", "/Toren OS (test)", "    protocol: limine", "    path: boot():/boot/kernel",
-             "    kaslr: yes", "    cmdline: lang=en keymap=us"]
+             "    kaslr: yes", "    randomise_hhdm_base: no", "    cmdline: lang=en keymap=us"]
     entry += [f"    module_path: boot():/boot/user/{file.name}" for file in sorted(programs.iterdir()) if file.is_file()]
     (tree / "boot/limine/limine.conf").write_text("\n".join(entry) + "\n")
     pack(tree, iso)

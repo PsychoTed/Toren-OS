@@ -71,6 +71,10 @@ pub const TREE: u32 = 14;
 /// As `TREE`, but the client changes nothing: tree ops that would get `ERR_DENIED`. For programs and what they share
 /// (ADR-0065).
 pub const TREE_TO_READ: u32 = 70;
+/// `u8` length and the path of the own folder of the app that gets the tree, `u8` 1 if it is only to be read, else 0, and the path: as `TREE`
+/// or `TREE_TO_READ`. What the app reads stays in memory when it ends, until somebody else needs the memory, and the next tree for it gets
+/// that from there. Two apps never have the same own folder, or one could find out what the other reads (ADR-0066).
+pub const TREE_FOR_APP: u32 = 82;
 /// 16 bytes, chosen at random by the client, and `u8` 1 if the tree is only to be read, else 0: as `TREE`, for the user's home. The settings, the apps' own folders and the trash
 /// are not in it, and nothing can get their names there. It is closed at first: until `OPEN_HOME` every request but
 /// `TREE_RELEASE` gets `ERR_DENIED`. `ERR_EXISTS`: another tree has that key.

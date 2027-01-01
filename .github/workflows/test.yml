@@ -137,11 +137,11 @@ jobs:
           set -e
           for conf in build/iso_root/boot/limine/limine.conf build/iso_root_selftest/boot/limine/limine.conf; do
             for flag in install "install gui-desktop" update; do
-              title="/${flag^} Toren OS"
+              title="//${flag^} Toren OS"
               case $flag in
                 install) title+=" (text)" ;;
                 *gui-desktop)
-                  title="/Install Toren OS"
+                  title="//Install Toren OS"
                   awk -v title="$title" '/^\//{ e = ($0 == title) } e' "$conf" | grep -q 'user/install-toren$' \
                     || { echo "::error::$conf $title lacks its window"; exit 1; } ;;
               esac
@@ -154,9 +154,9 @@ jobs:
                   || { echo "::error::$conf $title lacks $module"; exit 1; }
               done
               case $flag in
-                install) title="/Install Toren OS on a USB disk (text)" usb="install disk=usb" ;;
-                *gui-desktop) title="/Install Toren OS on a USB disk" usb="install disk=usb gui-desktop" ;;
-                update) title="/Update Toren OS on a USB disk" usb="update disk=usb" ;;
+                install) title="//Install Toren OS on a USB disk (text)" usb="install disk=usb" ;;
+                *gui-desktop) title="//Install Toren OS on a USB disk" usb="install disk=usb gui-desktop" ;;
+                update) title="//Update Toren OS on a USB disk" usb="update disk=usb" ;;
               esac
               entry=$(awk -v title="$title" '/^\//{ e = ($0 == title) } e' "$conf")
               grep -q "cmdline:.* $usb\$" <<< "$entry" \
@@ -170,7 +170,7 @@ jobs:
             done
           done
           test -f build/iso_root/boot/user/installer -a -f build/iso_root/boot/user/system.image || { echo "::error::installer or system image missing from ISO"; exit 1; }
-          if grep -qE '^/(Install|Update|Start) ' build/limine-disk.conf; then echo "::error::installed-disk limine.conf has an installer entry"; exit 1; fi
+          if grep -qE '^//?(Install|Update|Set up|Start) ' build/limine-disk.conf; then echo "::error::installed-disk limine.conf has an installer entry"; exit 1; fi
           echo "Install and update entries present in ISO configs, absent from the disk config."
       - name: Run timer tests serially
         run: TEST_GROUP=timer tests/run.sh

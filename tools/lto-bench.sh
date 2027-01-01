@@ -53,7 +53,7 @@ print(sum((int(l.split()[5], 16) + 4095) // 4096 * 4 for l in out.splitlines() i
         "kernel/target/lto-bench-$v/x86_64-unknown-none/release/kernel" >"$OUT/size-$v.txt"
     local dir="$OUT/root-$v"
     rm -rf "$dir" && cp -r build/iso_root_selftest "$dir"
-    printf 'timeout: 0\n\n/Toren OS (lto-bench)\n    protocol: limine\n    path: boot():/boot/kernel\n    kaslr: yes\n    cmdline: test=selftest\n' \
+    printf 'timeout: 0\n\n/Toren OS (lto-bench)\n    protocol: limine\n    path: boot():/boot/kernel\n    kaslr: yes\n    randomise_hhdm_base: no\n    cmdline: test=selftest\n' \
         >"$dir/boot/limine/limine.conf"
     local m
     for m in "$dir"/boot/user/*; do
