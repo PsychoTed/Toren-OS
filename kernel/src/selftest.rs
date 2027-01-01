@@ -82,6 +82,7 @@ pub const TESTS: &[Test] = &[
     Test { id: "mem_protect", run: test_mem_protect },
     Test { id: "user_protect", run: crate::programs::test_user_protect },
     Test { id: "user_code", run: crate::programs::test_user_code },
+    Test { id: "user_replace", run: crate::programs::test_user_replace },
     Test { id: "user_protection", run: crate::programs::test_user_protection },
     Test { id: "user_upcall", run: crate::programs::test_user_upcall },
     Test { id: "user_copy", run: crate::programs::test_user_copy },

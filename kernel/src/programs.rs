@@ -1411,6 +1411,28 @@ pub fn test_user_protect() -> bool {
     ok & crate::sched::wait_threads(threads, 3000) & (crate::selftest::kept_frames() == kept)
 }
 
+/// Self-test that no CPU keeps a page that a program has given back (`AddressSpace::forget`): two copies of `elftest replace` at once.
+/// One that finds something else than its own in a page ends with an error.
+#[cfg(feature = "selftest")]
+pub fn test_user_replace() -> bool {
+    use process::ExitStatus::Exited;
+    let Some(module) = find_any("elftest") else { return false };
+    let threads = crate::sched::list().len();
+    let kept = crate::selftest::kept_frames();
+    let programs = [(); 2].map(|()| start_any(module, "replace").ok());
+    let ended = || programs.iter().flatten().all(|p| p.status().is_some() && p.threads() == 0);
+    if !crate::selftest::wait_while_moving(20_000, crate::arch::smp::shootdowns, ended) {
+        // The next test must not have them beside it.
+        programs.iter().flatten().for_each(|p| p.kill());
+    }
+    let status = programs.map(|p| p.and_then(|p| p.wait(5000)));
+    let ok = status == [Some(Exited(0)); 2];
+    if !ok {
+        crate::test::line(format_args!("user_replace {status:?}"));
+    }
+    ok & crate::sched::wait_threads(threads, 3000) & (crate::selftest::kept_frames() == kept)
+}
+
 /// Self-test of a program that starts copies of itself (ADR-0050): `elftest copy check` does all of
 /// it. The spawner has a budget of 4 and only the right to make copies.
 #[cfg(feature = "selftest")]
