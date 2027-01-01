@@ -46,4 +46,4 @@ none of it, and must not get it. It draws the whole screen and hears every key, 
 
 - Icons stand in columns in the order of Files. They cannot be put just anywhere.
 - What does not fit is behind a last entry that says how many there are, and opens the folder.
-- The clipboard for files belongs to each Files. What is cut on the desktop cannot be pasted in a window of Files yet.
+- The clipboard for files belongs to each Files. What is cut on the desktop cannot be pasted in a window of Files yet. (It can since [ADR-0084](0084-one-clipboard-for-files.md).)

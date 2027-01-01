@@ -4,9 +4,11 @@
 //! time, as on Linux: nothing is read or written twice, and nothing is lost. Then the program starts itself anew while they
 //! are busy, and copies itself.
 
+use std::ffi::c_void;
 use std::fs::{self, File};
-use std::io::{Read, Seek, SeekFrom, Write};
-use std::os::fd::FromRawFd;
+use std::io::{IoSlice, Read, Seek, SeekFrom, Write};
+use std::ops::Range;
+use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::fs::FileExt;
 use std::os::unix::process::CommandExt;
 use std::process::{Command, Stdio, exit};
@@ -102,6 +104,60 @@ fn read_with_others(size: usize, each: u32) {
     all_once(numbers, THREADS * each);
 }
 
+/// Two other programs write records through the same open file too. Each is there, and in one piece (DOS-358).
+fn write_with_others(size: usize, each: u32) {
+    let file = File::create(FILE).unwrap();
+    let me = env::current_exe().unwrap();
+    let others = [1, 2].map(|i| {
+        let mut other = Command::new(&me);
+        let numbers = [size as u32, i * each, each].map(|n| n.to_string());
+        other.arg("writer").args(numbers);
+        other.stdout(file.try_clone().unwrap()).spawn().unwrap()
+    });
+    write_all(&file, size, 0..each);
+    for mut other in others {
+        assert!(other.wait().unwrap().success());
+    }
+    let bytes = fs::read(FILE).unwrap();
+    assert_eq!(bytes.len(), size * 3 * each as usize);
+    all_once(bytes.chunks(size).map(number).collect(), 3 * each);
+}
+
+/// A write that ends where the program's memory does moves the position only that far, also while another program has the file.
+fn write_too_much() {
+    unsafe extern "C" {
+        fn mmap(at: *mut u8, len: usize, access: i32, flags: i32, fd: i32, offset: i64) -> *mut u8;
+        fn munmap(at: *mut u8, len: usize) -> i32;
+        fn write(fd: i32, data: *const c_void, len: usize) -> isize;
+    }
+    const THERE: usize = 200 << 10;
+    let mut file = File::create(FILE).unwrap();
+    let mut other = Command::new(env::current_exe().unwrap());
+    other.args(["writer", "0", "0", "0"]).stdin(Stdio::piped());
+    let mut other = other.stdout(file.try_clone().unwrap()).spawn().unwrap();
+    // SAFETY: new memory, of which the end is given back. The kernel looks at what it is told to write.
+    let written = unsafe {
+        let data = mmap(std::ptr::null_mut(), 2 * THERE, 3, 0x22, -1, 0);
+        assert_ne!(data.addr(), usize::MAX);
+        assert_eq!(munmap(data.add(THERE), THERE), 0);
+        write(file.as_raw_fd(), data.cast(), 2 * THERE)
+    };
+    assert_eq!(written, THERE as isize);
+    assert_eq!(file.stream_position().unwrap(), THERE as u64);
+    drop(other.stdin.take());
+    assert!(other.wait().unwrap().success());
+}
+
+/// Half of each comes from another place in the memory.
+fn write_all(mut file: &File, size: usize, numbers: Range<u32>) {
+    for n in numbers {
+        let record = record(n, size);
+        let (first, second) = record.split_at(size / 2);
+        let parts = [IoSlice::new(first), IoSlice::new(second)];
+        assert_eq!(file.write_vectored(&parts).unwrap(), size);
+    }
+}
+
 /// While others open and close, so that the numbers of the descriptors go around.
 fn many_descriptors(size: usize, each: u32) {
     thread::scope(|s| {
@@ -163,6 +219,18 @@ fn main() {
         }
         return;
     }
+    if env::args().nth(1).is_some_and(|arg| arg == "writer") {
+        let mut numbers = env::args().skip(2).map(|n| n.parse::<u32>().unwrap());
+        let [size, first, each] = [(); 3].map(|()| numbers.next().unwrap());
+        // SAFETY: nobody else here uses the standard output.
+        let file = unsafe { File::from_raw_fd(1) };
+        write_all(&file, size as usize, first..first + each);
+        if size == 0 {
+            // It only has the file until it is told to end.
+            std::io::stdin().read_to_end(&mut Vec::new()).unwrap();
+        }
+        return;
+    }
     // How often it still has to start itself.
     if let Some(left) = env::args().nth(1) {
         let left: u32 = left.parse().unwrap();
@@ -179,16 +247,15 @@ fn main() {
         let each = if size > 10_000 { 3 } else { 25 };
         write(size, each);
         read(size, each);
-        // More than 64 KiB is not one piece for other programs (DOS-358).
-        if size < 1 << 16 {
-            // More of them, so that there are some left when the others have started.
-            write(size, each * 4);
-            read_with_others(size, each * 4);
-            write(size, each);
-        }
+        // More of them, so that there are some left when the others have started.
+        write(size, each * 4);
+        read_with_others(size, each * 4);
+        write_with_others(size, each * 4);
+        write(size, each);
         many_descriptors(size, each);
         println!("{size} bytes at a time");
     }
+    write_too_much();
     fs::write(FILE, record(5, 300_000)).unwrap();
     keep_busy();
     let me = env::current_exe().unwrap();

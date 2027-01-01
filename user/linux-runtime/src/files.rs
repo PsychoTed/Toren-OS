@@ -390,6 +390,41 @@ impl<S: Service> Disk<S> {
         }
     }
 
+    /// What a folder contains, without the other places.
+    fn list_place(&mut self, folder: Node) -> Result<Vec<Entry>, HostError> {
+        if let Some((told, node)) = self.told(folder)
+            && let Some(entries) = told.list(node)
+        {
+            return Ok(entries.into());
+        }
+        self.before(folder);
+        let place = split(folder).0;
+        let mut entries = Vec::new();
+        loop {
+            let start = u32::try_from(entries.len()).map_err(|_| HostError::NoMemory)?;
+            let reply = self.call(folder, TREE_LIST, &[&start.to_le_bytes()])?;
+            let mut fields = Fields(reply);
+            let total = u32::from_le_bytes(fields.take()?);
+            let before = entries.len();
+            while !fields.0.is_empty() {
+                let node = fields.u64()?;
+                let [kind_byte, len] = fields.take()?;
+                entries.push(Entry {
+                    node: join(place, node)?,
+                    kind: kind(kind_byte)?,
+                    name: fields.bytes(len.into())?.into(),
+                });
+            }
+            if entries.len() >= total as usize || entries.len() == before {
+                break;
+            }
+        }
+        if let Some((told, node)) = self.told(folder) {
+            told.keep_list(node, &entries);
+        }
+        Ok(entries)
+    }
+
     /// What the service said about `node`, if it would say the same now.
     fn known(&mut self, node: Node) -> Option<Metadata> {
         let (told, node) = self.told(node)?;
@@ -634,27 +669,7 @@ impl<S: Service> Files for Disk<S> {
     }
 
     fn list(&mut self, folder: Node) -> Result<Vec<Entry>, HostError> {
-        let place = split(folder).0;
-        let mut entries = Vec::new();
-        loop {
-            let start = u32::try_from(entries.len()).map_err(|_| HostError::NoMemory)?;
-            let reply = self.call(folder, TREE_LIST, &[&start.to_le_bytes()])?;
-            let mut fields = Fields(reply);
-            let total = u32::from_le_bytes(fields.take()?);
-            let before = entries.len();
-            while !fields.0.is_empty() {
-                let node = fields.u64()?;
-                let [kind_byte, len] = fields.take()?;
-                entries.push(Entry {
-                    node: join(place, node)?,
-                    kind: kind(kind_byte)?,
-                    name: fields.bytes(len.into())?.into(),
-                });
-            }
-            if entries.len() >= total as usize || entries.len() == before {
-                break;
-            }
-        }
+        let mut entries = self.list_place(folder)?;
         if folder == self.root() {
             entries.retain(|entry| self.place_at(folder, &entry.name).is_none());
             for (at, place) in self.places.iter().enumerate().skip(1) {

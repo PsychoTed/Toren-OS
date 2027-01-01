@@ -172,6 +172,21 @@ pub enum Buffers {
     Left = 3,
 }
 
+/// Whether a program can find what is left of another's divisions (CVE-2025-54505). A later one is worse: the CPUs report the worst of them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Divider {
+    /// Not looked at.
+    Unknown = 0,
+    #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code, reason = "only x86-64 looks yet"))]
+    Unneeded = 1,
+    /// It could, so the processor is told to leave nothing.
+    #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code, reason = "only x86-64 looks yet"))]
+    Prevented = 2,
+    /// It can: in a virtual machine that is up to the host.
+    #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code, reason = "only x86-64 looks yet"))]
+    Left = 3,
+}
+
 /// Vilka skydd processorn har och som är påslagna (för `security`).
 #[derive(Clone, Copy, Debug)]
 pub struct Security {
@@ -190,6 +205,7 @@ pub struct Security {
     pub barrier: bool,
     pub branches: KernelBranches,
     pub buffers: Buffers,
+    pub divider: Divider,
     pub hw_random: bool,
     /// Minneskryptering som CPU:n stöder (inte påslagen av oss än).
     pub mem_encryption: Option<&'static str>,

@@ -362,6 +362,8 @@ pub enum Msg {
     SecBranchesNone,
     SecBuffers,
     SecBuffersLeft,
+    SecDivider,
+    SecDividerLeft,
     SecKaslr,
     SecGuard,
     SecZero,
@@ -1265,6 +1267,14 @@ pub fn t(lang: Lang, msg: Msg) -> &'static str {
         Msg::SecBuffersLeft => (
             "NO, the computer needs newer firmware (BIOS)",
             "NEJ, datorn behöver nyare firmware (BIOS)",
+        ),
+        Msg::SecDivider => (
+            "Nothing left of others' divisions",
+            "Inget kvar av andras divisioner",
+        ),
+        Msg::SecDividerLeft => (
+            "NO, Toren cannot prevent it here",
+            "NEJ, Toren kan inte hindra det här",
         ),
         Msg::SecBranchesNone => ("NO, the processor has none", "NEJ, processorn har inget"),
         Msg::SecThreadsUnknown => (

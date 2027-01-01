@@ -207,7 +207,8 @@ jobs:
   # checks one at a time, the groups in parallel.
   gui-control:
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    # 9 to 15 minutes, by how busy GitHub's computers are: at 15 a job ended with every check passed.
+    timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:

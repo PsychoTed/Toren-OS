@@ -392,6 +392,11 @@ Apps menu, for a new shortcut. The answer is `StateRequested` or a rejection. Th
 as a FileChosen of the kind Shortcut, with the program's name and a memory object to read, which holds what
 `shortcut.rs` says. No PickEnded follows, and one also comes when the user makes a shortcut in the menu.
 
+Clip (op 61, version 28, ADR-0084) is for Files alone: the path of what the user has cut or copied, with `write` if it was
+cut, after a key or a button press in the last second. Without a name there is nothing any more, which needs no press. Every
+other window of Files gets it as a FileChosen of the kind Clip with a memory object to read, which holds what `clip.rs`
+says. No PickEnded follows.
+
 The texts are not part of the decoded enums: `ClientEvent::Pick` holds the
 kind and flags, `CompositorEvent::FileChosen` the serial and kind. The
 texts stay in the message buffer (`PickTexts::of`, `pick::chosen_name`),

@@ -426,6 +426,10 @@ This does not cover retpoline or CET.
 `LFENCE` stops speculation in the kernel's entry code, and keeps the order when the clock is read. On AMD's and Hygon's processors it holds back what comes after it only with a
 bit set (`DE_CFG`, MSR C001_1029, bit 1). Each CPU sets it at start, where the processor does not say that it always does so (DOS-317). In a virtual machine that is up to the host.
 
+AMD's Zen 1 and Zen+ (family 17h, models 00h to 2Fh and 50h to 5Fh: Ryzen 1000 and 2000, the first EPYC, and some Ryzen and Athlon 3000 with graphics) and Hygon's family 18h leave parts of a division in the divider, where another program can find them
+(CVE-2025-54505, [AMD-SB-7053](https://www.amd.com/en/resources/product-security/bulletin/AMD-SB-7053.html)). Each CPU sets bit 9 of `FP_CFG` (MSR C001_1028) at start, which prevents it (DOS-361). `security` says so. In a virtual machine that is up to the host too.
+None of the computers that Toren is tested on has such a processor: the choice of processors is tested, the bit itself is not.
+
 ### The kernel against Spectre v2 (DOS-303)
 
 A program can teach the processor where the kernel's indirect jumps go. Processors with enhanced (Intel) or automatic (AMD) IBRS prevent it once a bit is set at start. Older ones with IBRS
