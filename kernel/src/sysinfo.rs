@@ -633,7 +633,7 @@ fn security(out: &mut Out) {
     out.push(
         Rec::new(1)
             .u32(bits)
-            .u32(0)
+            .u32(u32::from(sec.threads.several && !crate::sched::pages_have_cores()))
             .u64(a.mappings)
             .u64(a.exec_pages)
             .u64(a.virtual_wx)

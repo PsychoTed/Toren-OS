@@ -350,6 +350,7 @@ pub enum Msg {
     SecThreadsShared,
     SecThreadsApart,
     SecThreadsGuard,
+    SecThreadsGuardFew,
     SecThreadsLeak,
     SecThreadsNone,
     SecThreadsUnknown,
@@ -1227,6 +1228,10 @@ pub fn t(lang: Lang, msg: Msg) -> &'static str {
         Msg::SecThreadsGuard => (
             "web pages and virtual machines, not other programs",
             "webbsidor och virtuella maskiner, inte andra program",
+        ),
+        Msg::SecThreadsGuardFew => (
+            "virtual machines only, this computer has too few cores for web pages",
+            "bara virtuella maskiner, datorn har för få kärnor för webbsidor",
         ),
         Msg::SecThreadsLeak => (
             "; this processor leaks between them",

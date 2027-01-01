@@ -483,8 +483,8 @@ pub fn run() -> ! {
         on(sec.nx), on(sec.smep), on(sec.smap), on(sec.umip), sec.hw_random, sec.meltdown, sec.isolation
     ));
     line(format_args!(
-        "core_threads working={} resting={} several={} how={:?} known={} leak={}",
-        arch::smp::online_count() - crate::sched::resting_count(), crate::sched::resting_count(), sec.threads.several, crate::sched::sharing(), sec.threads.known, sec.threads.leak
+        "core_threads working={} resting={} several={} how={:?} known={} leak={} many_cores={}",
+        arch::smp::online_count() - crate::sched::resting_count(), crate::sched::resting_count(), sec.threads.several, crate::sched::sharing(), sec.threads.known, sec.threads.leak, crate::sched::pages_have_cores()
     ));
     line(format_args!("user_barrier cpu={} on={} unwanted={}", sec.has_barrier, sec.barrier, arch::smp::barrier_unwanted()));
     #[cfg(target_arch = "x86_64")]

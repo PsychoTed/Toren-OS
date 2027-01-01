@@ -170,8 +170,8 @@ threads-shared = Shared
 threads-one-hint = Half of the threads rest, so nothing leaks between them. At worst, heavy work on every core gets half the speed. Other work hardly notices.
 threads-apart-hint = Two programs never use the same core at the same time. When many work at once it can cost up to half the speed, otherwise nothing.
 threads-apart-leaks = Two programs never use the same core at the same time. But this processor also leaks from the system itself, which only one thread at a time stops.
-threads-guard-hint = Virtual machines and programs that lock themselves in, as Chrome does for web pages but Firefox not yet, never share a core. Others do, so one may find out what another does.
-threads-guard-leaks = Virtual machines and programs that lock themselves in, as Chrome does for web pages but Firefox not yet, never share a core. The others do, and here they leak to each other and from the system.
+threads-guard-hint = Virtual machines never share a core, and with more than two cores web pages do not either. Other programs do, so one may find out what another does.
+threads-guard-leaks = Virtual machines never share a core, and with more than two cores web pages do not either. The others do, and here they leak to each other and from the system.
 threads-shared-hint = Full speed. One program may find out what another does on the same core.
 # Where nothing can be chosen.
 threads-about = Two programs in the same core at the same time can find out what the other does. The mode above is what holds now.
