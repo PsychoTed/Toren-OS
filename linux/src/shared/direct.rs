@@ -101,7 +101,7 @@ impl<F: HasOpenFiles, M: Memory> Group<F, M> {
     }
 
     /// `process` has written to the pipe. Offer it to both if that is worth it, and possible: one process reads, no third one has
-    /// an end, and the two trust each other as much as programs of one user do.
+    /// an end, and the two trust each other as much as programs of one user do. One that is confined only gets what it has to itself.
     ///
     /// The reader may have kept the other end, as programs do that send it to a server and wait for its answers. If it writes
     /// too, that comes here and ends the memory, as with everything else that is not reading and writing by these two.
@@ -127,15 +127,17 @@ impl<F: HasOpenFiles, M: Memory> Group<F, M> {
             return;
         };
         let (mut writes, mut confined) = (0u32, reader.2);
+        let mut is_alone = reader.0 == process;
         for writer in holds(End::Write) {
             if writer.0 != process && writer.0 != reader.0 {
                 return;
             }
             writes = writes.saturating_add(writer.1);
             confined |= writer.2;
+            is_alone &= writer.0 == process;
         }
         // Or an end is on its way to somebody.
-        if confined || !self.pipes.is_held_only(pipe, [reader.1, writes]) {
+        if confined && !is_alone || !self.pipes.is_held_only(pipe, [reader.1, writes]) {
             return;
         }
         let Some(ring) = M::new_ring() else {

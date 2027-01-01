@@ -95,7 +95,7 @@ pub struct Member<C: Channel> {
     /// that is over, their count changes, and `known` says so. As a writer finds them only while no other process writes
     /// there: then every change but this process's own is in the count.
     states: BTreeMap<(Pipe, End), PipeState>,
-    /// Everything that waits in some of those, for the next reads.
+    /// What waits in some of those, for the next reads: everything, or the first bytes of it.
     ahead: BTreeMap<Pipe, Vec<u8>>,
     /// Pipes in memory that this process shares with one other, or has for itself. While one of them is active, nothing else here counts for
     /// it, and the group is not asked about it. With whether this is the one that writes there.
@@ -343,8 +343,14 @@ impl<C: Channel> Member<C> {
 
     /// Read what the group sent ahead.
     fn read_ahead(&mut self, pipe: Pipe, buf: &mut [u8]) -> Option<usize> {
-        self.still(pipe, End::Read)?;
+        let waiting = self.still(pipe, End::Read)?.bytes;
         let data = self.ahead.get_mut(&pipe)?;
+        let has_all = data.len() >= waiting;
+        if !has_all && buf.len() > data.len() {
+            // A read that gives less than it was asked for says that there is no more, for whoever waits with `EPOLLET`.
+            self.ahead.remove(&pipe);
+            return None;
+        }
         let n = copy(data, buf);
         if n == 0 {
             return None;
@@ -356,11 +362,11 @@ impl<C: Channel> Member<C> {
         }
         if let Some(state) = self.states.get_mut(&(pipe, End::Read)) {
             state.bytes = state.bytes.saturating_sub(n);
-            state.next = (!is_all).then_some(state.bytes);
+            state.next = (state.bytes > 0).then_some(state.bytes);
             // The group counts no room for what came ahead, so there is no more now.
             state.writer_changes = state.writer_changes.wrapping_add(1);
         }
-        if is_all {
+        if is_all && has_all {
             // The group finds this too when it hears of it, and has not said it yet.
             self.known.remove(&Source::PipeReadable(pipe));
         }
