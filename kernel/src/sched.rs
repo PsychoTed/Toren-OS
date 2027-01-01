@@ -1073,7 +1073,7 @@ fn wake_found(find: impl FnOnce(&Sched) -> Option<usize>) {
     }
 }
 
-/// Threads that wait for the same thing, woken all at once: they check again what they wait for. A thread waits
+/// Threads that wait for the same thing, woken all at once or one at a time: they check again what they wait for. A thread waits
 /// for one thing at a time, so its place in the table is enough to link it to the next one, and the list has a
 /// fixed size however many wait. Whoever has the list keeps it behind a lock of its own, and a thread that has
 /// added itself must remove itself with it before it waits for anything else or ends.
@@ -1136,6 +1136,24 @@ impl Waiters {
             at = NEXT.at(slot).load(Ordering::Relaxed);
             wake_slot(slot as usize);
         }
+    }
+
+    /// Wake the one that has waited the longest, if any waits. It is not in the list then.
+    pub fn wake_one(&mut self) {
+        let (mut before, mut at) = (None, self.first);
+        if at == END {
+            return;
+        }
+        while let next = NEXT.at(at).load(Ordering::Relaxed)
+            && next != END
+        {
+            (before, at) = (Some(at), next);
+        }
+        match before {
+            Some(before) => NEXT.at(before).store(END, Ordering::Relaxed),
+            None => self.first = END,
+        }
+        wake_slot(at as usize);
     }
 }
 

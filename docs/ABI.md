@@ -203,7 +203,7 @@ and `len` for `ipc_reply`. A zero-length range needs no data pointer.
 | No. | Name | Arguments → value |
 |---|---|---|
 | 18 | `notify_create` | → handle to a new notification with `SEND`, `RECEIVE` and `REVOKE`, `TRANSFERABLE` |
-| 19 | `notify_signal` | `handle` (needs `SEND`), `bits` → 0. ORs `bits` into the notification's 64-bit word and wakes its waiters, also when nobody can wait on it any more. `bits` 0 (ABI 0.86, `INVALID_ARGUMENT` before) changes and wakes nothing and only asks if there is still somebody: `PEER_DEAD` when no capability with `RECEIVE` exists, so the program on the other side has ended |
+| 19 | `notify_signal` | `handle` (needs `SEND`), `bits` → 0. ORs `bits` into the notification's 64-bit word and wakes the thread that has waited the longest (whoever comes first takes all bits, so the others would find nothing), also when nobody can wait on it any more. `bits` 0 (ABI 0.86, `INVALID_ARGUMENT` before) changes and wakes nothing and only asks if there is still somebody: `PEER_DEAD` when no capability with `RECEIVE` exists, so the program on the other side has ended |
 | 20 | `notify_wait` | `handle` (needs `RECEIVE`), `deadline` → the bits that were set, now cleared. Waits while the word is 0 (deadline as for IPC). `PEER_DEAD` when the word is 0 and no capability that can signal exists |
 
 A notification carries no data and has no queue: signals before a wait are merged, never lost. IPC
