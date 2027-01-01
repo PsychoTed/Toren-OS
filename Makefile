@@ -157,6 +157,8 @@ SELECTOR_IMAGE := build/selector.img
 SELECTOR_SPARSE := build/selector.sparse
 SYSTEM_IMAGE := build/system.img
 SYSTEM_SPARSE := build/system.sparse
+# The system that the last built installer knows: one `make` for two ISOs builds only one installer.
+INSTALLED_SYSTEM := build/system.image
 # The kernel and the programs as they go on a disk or an ISO, without symbols, and the symbols of
 # each build (docs/TESTING.md, "Crash logs").
 PACKED := build/packed
@@ -313,6 +315,8 @@ update-file: esp-image
 installer: esp-image
 	TOREN_SELECTOR_IMAGE=$(abspath $(SELECTOR_SPARSE)) TOREN_SYSTEM_IMAGE=$(abspath $(SYSTEM_SPARSE)) RUSTFLAGS='$(SSE_RUSTFLAGS)' cargo build --locked --manifest-path user/Cargo.toml --release --target $(SSE_TARGET) -p $(INSTALLER)
 	python3 -I tools/system_size.py $(SYSTEM_IMAGE) $(SYSTEM_SPARSE) $(call user_program,$(INSTALLER))
+	cp $(SYSTEM_SPARSE) $(INSTALLED_SYSTEM)
+	truncate -s %4096 $(INSTALLED_SYSTEM)
 
 # The installer with a system for large slots only, for the case `install-nvme` (tests/run.sh), and that system: the files
 # `installer` and `system.image` in the folder TEST_INSTALLER. The system is a small one, in an image of that size.
@@ -377,8 +381,7 @@ define make_iso
 	$(if $(X11),cp $(addprefix $(X11)/,$(X11_PROGRAMS)) $(2)/boot/user/)
 	$(if $(X11),cp $(X11)/x11-licenses.txt $(2)/licenses/x11.txt)
 	# Whole pages, both of these: the installer reads them where the boot loader puts them (kernel/src/fs.rs).
-	cp $(SYSTEM_SPARSE) $(2)/boot/user/system.image
-	truncate -s %4096 $(2)/boot/user/system.image
+	cp $(INSTALLED_SYSTEM) $(2)/boot/user/system.image
 	$(if $(LINUX_APPS),cp $(LINUX_APPS_BUNDLE) $(2)/boot/user/linux-apps.bundle)
 	$(if $(LINUX_APPS),truncate -s %4096 $(2)/boot/user/linux-apps.bundle)
 	$(if $(LINUX_APPS),cp tools/app-bundle/licenses.txt $(2)/licenses/linux-apps.txt)
