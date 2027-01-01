@@ -89,6 +89,8 @@ pub enum MenuAction {
     Move(Program, Kind),
     /// This program is in the dock from now on, or not any more.
     Pin(Program, bool),
+    /// Put a shortcut to this program on the desktop.
+    Shortcut(Program),
     /// Remove the Windows program at this place in [`Menu::apps`], with its `C:`.
     Remove(usize),
     /// Open the file that it was asked about with the Windows program at this place in [`Menu::apps`].
@@ -98,15 +100,17 @@ pub enum MenuAction {
 }
 
 /// The answers to [`Question::Program`], for a Windows program and for any other, and to [`Question::Proton`].
-const WINDOWS_ANSWERS: [&str; 6] = [
+const WINDOWS_ANSWERS: [&str; 7] = [
     "menu-start-wine",
     "menu-start-proton",
     "menu-move-to",
     PIN,
+    SHORTCUT,
     "menu-remove-ask",
     "menu-power-cancel",
 ];
-const PROGRAM_ANSWERS: [&str; 3] = ["menu-move-to", PIN, "menu-power-cancel"];
+const PROGRAM_ANSWERS: [&str; 4] = ["menu-move-to", PIN, SHORTCUT, "menu-power-cancel"];
+const SHORTCUT: &str = "menu-shortcut";
 /// Of a program in the dock the same row takes it away.
 pub const PIN: &str = "dock-pin";
 pub const UNPIN: &str = "dock-unpin";
@@ -126,6 +130,8 @@ pub enum Question {
     Proton,
     /// Which app opens a file, and from now on others of its type: a Windows program, or this one of Toren's in [`APPS`].
     Open(Option<usize>),
+    /// Which program a new shortcut on the desktop is to.
+    Shortcut,
 }
 
 impl Question {
@@ -134,7 +140,7 @@ impl Question {
         match self {
             Question::Power(_) => 1,
             Question::Remove(_) => 3,
-            Question::Program(_) | Question::Move(_) | Question::Open(_) => 1,
+            Question::Program(_) | Question::Move(_) | Question::Open(_) | Question::Shortcut => 1,
             Question::Proton => 2,
         }
     }
@@ -143,7 +149,11 @@ impl Question {
     fn is_list(self) -> bool {
         matches!(
             self,
-            Question::Program(_) | Question::Move(_) | Question::Proton | Question::Open(_)
+            Question::Program(_)
+                | Question::Move(_)
+                | Question::Proton
+                | Question::Open(_)
+                | Question::Shortcut
         )
     }
 }
@@ -295,7 +305,7 @@ impl Menu {
                 Some(Question::Remove(_) | Question::Program(_) | Question::Move(_)) => {
                     self.confirm = None;
                 }
-                Some(Question::Open(_)) => (self.answer, self.scroll) = (0, 0),
+                Some(Question::Open(_) | Question::Shortcut) => (self.answer, self.scroll) = (0, 0),
                 _ => {}
             }
             self.cancel_hover();
@@ -411,6 +421,7 @@ impl Menu {
             Question::Move(_) => Kind::ALL.len(),
             Question::Proton => 3,
             Question::Open(own) => self.apps.openers().count() + usize::from(own.is_some()) + 1,
+            Question::Shortcut => self.tree.programs().count() + 1,
         }
     }
 
@@ -448,6 +459,13 @@ impl Menu {
         self.opened = false;
         self.ask(Question::Open(own));
         true
+    }
+
+    /// Ask which program a new shortcut is to.
+    pub fn ask_program(&mut self) {
+        self.close();
+        self.open();
+        self.ask(Question::Shortcut);
     }
 
     /// Ask whether to get Proton for a program that did not start without it.
@@ -605,9 +623,15 @@ impl Menu {
     /// The rows of the right pane.
     pub fn lines(&self) -> impl Iterator<Item = Line> + '_ {
         let opener = match self.confirm {
-            Some(Question::Open(own)) => Some(self.opener_lines(own)),
+            Some(Question::Open(own)) => {
+                let programs = self.apps.openers().map(Program::Installed);
+                Some((programs.chain(own.map(Program::Own)), "menu-open-question"))
+            }
             _ => None,
         };
+        let opener = opener.map(|(programs, question)| self.program_lines(programs, question));
+        let shortcut = (self.confirm == Some(Question::Shortcut))
+            .then(|| self.program_lines(self.tree.programs(), "menu-shortcut-question"));
         let choice = self.choice_lines();
         let confirm = self.confirm.and_then(|question| {
             let (first, more, yes) = match question {
@@ -672,6 +696,7 @@ impl Menu {
             .into_iter()
             .flatten()
             .chain(opener.into_iter().flatten())
+            .chain(shortcut.into_iter().flatten())
             .chain(choice.into_iter().flatten())
             .chain(tree.into_iter().flatten())
     }
@@ -713,10 +738,12 @@ impl Menu {
         Some(headings.into_iter().flatten().chain(answers))
     }
 
-    /// The rows of [`Question::Open`].
-    fn opener_lines(&self, own: Option<usize>) -> impl Iterator<Item = Line> + '_ {
-        let programs = self.apps.openers().map(Program::Installed);
-        let programs = programs.chain(own.map(Program::Own));
+    /// The rows of [`Question::Open`] and [`Question::Shortcut`]: programs to choose from.
+    fn program_lines(
+        &self,
+        programs: impl Iterator<Item = Program>,
+        question: &'static str,
+    ) -> impl Iterator<Item = Line> {
         let cancel = Line::Entry {
             label: "menu-power-cancel",
             selected: false,
@@ -730,7 +757,7 @@ impl Menu {
             }
             line
         });
-        core::iter::once(Line::Heading("menu-open-question")).chain(answers)
+        core::iter::once(Line::Heading(question)).chain(answers)
     }
 
     /// One trace line for a test that walks the menu by keyboard
@@ -822,6 +849,12 @@ impl Menu {
             self.close();
             return action;
         }
+        if question == Question::Shortcut {
+            let answer = row.checked_sub(question.headings())?;
+            let program = self.tree.programs().nth(answer);
+            self.close();
+            return program.map(MenuAction::Shortcut);
+        }
         if question.is_list() {
             let answer = row.checked_sub(question.headings())?;
             return self.choose(question, answer);
@@ -863,6 +896,10 @@ impl Menu {
                 PIN => {
                     self.confirm = None;
                     return Some(MenuAction::Pin(program, !self.is_pinned(program)));
+                }
+                SHORTCUT => {
+                    self.close();
+                    return Some(MenuAction::Shortcut(program));
                 }
                 "menu-remove-ask" => {
                     if let Program::Installed(app) = program {
@@ -1394,9 +1431,9 @@ mod tests {
             assert!(menu.right_button(row(1), b, o, down));
         }
         assert_eq!(menu.confirm, Some(Question::Program(Program::Installed(1))));
-        assert_eq!((menu.lines().count(), menu.line_count()), (4, 4));
+        assert_eq!((menu.lines().count(), menu.line_count()), (5, 5));
         for down in [true, false] {
-            menu.pointer(row(3), b, o, down);
+            menu.pointer(row(4), b, o, down);
         }
         assert_eq!(menu.confirm, None);
         assert!(menu.right_button(row(0), b, o, true) && menu.confirm.is_none());
@@ -1407,7 +1444,7 @@ mod tests {
             (WINE_ROWS, WINE_ROWS)
         );
         for down in [true, false] {
-            assert_eq!(menu.pointer(row(5), b, o, down), (true, None));
+            assert_eq!(menu.pointer(row(6), b, o, down), (true, None));
         }
         assert_eq!(menu.confirm, Some(Question::Remove(0)));
         let lines: Vec<_> = menu.lines().collect();
@@ -1453,8 +1490,10 @@ mod tests {
         assert_eq!(answer(&program, 1), start(Engine::Proton));
         let to = Question::Move(Program::Installed(0));
         assert_eq!(answer(&program, 2), (None, Some(to)));
-        assert_eq!(answer(&program, 4), (None, Some(Question::Remove(0))));
-        assert_eq!(answer(&program, 5), (None, None));
+        let shortcut = Some(MenuAction::Shortcut(Program::Installed(0)));
+        assert_eq!(answer(&program, 4), (shortcut, None));
+        assert_eq!(answer(&program, 5), (None, Some(Question::Remove(0))));
+        assert_eq!(answer(&program, 6), (None, None));
         let proton = Menu::ask_proton;
         let library = crate::apps::installer().unwrap();
         let get = MenuAction::Launch {
@@ -1528,6 +1567,27 @@ mod tests {
         assert_eq!(names(&menu), all);
         // Nothing to choose from: only Toren's apps, or apps that open no files.
         assert!(!menu_with(&["org.kde.Zoo"]).ask_opener(Some(1)));
+    }
+
+    #[test]
+    fn a_new_shortcut_is_to_any_program() {
+        let mut menu = menu_with(&["org.kde.Zoo", "windows.a/A"]);
+        menu.ask_program();
+        // The list of programs may be old.
+        assert!(menu.visible && menu.opened);
+        let all: Vec<_> = menu.tree.programs().collect();
+        assert!(all.contains(&Program::Installed(0)) && all.contains(&Program::Installed(1)));
+        assert_eq!(menu.line_count(), all.len() + 2);
+        assert_eq!(menu.lines().count(), menu.line_count());
+        tap(&mut menu, DOWN);
+        let action = tap(&mut menu, ENTER);
+        assert_eq!(action, Some(MenuAction::Shortcut(all[1])));
+        assert!(!menu.visible);
+        // The last answer is no.
+        menu.ask_program();
+        tap(&mut menu, UP);
+        assert_eq!(tap(&mut menu, ENTER), None);
+        assert!(!menu.visible);
     }
 
     #[test]

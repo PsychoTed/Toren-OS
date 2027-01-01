@@ -59,6 +59,11 @@ fn every_pick_kind_roundtrips_with_its_own_op() {
         (PickRequest::open_folder(true), PickTexts::NONE),
         (PickRequest::recent_files(), PickTexts::NONE),
         (PickRequest::show_rights(), PickTexts::NONE),
+        (PickRequest::choose_program(), PickTexts::NONE),
+        (
+            PickRequest::start_program(),
+            texts("windows.a/Start/My game", "", ""),
+        ),
         (PickRequest::app_data(), PickTexts::NONE),
         (PickRequest::open_in_app(), texts("Photos/a.png", "", "")),
         (PickRequest::open_in_app(), texts(&path, "files", "")),
@@ -133,6 +138,9 @@ fn combinations_the_constructors_never_build_are_rejected() {
         ),
         (PickRequest::home(), texts("a//b", "", "")),
         (PickRequest::home(), texts("home/../b", "", "")),
+        (PickRequest::choose_program(), texts("a", "", "")),
+        (PickRequest::start_program(), texts("", "", "")),
+        (PickRequest::start_program(), texts("a\nb", "", "")),
         (PickRequest::show_folder(), texts("/a", "", "")),
         (PickRequest::show_folder(), texts("a/..", "", "")),
         (PickRequest::show_folder(), texts("", "", "")),
@@ -246,6 +254,7 @@ fn pick_events_roundtrip() {
     for (serial, kind, name) in [
         (3, ObjectKind::File, "notes.txt"),
         (u64::MAX, ObjectKind::Folder, long.as_str()),
+        (4, ObjectKind::Shortcut, "Mines"),
     ] {
         let message = CompositorMessage {
             generation: 9,
@@ -317,7 +326,7 @@ fn invalid_pick_events_are_rejected() {
     let len = chosen(1).encode_chosen(&mut bytes, "Docs").unwrap();
     let shape = HEADER_SIZE + 16;
     let mut bad = bytes[..len].to_vec();
-    bad[shape] = 2; // unknown kind
+    bad[shape] = 3; // unknown kind
     assert_eq!(CompositorMessage::decode(&bad), Err(DecodeError::Value));
     let mut bad = bytes[..len].to_vec();
     bad[shape + 4] = 3; // length disagrees with the text

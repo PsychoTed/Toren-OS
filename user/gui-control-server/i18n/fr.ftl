@@ -52,6 +52,10 @@ menu-proton-question = Obtenir Proton ?
 menu-proton-why = Il dessine avec Direct3D
 menu-proton-get = Obtenir Proton
 menu-open-question = Ouvrir ce type avec
+menu-shortcut = Mettre sur le bureau
+menu-shortcut-question = Raccourci vers
+shortcut-no-program = Le programme de ce raccourci n’est pas installé
+shortcut-not-made = Le raccourci vers { $app } n’a pas pu être créé
 
 # Secure attention view (Ctrl+Alt+Del): the letter in brackets is the key.
 trusted-reset-appearance = Rétablir le style (T)

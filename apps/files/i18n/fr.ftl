@@ -11,6 +11,7 @@ menu = Menu
 
 new-folder = Nouveau dossier
 new-document = Nouveau document texte
+new-shortcut = Nouveau raccourci
 open = Ouvrir
 show-in-files = Afficher dans Fichiers
 open-with = Ouvrir avec…
@@ -58,6 +59,7 @@ kind-folder = Dossier
 kind-file = Fichier
 kind-typed = Fichier { $type }
 kind-link = Lien
+kind-shortcut = Raccourci
 size-bytes = { $n } o
 size-kb = { $n } Ko
 size-mb = { $n } Mo
@@ -84,6 +86,7 @@ links-skipped = Copié, mais sans { $n ->
 }.
 no-app = Aucune appli ne peut encore ouvrir « { $name } ».
 not-opened = Impossible d’ouvrir « { $name } ».
+no-choice = Le choix d’un programme ne peut pas s’ouvrir maintenant.
 link-closed = C’est un lien créé par un programme Linux. Fichiers ne suit pas les liens.
 
 error-not-found = Il n’est plus là.

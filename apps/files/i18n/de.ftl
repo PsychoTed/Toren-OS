@@ -11,6 +11,7 @@ menu = Menü
 
 new-folder = Neuer Ordner
 new-document = Neues Textdokument
+new-shortcut = Neue Programmverknüpfung
 open = Öffnen
 show-in-files = In Dateien zeigen
 open-with = Öffnen mit…
@@ -58,6 +59,7 @@ kind-folder = Ordner
 kind-file = Datei
 kind-typed = { $type }-Datei
 kind-link = Verknüpfung
+kind-shortcut = Programmverknüpfung
 size-bytes = { $n } B
 size-kb = { $n } KB
 size-mb = { $n } MB
@@ -84,6 +86,7 @@ links-skipped = Kopiert, aber ohne { $n ->
 }.
 no-app = Noch keine App kann „{ $name }“ öffnen.
 not-opened = „{ $name }“ konnte nicht geöffnet werden.
+no-choice = Die Programmauswahl kann jetzt nicht geöffnet werden.
 link-closed = Das ist eine Verknüpfung eines Linux-Programms. Dateien folgt keinen Verknüpfungen.
 
 error-not-found = Es ist nicht mehr da.

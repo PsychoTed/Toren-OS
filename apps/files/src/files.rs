@@ -7,17 +7,19 @@ use crate::format::{self, Column, Thrown, in_system, leaf, parent};
 use crate::icons::Icon;
 use crate::ids;
 use crate::work::{Work, inside, join};
+use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::time::Duration;
 use toren_gui::Size;
 use toren_gui::app::{
-    Activity, App, Element, EntryKind, FileError, Header, Home, HomeEntry, Key, KeyEvent,
+    Activity, App, Element, EntryKind, FileError, Header, Home, HomeEntry, Image, Key, KeyEvent,
     Modifiers, MsgId, Named, PickError, SystemLock, SystemSaved, Task, Text, Timer, WindowSpec,
     after, every,
 };
-use toren_gui_proto::installed::is_windows_program;
+use toren_gui_proto::installed::{EDGE, is_windows_program};
+use toren_gui_proto::shortcut::{self, Shortcut};
 
 /// What a place in the sidebar shows, and what the window shows now.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -140,6 +142,10 @@ pub enum Msg {
     Sort(Column),
     NewFolder,
     NewDocument,
+    /// Have the user choose a program for a shortcut.
+    NewShortcut,
+    /// It is made: the program's name, and what the file holds.
+    Shortcut(String, Vec<u8>),
     Rename,
     Type(char),
     Erase,
@@ -273,6 +279,8 @@ pub struct Files {
     started: bool,
     /// The window is the desktop itself, and this large. It stays in its folder.
     pub desktop: Option<Size>,
+    /// What the shortcuts on the desktop show, by name.
+    pub shortcuts: BTreeMap<Vec<u8>, Seen>,
 }
 
 impl Default for Files {
@@ -302,6 +310,7 @@ impl Default for Files {
             forward: Vec::new(),
             started: false,
             desktop: None,
+            shortcuts: BTreeMap::new(),
         }
     }
 }
@@ -610,6 +619,7 @@ impl Files {
                 self.entries = entries;
                 self.sort(selected);
                 self.read_changes();
+                self.read_shortcuts();
                 Task::None
             }
             Err(FileError::NotFound) if self.desktop.is_some() && !self.at_top() => {
@@ -631,6 +641,62 @@ impl Files {
                 self.entries.clear();
                 self.selected = None;
                 self.failed(error)
+            }
+        }
+    }
+
+    /// The pictures of the shortcuts on the desktop, of those that are new or have changed.
+    fn read_shortcuts(&mut self) {
+        let Some(home) = self.home.as_ref().filter(|_| self.desktop.is_some()) else {
+            return;
+        };
+        let mut old = core::mem::take(&mut self.shortcuts);
+        for entry in self.entries.iter().filter(|entry| is_shortcut(entry)) {
+            let state = (entry.size, entry.modified_ns);
+            let seen = old.remove(&entry.name).filter(|seen| seen.state == state);
+            let seen = seen.unwrap_or_else(|| {
+                let file = home.read_file(&join(&self.folder, &entry.name), shortcut::MOST);
+                let picture = file.ok().and_then(|file| {
+                    let picture = Shortcut::decode(&file)?.0.picture;
+                    Image::from_rgba(EDGE as u32, EDGE as u32, picture.to_vec())
+                });
+                Seen { state, picture }
+            });
+            self.shortcuts.insert(entry.name.clone(), seen);
+        }
+    }
+
+    /// Put a shortcut that the system made in the folder.
+    fn make_shortcut(&mut self, name: &str, bytes: &[u8]) -> Task {
+        let Some(home) = self.home.as_ref() else {
+            return Task::None;
+        };
+        let name = [name, shortcut::ENDING].concat();
+        let name = format::free_name(name.as_bytes(), &self.entries);
+        let made = home.make_file(&join(&self.folder, &name), bytes);
+        let is_made = made.is_ok();
+        let task = self.after(made);
+        if is_made {
+            self.select(Some(&name));
+        }
+        task
+    }
+
+    /// Start the program that a shortcut is to.
+    fn start_shortcut(&mut self, index: usize) -> Task {
+        let (Some(home), Some(entry)) = (self.home.as_ref(), self.entries.get(index)) else {
+            return Task::None;
+        };
+        self.opening = entry.name.clone();
+        let file = home.read_file(&join(&self.folder, &entry.name), shortcut::MOST);
+        let id = file
+            .ok()
+            .and_then(|file| Shortcut::decode(&file).map(|(shortcut, _)| shortcut.id.into()));
+        match id {
+            Some(id) => Task::StartProgram(id),
+            None => {
+                self.not_opened(PickError::Failed);
+                Task::None
             }
         }
     }
@@ -709,6 +775,7 @@ impl Files {
                 self.entries = entries;
                 self.sort(None);
                 self.read_changes();
+                self.read_shortcuts();
                 Task::ScrollTo("files", 0)
             }
             Err(error) => self.after(Err(error)),
@@ -910,13 +977,21 @@ impl Files {
                 if what == Naming::NewDocument && !name.contains(&b'.') {
                     name.extend(b".txt");
                 }
+                // The desktop does not show it, so it did not ask for it either.
+                if let Naming::Old(old) = &what
+                    && self.desktop.is_some()
+                    && without_ending(old).is_some()
+                    && without_ending(&name).is_none()
+                {
+                    name.extend(shortcut::ENDING.as_bytes());
+                }
                 let to = join(&self.folder, &name);
                 // A path would put it in another folder.
                 let result = match &what {
                     _ if name.contains(&b'/') => Err(FileError::InvalidName),
                     Naming::Old(old) => home.rename(&join(&self.folder, old), &to),
                     Naming::NewFolder => home.make_folder(&to),
-                    Naming::NewDocument => home.make_file(&to),
+                    Naming::NewDocument => home.make_file(&to, &[]),
                 };
                 if let Err(error) = result
                     && error != FileError::Revoked
@@ -973,6 +1048,7 @@ impl Files {
     fn not_opened(&mut self, why: PickError) {
         let (id, error) = match why {
             PickError::NoApp => (ids::NO_APP, false),
+            _ if self.opening.is_empty() => (ids::NO_CHOICE, true),
             _ => (ids::NOT_OPENED, true),
         };
         let text = Text::id(id).with("name", format::name(&self.opening));
@@ -1002,7 +1078,8 @@ impl Files {
     /// The selected entry is a file that could be a program. Only starting it tells whether it is one.
     pub fn may_start(&self) -> bool {
         let entry = self.selected.and_then(|index| self.entries.get(index));
-        self.ready() && !self.private() && entry.is_some_and(|entry| entry.kind == EntryKind::File)
+        let is_file = |entry: &HomeEntry| entry.kind == EntryKind::File && !is_shortcut(entry);
+        self.ready() && !self.private() && entry.is_some_and(is_file)
     }
 
     /// Its start is not locked in as that of others is, and a double click asks for it too.
@@ -1035,6 +1112,7 @@ impl Files {
                 self.notice = Some((text.with("name", format::name(&entry.name)), false));
                 Task::None
             }
+            EntryKind::File if is_shortcut(entry) => self.start_shortcut(index),
             // The system asks first.
             EntryKind::File if starts_in_wine(entry) => self.open_with(index, Task::StartFile),
             EntryKind::File => self.open_with(index, Task::OpenInApp),
@@ -1044,6 +1122,24 @@ impl Files {
             }
         }
     }
+}
+
+/// A shortcut as it was read.
+pub struct Seen {
+    /// The file's size and time then.
+    state: (u64, u64),
+    pub picture: Option<Image>,
+}
+
+/// It has the name of a shortcut.
+pub fn is_shortcut(entry: &HomeEntry) -> bool {
+    entry.kind == EntryKind::File && entry.name.ends_with(shortcut::ENDING.as_bytes())
+}
+
+/// The name without the end that says what it is, which the desktop leaves out.
+pub fn without_ending(name: &[u8]) -> Option<&[u8]> {
+    let name = name.strip_suffix(shortcut::ENDING.as_bytes())?;
+    (!name.is_empty()).then_some(name)
 }
 
 fn starts_in_wine(entry: &HomeEntry) -> bool {
@@ -1226,6 +1322,15 @@ impl App for Files {
                 let selected = self.chosen().map(|e| e.name.clone());
                 self.sort(selected);
             }
+            Msg::NewShortcut if self.ready() => {
+                // A refusal is about this.
+                self.opening = Vec::new();
+                return Task::ChooseProgram;
+            }
+            Msg::Shortcut(name, bytes) if self.desktop.is_some() => {
+                return self.make_shortcut(&name, &bytes);
+            }
+            Msg::Shortcut(..) => {}
             Msg::NewFolder | Msg::NewDocument if self.ready() => {
                 self.notice = None;
                 let what = match message {
@@ -1242,7 +1347,11 @@ impl App for Files {
                 if let Some(entry) = self.chosen() {
                     // A name that is not text cannot be edited; the new one
                     // starts empty.
-                    let text = String::from_utf8(entry.name.clone()).unwrap_or_default();
+                    let name = match without_ending(&entry.name) {
+                        Some(name) if self.desktop.is_some() => name,
+                        _ => &entry.name,
+                    };
+                    let text = String::from_utf8(name.to_vec()).unwrap_or_default();
                     self.ask = Some(Ask::Name {
                         what: Naming::Old(entry.name.clone()),
                         text,
@@ -1329,6 +1438,7 @@ impl App for Files {
             Msg::Step => return self.step(),
             Msg::NewFolder
             | Msg::NewDocument
+            | Msg::NewShortcut
             | Msg::Rename
             | Msg::Remove
             | Msg::RemoveForGood
@@ -1346,6 +1456,7 @@ impl App for Files {
             // A command that cannot be used now.
             Msg::NewFolder
             | Msg::NewDocument
+            | Msg::NewShortcut
             | Msg::OpenWith
             | Msg::Start
             | Msg::Rename
@@ -1420,6 +1531,10 @@ impl App for Files {
 
     fn home_opened(&self, result: Result<Home, PickError>) -> Option<Msg> {
         Some(Msg::Opened(result))
+    }
+
+    fn shortcut(&self, name: String, bytes: Vec<u8>) -> Option<Msg> {
+        Some(Msg::Shortcut(name, bytes))
     }
 
     fn system_opened(&self, result: Result<Home, PickError>) -> Option<Msg> {

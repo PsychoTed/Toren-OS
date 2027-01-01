@@ -1,6 +1,6 @@
 # GUI control protocol
 
-Protocol 2, version 26, with the 16-byte little-endian IPC header. Length counts
+Protocol 2, version 27, with the 16-byte little-endian IPC header. Length counts
 bytes after the header. Flags and padding are zero. The first eight payload
 bytes carry the connection generation.
 
@@ -307,8 +307,10 @@ for exactly the chosen object.
 | 56 | Client to compositor | OpenWith | as 51 (protocol 23) |
 | 57 | Client to compositor | ShowFolder | as 35, name = a folder in Downloads (protocol 24), or Files' path below the home, at most 319 bytes (protocol 26) |
 | 58 | Client to compositor | ShowRights | as 35, no name (protocol 25) |
+| 59 | Client to compositor | StartProgram | as 35, name = a program's id, 1 to 255 bytes (protocol 27) |
+| 60 | Client to compositor | ChooseProgram | as 35, no name (protocol 27) |
 | 39 | Compositor to client | PickStarted | serial u64 (nonzero) |
-| 40 | Compositor to client | FileChosen | serial u64, kind u32 (File 0, Folder 1), name length u32, then the name; one capability in IPC slot zero |
+| 40 | Compositor to client | FileChosen | serial u64, kind u32 (File 0, Folder 1, Shortcut 2), name length u32, then the name; one capability in IPC slot zero |
 | 41 | Compositor to client | PickEnded | serial u64, reason u64 (Done 0, Cancelled 1, NotAllowed 2, Unavailable 3) |
 
 Flags: bit 0 read-write, bit 1 multiple; other bits are zero. The lengths
@@ -383,6 +385,12 @@ be such a path too, with the place in front (`home:Desktop/Letters`).
 ShowRights (op 58, version 25, ADR-0065) is for Toren's Settings app alone: the powerbox opens the
 list of what every app may do. The same rule about a key or a button press holds, and Settings
 neither sees the list nor hears what the user changes there.
+
+StartProgram and ChooseProgram (ops 59 and 60, version 27, ADR-0082) are for Files alone, and need a key or a button
+press in the last second. The first starts the program that a shortcut has. The second has the user choose a program in the
+Apps menu, for a new shortcut. The answer is `StateRequested` or a rejection. The shortcut comes to the desktop's own window
+as a FileChosen of the kind Shortcut, with the program's name and a memory object to read, which holds what
+`shortcut.rs` says. No PickEnded follows, and one also comes when the user makes a shortcut in the menu.
 
 The texts are not part of the decoded enums: `ClientEvent::Pick` holds the
 kind and flags, `CompositorEvent::FileChosen` the serial and kind. The
