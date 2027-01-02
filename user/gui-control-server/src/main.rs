@@ -116,6 +116,9 @@ mod secure_places;
 mod unlock_view;
 #[cfg(target_os = "none")]
 mod unlock_worker;
+#[cfg(any(target_os = "none", test))]
+#[cfg_attr(test, allow(dead_code))]
+mod update_note;
 #[cfg(target_os = "none")]
 mod volume_paint;
 #[cfg(any(target_os = "none", test))]
@@ -422,12 +425,18 @@ mod target {
             .is_some()
             .then(|| start.capability("sound"))
             .flatten();
+        // What there is to say about updates (ADR-0058 section 8).
+        let updates = pixels
+            .managed
+            .is_some()
+            .then(|| start.capability("updates"))
+            .flatten();
         serve(
             connections,
             input,
             (launcher, installed),
             (power, files, layout),
-            [settings, wifi, sound],
+            [settings, wifi, sound, updates],
             [powerbox, windows],
             &mut pixels,
         )
@@ -695,7 +704,7 @@ mod target {
         input: Option<Handle>,
         (launcher, installed): (Option<Endpoint>, Option<Handle>),
         (power, files, layout): (Option<Handle>, Option<UnlockWays>, Layout),
-        [settings, wifi, sound]: [Option<Handle>; 3],
+        [settings, wifi, sound, updates]: [Option<Handle>; 4],
         [powerbox, windows]: [Option<OwnedHandle>; 2],
         pixels: &mut NativePixels<'_>,
     ) -> Result<(), SessionError> {
@@ -765,6 +774,11 @@ mod target {
             }
             worker.ok()
         });
+        if let Some(service) = updates
+            && super::update_note::start(service, notification).is_err()
+        {
+            let _ = debug_write("gui-control-server: no word about updates (worker)\n");
+        }
         if wifi.is_none()
             && let Some(managed) = pixels.managed.as_deref_mut()
         {
@@ -880,7 +894,12 @@ mod target {
                 let notice_deadline = if trusted.get() {
                     None
                 } else {
-                    pixels.expire_notice()?
+                    let deadline = pixels.expire_notice()?;
+                    if pixels.say_update()? {
+                        pixels.expire_notice()?
+                    } else {
+                        deadline
+                    }
                 };
                 let trial_deadline = if trusted.get() {
                     None
@@ -6498,6 +6517,40 @@ mod target {
                 }
             }
             Ok(())
+        }
+
+        /// Say what there is to say about updates, when nothing else is in the way: not over a film. Returns whether it did.
+        fn say_update(&mut self) -> Result<bool, Error> {
+            use super::update_note::{BLIND, NEWER, SHOW_NS, waiting};
+            use core::fmt::Write;
+            use toren_update::watch::Status;
+            let status = waiting(false);
+            let is_free = |managed: &Managed| {
+                managed.notice.is_none() && managed.layout.fullscreen_top().is_none()
+            };
+            if status == Status::Quiet || !self.managed.as_deref().is_some_and(is_free) {
+                return Ok(false);
+            }
+            let mut what = TextLine {
+                bytes: [0; 64],
+                len: 0,
+            };
+            let message = match waiting(true) {
+                Status::Quiet => return Ok(false),
+                Status::Newer(version) => {
+                    let _ = write!(what, "{version}");
+                    NEWER
+                }
+                Status::Blind(days) => {
+                    let _ = write!(what, "{days}");
+                    BLIND
+                }
+            };
+            self.show_notice(message, what.as_str(), SHOW_NS, true)?;
+            let _ = debug_write("gui-desktop: says ");
+            let _ = debug_write(message);
+            let _ = debug_write("\n");
+            Ok(true)
         }
 
         /// Hide the notice once its time is up, and say that an app starts when no other notice is in the way. Returns when

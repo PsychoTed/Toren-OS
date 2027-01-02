@@ -44,6 +44,15 @@ class Machine(update_file.Machine):
         self.wait(rb"update-check: TEST " + what + rb"\n", start, 60)
         update_file.say(f"ok: {what.decode()}")
 
+    def tells(self, message):
+        """The line that the user sees. The desktop asks half a minute after its start, and then less and less often."""
+        self.wait(rb"gui-desktop: says " + message + rb"\r?\n", 0, 120)
+        update_file.say(f"ok: the desktop says {message.decode()}")
+        # For a human: a picture of it.
+        if pictures := os.environ.get("UPDATE_PICTURES"):
+            time.sleep(1)
+            self.command(f"screendump {pictures}/{message.decode()}.ppm")
+            time.sleep(1)
 
 
 def serve(answer):
@@ -89,6 +98,7 @@ def check(out, program, notices, *qemu):
     with Machine(out, "newer", qemu, disk, DISK) as pc:
         pc.says(rb"right, Newer\(Version\(\[0, 99, 0\]\)\)")
         pc.wait(rb"update-check: there is a newer version, Toren OS 0\.99\.0", 0, 10)
+        pc.tells(rb"update-found")
     # A right notice, but from before the one that it has seen: somebody may be hiding the newer version.
     shutil.copy(notices / "before", answer)
     with Machine(out, "older-notice", qemu, disk, DISK) as pc:
@@ -99,6 +109,7 @@ def check(out, program, notices, *qemu):
         pc.says(rb"no answer, Quiet", before=ONLINE)
     with Machine(out, "blind", qemu, disk, DISK, days=31) as pc:
         pc.says(rb"no answer, Blind\(31\)", before=ONLINE)
+        pc.tells(rb"update-blind")
     return 0
 
 

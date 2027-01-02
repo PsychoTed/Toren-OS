@@ -11,6 +11,7 @@ use crate::protections::{Protections, Wishes};
 use crate::security::{self, Security};
 use crate::theme;
 use crate::time::{Reading, Time};
+use crate::updates::Updates;
 use std::sync::{Arc, Mutex};
 use toren_gui::Size;
 use toren_gui::app::*;
@@ -178,7 +179,7 @@ fn open_page<L: Fn() -> Option<Values>>(
     let now = Arc::new(Mutex::new(("en", Layout::Us)));
     let locale = logs.clone().map(|calls| locale(calls, now));
     Ui::new(
-        Page::new(look, worker, None, time, locale, (None, None), logs),
+        Page::new(look, worker, None, time, locale, (None, None), None, logs),
         environment,
         size,
     )
@@ -961,6 +962,7 @@ impl LocalePage {
             Some(time),
             Some(locale),
             (None, None),
+            None,
             Some(other),
         );
         let mut ui = Ui::new(page, environment, THEMES).unwrap();
@@ -1108,6 +1110,7 @@ impl DisplayPage {
             Some(time),
             Some(locale),
             (Some(network), None),
+            None,
             Some(logs),
         );
         let mut ui = Ui::new(page, environment, THEMES).unwrap();
@@ -1258,7 +1261,7 @@ impl ProtectionPage {
             None => (Some(Network::new(wishes)), None),
             Some(_) => (None, Some(Security::new(wishes))),
         };
-        let page = Page::new(look, None, None, None, None, pages, logs);
+        let page = Page::new(look, None, None, None, None, pages, None, logs);
         let mut ui = Ui::new(page, environment, THEMES).unwrap();
         go(&mut ui, 1);
         let time = std::time::Duration::ZERO;
@@ -1851,5 +1854,110 @@ fn the_protection_pages_fit_in_every_language() {
                 press(page, 0);
             }
         }
+    }
+}
+
+/// The page Updates, just opened: what it asks for, and what the settings service says.
+fn updates_page(
+    language: &'static str,
+    has_key: bool,
+    saved: Option<bool>,
+) -> (
+    Ui<Page<ReadLook, Calls, LogCalls>>,
+    LogCalls,
+    Arc<Mutex<Option<bool>>>,
+) {
+    let environment = Environment {
+        language,
+        translations: &crate::TRANSLATIONS,
+        keyboard: Layout::Us,
+        palette: Palette::NIGHT,
+        fonts: Vec::new(),
+    };
+    let (calls, saved) = (LogCalls::default(), Arc::new(Mutex::new(saved)));
+    let read = saved.clone();
+    let updates = Updates::new(calls.clone(), has_key, move || *read.lock().unwrap());
+    let look: ReadLook = || Some(look());
+    let logs = Some(LogCalls::default());
+    let page = Page::new(
+        look,
+        None,
+        None,
+        None,
+        None,
+        (None, None),
+        Some(updates),
+        logs,
+    );
+    let mut ui = Ui::new(page, environment, THEMES).unwrap();
+    go(&mut ui, 1);
+    (ui, calls, saved)
+}
+
+#[test]
+fn the_switch_for_updates_turns_when_the_choice_is_saved() {
+    let (mut ui, calls, saved) = updates_page("en", true, Some(false));
+    let mut time = std::time::Duration::ZERO;
+    let mut answer = |ui: &mut Ui<_>, answer| {
+        calls.0.lock().unwrap().1.push(answer);
+        for _ in 0..2 {
+            ui.tick(time);
+            time += std::time::Duration::from_secs(1);
+        }
+        std::mem::take(&mut calls.0.lock().unwrap().0)
+    };
+    let is_on = |ui: &Ui<_>| ui.semantics().iter().find_map(|n| n.checked);
+    let press = |ui: &mut Ui<Page<ReadLook, Calls, LogCalls>>| {
+        let mut nodes = ui.semantics().into_iter();
+        let at = nodes.find(|n| n.checked.is_some()).unwrap().bounds;
+        let (x, y) = (at.x as i32 + 9, (at.y + at.height / 2) as i32);
+        ui.pointer(x, y, Pointer::Press(Button::Primary));
+        ui.pointer(x, y, Pointer::Release(Button::Primary));
+    };
+    assert_eq!(is_on(&ui), Some(false));
+    press(&mut ui);
+    // A second press before the answer changes nothing.
+    press(&mut ui);
+    assert_eq!(is_on(&ui), Some(false));
+    *saved.lock().unwrap() = Some(true);
+    let asked = answer(&mut ui, Some(logs::Answer::Setting(true)));
+    assert_eq!(asked, [logs::Request::Updates(true)]);
+    assert_eq!((is_on(&ui), status(&ui).as_str()), (Some(true), ""));
+    // It could not be saved.
+    press(&mut ui);
+    let asked = answer(&mut ui, Some(logs::Answer::Setting(false)));
+    assert_eq!(asked, [logs::Request::Updates(false)]);
+    assert_eq!(is_on(&ui), Some(true));
+    assert!(status(&ui).starts_with("The choice could not be saved"));
+
+    // Without an answer about the setting, a press would not know what to ask for.
+    let (mut ui, calls, _) = updates_page("en", true, None);
+    assert!(!status(&ui).is_empty());
+    press(&mut ui);
+    assert!(calls.0.lock().unwrap().0.is_empty());
+}
+
+#[test]
+fn the_updates_page_fits_and_says_when_it_has_no_key_in_every_language() {
+    for language in ["en", "sv", "de", "fr"] {
+        let labels = |has_key| {
+            let (ui, ..) = updates_page(language, has_key, Some(true));
+            let nodes = ui.semantics();
+            for node in &nodes {
+                let b = node.bounds;
+                let (right, bottom) = (b.x + b.width, b.y + b.height);
+                let is_inside = right <= THEMES.width as _ && bottom <= THEMES.height as _;
+                assert!(is_inside, "{language}: {node:?}");
+            }
+            let labels = nodes.iter().filter(|n| n.role == SemanticRole::Label);
+            for label in labels.clone() {
+                // About 59 letters fit on a line of the smallest window, and a line is 22 high.
+                let lines = label.name.chars().count().div_ceil(59);
+                let height = label.bounds.height as usize;
+                assert!(lines * 22 <= height, "{language}: {}", label.name);
+            }
+            labels.count()
+        };
+        assert_eq!(labels(false), labels(true) + 1, "{language}");
     }
 }
