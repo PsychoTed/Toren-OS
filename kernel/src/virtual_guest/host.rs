@@ -2,6 +2,7 @@
 //! Starts `vm-host`, the program that runs the driver VM (docs/DRIVER_VM.md), when the boot medium has a
 //! guest for it. The ordinary images have none yet.
 
+use super::packages::Fetched;
 use crate::arch::pci::{self, Purpose};
 use crate::cap::{Endpoint, Object, Table, rights};
 use crate::mm::PAGE_SIZE;
@@ -71,6 +72,16 @@ fn guest() -> Option<[BootModuleGrant<'static>; 2]> {
     files(LINUX, RAMDISK)
 }
 
+/// Does the system have this guest itself? Then no package takes its place.
+pub(crate) fn is_built_in(guest: &str) -> bool {
+    match guest {
+        "graphics" => files(GRAPHICS_LINUX, GRAPHICS_RAMDISK),
+        "sound" => files(SOUND_LINUX, SOUND_RAMDISK),
+        _ => self::guest(),
+    }
+    .is_some()
+}
+
 fn files(linux: &'static str, ramdisk: &'static str) -> Option<[BootModuleGrant<'static>; 2]> {
     Some([
         BootModuleGrant::find(linux, "linux", MAX_LINUX)?,
@@ -118,7 +129,7 @@ pub(crate) fn exposed_card() -> Option<bool> {
 }
 
 /// How often in a row a guest is started again at once after it has ended.
-const MAX_RESTARTS: u32 = 3;
+pub(super) const MAX_RESTARTS: u32 = 3;
 
 /// The ordinary boot.
 pub(crate) fn start_at_boot() {
@@ -246,7 +257,7 @@ fn runs(process: &Arc<crate::process::Process>, only: bool) {
 }
 
 /// A card that a guest had is reset first, and then the next guest can have it. That takes at most some seconds.
-fn wait_for_cards() {
+pub(super) fn wait_for_cards() {
     for _ in 0..200 {
         if !crate::arch::pci::retirement_pending() {
             break;
@@ -276,7 +287,7 @@ fn start(args: &str) -> Option<Result<Arc<crate::process::Process>, StartError>>
     grants.extend(grant("wifi", &WIFI, rights::RECEIVE));
     // Where it keeps the networks that the user wants remembered (ADR-0048).
     grants.extend(crate::fs::secrets_grant().ok());
-    let mut cards = cards(Purpose::Network);
+    let mut cards = cards(Purpose::Network, None);
     let mut place = None;
     if cards.iter().any(|(address, ..)| unshielded(*address)) {
         place = own_memory();
@@ -304,7 +315,7 @@ fn start(args: &str) -> Option<Result<Arc<crate::process::Process>, StartError>>
 /// The boot option `sound-tone`.
 #[inline(never)]
 pub(crate) fn play_tone(plan: &str) {
-    match start_sound(plan) {
+    match start_sound(plan, None) {
         Some(Ok(process)) => crate::println!("Sound: a tone, by the guest of process {}", process.id),
         Some(Err(error)) => crate::println!("Sound: not started: {error:?}"),
         None => crate::println!("Sound: no guest for it in this image, or no sound controller that can be lent"),
@@ -314,7 +325,7 @@ pub(crate) fn play_tone(plan: &str) {
 /// The sound service, and the guest that plays what it mixes. Both start again when they end.
 pub(crate) fn start_sound_at_boot() {
     let Some(Target::Module(service)) = crate::programs::find_any(SOUND_SERVICE) else { return };
-    let guest = match start_sound("") {
+    let guest = match start_sound("", None) {
         Some(Ok(guest)) => guest,
         Some(Err(error)) => return crate::println!("Sound: not started: {error:?}"),
         None => return,
@@ -347,7 +358,7 @@ pub(crate) fn start_sound_at_boot() {
         crate::sched::spawn("sound-guest", move || {
             crate::programs::keep_running("Sound: the guest", LOSS, Tries::UpTo(MAX_RESTARTS), &|_| false, guest, &|| {
                 wait_for_cards();
-                start_sound("").unwrap_or(Err(StartError::NoMemory))
+                start_sound("", None).unwrap_or(Err(StartError::NoMemory))
             });
         })
     });
@@ -361,35 +372,65 @@ pub(crate) fn lends_graphics() -> bool {
     files(GRAPHICS_LINUX, GRAPHICS_RAMDISK).is_some() && super::vm::supported().is_some()
 }
 
-/// The graphics guest: it gets the first card that can be lent, and the calls of the programs that draw. It starts again when it ends.
+/// The files of a guest: those of the system, or of a package, which are among its other grants then.
+fn files_of(linux: &'static str, ramdisk: &'static str, fetched: Option<&Fetched>, grants: &mut Vec<Grant<'static>>) -> Option<Vec<BootModuleGrant<'static>>> {
+    match fetched {
+        None => Some(Vec::from(files(linux, ramdisk)?)),
+        Some(fetched) => {
+            grants.extend(fetched.files.iter().cloned());
+            Some(Vec::new())
+        }
+    }
+}
+
+/// The guest of a driver package, with files that were checked. `None` without a card that can be lent now.
+pub(super) fn start_package(purpose: Purpose, fetched: &Fetched) -> Option<Result<Arc<crate::process::Process>, StartError>> {
+    match purpose {
+        Purpose::Graphics => start_graphics(Some(fetched)),
+        // It plays a tone: the sound service only starts with the guest of the system.
+        #[cfg(feature = "test-cases")]
+        Purpose::Sound => start_sound("600", Some(fetched)),
+        _ => None,
+    }
+}
+
+/// The graphics guest: it gets the first card that can be lent, and the calls of the programs that draw.
+fn start_graphics(fetched: Option<&Fetched>) -> Option<Result<Arc<crate::process::Process>, StartError>> {
+    let Some(Target::Module(program)) = crate::programs::find_any("vm-host") else { return None };
+    let mut grants = Vec::from([creator()]);
+    let files = files_of(GRAPHICS_LINUX, GRAPHICS_RAMDISK, fetched, &mut grants)?;
+    // It makes a capability for each program that a program asks for, and hands it out.
+    let own = grant("graphics", &GRAPHICS, rights::RECEIVE | rights::SEND | rights::GRANT)?;
+    grants.push(Grant { flags: crate::cap::flags::TRANSFERABLE, ..own });
+    let card = cards(Purpose::Graphics, fetched.map(|fetched| fetched.index)).into_iter().next()?;
+    // Its drivers get no more than half of the computer's memory for themselves. What programs draw with is theirs, and not in this.
+    let most = (crate::mm::frame::stats().0 * PAGE_SIZE / 2) >> 20;
+    Some(start_with(program, &alloc::format!("graphics {most}"), grants, &files, Vec::from([card])))
+}
+
+/// The graphics guest of the system. It starts again when it ends.
 pub(crate) fn start_graphics_at_boot() {
-    let start = || {
-        let Some(Target::Module(program)) = crate::programs::find_any("vm-host") else { return None };
-        let files = files(GRAPHICS_LINUX, GRAPHICS_RAMDISK)?;
-        let card = cards(Purpose::Graphics).into_iter().next()?;
-        // It makes a capability for each program that a program asks for, and hands it out.
-        let own = grant("graphics", &GRAPHICS, rights::RECEIVE | rights::SEND | rights::GRANT)?;
-        let grants = Vec::from([creator(), Grant { flags: crate::cap::flags::TRANSFERABLE, ..own }]);
-        // Its drivers get no more than half of the computer's memory for themselves. What programs draw with is theirs, and not in this.
-        let most = (crate::mm::frame::stats().0 * PAGE_SIZE / 2) >> 20;
-        Some(start_with(program, &alloc::format!("graphics {most}"), grants, &files, Vec::from([card])))
-    };
-    let guest = match start() {
+    if !lends_graphics() && super::packages::may_draw() {
+        // The programs that start before the package have the way to it. Until then, and after it has failed, their calls fail at once.
+        let _ = grant("graphics", &GRAPHICS, rights::SEND);
+    }
+    let guest = match start_graphics(None) {
         Some(Ok(guest)) => guest,
         Some(Err(error)) => return crate::println!("Graphics: not started: {error:?}"),
         None if lends_graphics() => return crate::println!("Graphics: no card beside the one with this picture can be lent"),
         None => return,
     };
     crate::println!("Graphics: started as process {}", guest.id);
+    let runs = super::packages::graphics_runs();
     let watched = crate::sched::spawn("graphics-guest", move || {
         // It ends so when Linux does not give memory back that nobody draws with any more.
         let meant = |status| status == crate::process::ExitStatus::Exited(0);
         crate::programs::keep_running("Graphics: the guest", "no graphics card until restart", Tries::UpTo(MAX_RESTARTS), &meant, guest, &|| {
             wait_for_cards();
-            start().unwrap_or(Err(StartError::NoMemory))
+            start_graphics(None).unwrap_or(Err(StartError::NoMemory))
         });
-        // Calls fail at once instead of waiting for nobody.
-        GRAPHICS.lock().as_ref().inspect(|endpoint| crate::ipc::close(endpoint));
+        // Calls fail at once, since nobody can receive them, until a package has a guest for them.
+        drop(runs);
     });
     if let Err(error) = watched {
         crate::println!("Graphics: it will not be started again if it ends: {error:?}");
@@ -436,11 +477,11 @@ pub(crate) fn app_sound() -> Option<crate::net::AppSender> {
 /// The sound guest: it gets the first sound controller that can be lent, and nothing else but the way to the sound service.
 /// With a `plan` it plays a tone by it instead (user/vm-host/src/sound.rs). `None` without the program, the guest or a
 /// controller.
-fn start_sound(plan: &str) -> Option<Result<Arc<crate::process::Process>, StartError>> {
+fn start_sound(plan: &str, fetched: Option<&Fetched>) -> Option<Result<Arc<crate::process::Process>, StartError>> {
     let Some(Target::Module(program)) = crate::programs::find_any("vm-host") else { return None };
-    let files = files(SOUND_LINUX, SOUND_RAMDISK)?;
-    let card = cards(Purpose::Sound).into_iter().next()?;
     let mut grants = Vec::from([creator()]);
+    let files = files_of(SOUND_LINUX, SOUND_RAMDISK, fetched, &mut grants)?;
+    let card = cards(Purpose::Sound, fetched.map(|fetched| fetched.index)).into_iter().next()?;
     let mut arguments = alloc::string::String::from("sound");
     if plan.is_empty() {
         grants.extend(grant("sound-link", &SOUND_LINK, rights::SEND | rights::GRANT));
@@ -516,7 +557,7 @@ type Assigned = ((u16, u8, u8, u8), TryArc<crate::arch::pci::Device>, &'static T
 const CARD_NAMES: [&str; 4] = ["pci-device", "pci-device-2", "pci-device-3", "pci-device-4"];
 
 /// The network cards that can be lent to the guest (ADR-0067), or the one sound controller or graphics card. The log says why another cannot.
-fn cards(purpose: Purpose) -> alloc::vec::Vec<Assigned> {
+fn cards(purpose: Purpose, package: Option<u8>) -> alloc::vec::Vec<Assigned> {
     if super::vm::supported().is_none() {
         return alloc::vec::Vec::new();
     }
@@ -525,7 +566,7 @@ fn cards(purpose: Purpose) -> alloc::vec::Vec<Assigned> {
         Purpose::Sound => ("sound controller", 1),
         Purpose::Graphics => ("graphics card", 1),
     };
-    crate::arch::pci::cards_for_guests(purpose).into_iter().filter_map(|address| {
+    crate::arch::pci::cards_for_guests(purpose, package).into_iter().filter_map(|address| {
         let (device, table, root) = crate::arch::pci::assign(address).ok()?;
         let (s, b, d, f) = address;
         match pci::exposure(address) {
@@ -553,7 +594,7 @@ pub(crate) fn test_refused() -> bool {
     let mut ok = true;
     let mut held = None;
     if let Some(usb) = pci::usb_controller() {
-        let Some((_, card, _, root)) = cards(Purpose::Network).pop() else { return false };
+        let Some((_, card, _, root)) = cards(Purpose::Network, None).pop() else { return false };
         let refused = matches!(pci::claim(usb), Err(pci::ClaimError::Unusable));
         pci::cancel_assignment(&card, root);
         drop(card);
@@ -562,7 +603,7 @@ pub(crate) fn test_refused() -> bool {
         ok = refused && back && held.is_some();
         crate::test::line(format_args!("driver_vm_refused other_way={refused} back={back} usb={}", held.is_some()));
     }
-    let none = cards(if sound { Purpose::Sound } else { Purpose::Network }).is_empty();
+    let none = cards(if sound { Purpose::Sound } else { Purpose::Network }, None).is_empty();
     let why = pci::refusal();
     drop(held);
     crate::test::line(format_args!("driver_vm_refused none={none} why={why:?}"));
@@ -587,7 +628,7 @@ pub(crate) fn test_lend() -> bool {
         if round == 4 && (sound || !crate::arch::pci::make_cards_deaf()) {
             break;
         }
-        let Some(Ok(process)) = (if sound { start_sound("600") } else { start("") }) else { return false };
+        let Some(Ok(process)) = (if sound { start_sound("600", None) } else { start("") }) else { return false };
         // Linux turns the card's accesses on when its driver has it, and a second later it has sent something. Sound takes
         // a little longer.
         let used = wait_until(60_000, || crate::arch::pci::lent_card_runs());

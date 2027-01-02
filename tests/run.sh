@@ -324,7 +324,10 @@ driver-vm-sound-play-iommu-intel bios max,+svm,+npt 2 driver_vm_play_sound relea
 driver-vm-sound-linux-iommu-intel uefi max,+svm,+npt 2 driver_vm_linux_sound release
 driver-vm-lend-sound-iommu-intel bios max,+svm,+npt 2 driver_vm_lend_sound cases
 driver-vm-refused-sound-no-iommu bios max,+svm,+npt 2 driver_vm_refused_sound cases
+driver-vm-package-sound-iommu-intel bios max,+svm,+npt 2 driver_vm_package_sound cases
 "
+        # They play in real time on a processor that QEMU emulates: beside others a slow computer fails them (DOS-373).
+        JOBS=1
     elif [ "$VIRTUAL_GUEST_ACCEL" = tcg ]; then
         # Emulated AMD virtualization, so any machine can run it. Intel's is not emulated by QEMU.
         CASES="
@@ -388,8 +391,20 @@ make_iso() {
         rm -f "$dir/boot/user/driver-vm-firmware"
         [ -z "${DRIVER_VM_FIRMWARE:-}" ] || cp "$DRIVER_VM_FIRMWARE" "$dir/boot/user/driver-vm-firmware" || exit 2
     fi
+    if [ "$value" = driver_vm_package_sound ]; then
+        # The same guest as a driver package: the system has no guest for sound itself, only a list that says what the package is.
+        mv "$dir/boot/user/driver-vm-sound-linux" "$dir/boot/user/package-linux" && mv "$dir/boot/user/driver-vm-sound-ramdisk" "$dir/boot/user/package-ramdisk" || exit 2
+        printf 'release test\ndevices sound\n' > "$dir.package"
+        for file in linux ramdisk; do
+            echo "file $file $(stat -c %s "$dir/boot/user/package-$file") $(sha384sum "$dir/boot/user/package-$file" | cut -d' ' -f1) $file" >> "$dir.package"
+        done
+        sh tools/driver-vm/package-list.sh "$dir.package" > "$dir/boot/user/driver-packages" || exit 2
+    fi
     # A list that cannot be read: without it this card would be lent.
-    [ "$value" = driver_vm_refused_list ] && printf '\377\n' > "$dir/boot/user/driver-list"
+    if [ "$value" = driver_vm_refused_list ]; then
+        printf '\377\n' > "$dir/boot/user/driver-list"
+        printf 'package\n' > "$dir/boot/user/driver-packages"
+    fi
     # An image has the guest for sound too, and a test kernel lends sound when it is there: that has cases of its own.
     [[ "$kernel" = cases && "$value" = driver_vm* && "$value" != driver_vm*_sound ]] && rm -f "$dir/boot/user"/driver-vm-sound-*
     # The installer with a system for large slots only.
@@ -1533,6 +1548,9 @@ sys.exit(0 if ok else 1)
             { [ "$name" = driver-vm-refused-iommu-intel ] &&
                 ! grep -aqF 'TEST: driver_vm_refused other_way=true back=true usb=true' "$OUT/$name.log"; }; then
             verdict="FAIL (the network card was not refused, or for another reason)"
+        fi
+        if [ "$name" = driver-vm-refused-list-no-iommu ] && ! grep -aqF 'PCI: driver-packages is missing or damaged, so no driver can be fetched' "$OUT/$name.log"; then
+            verdict="FAIL (nothing about the damaged list of packages)"
         fi
         if [ "$name" = driver-vm-refused-list-no-iommu ] && ! grep -aqF 'PCI: driver-list is missing or damaged, so no virtual machine gets a card' "$OUT/$name.log"; then
             verdict="FAIL (the log does not say that the list is damaged)"

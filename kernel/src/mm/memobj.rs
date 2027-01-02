@@ -368,6 +368,13 @@ impl MemObject {
             cache: super::CacheMode::WriteBack, records: Mutex::new(Vec::new()) }).ok()
     }
 
+    /// RAM of its own, which one program had made for it: no device's registers, DMA memory, pages shared with a program's own or
+    /// memory set aside.
+    #[cfg(all(feature = "hypervisor", target_arch = "x86_64"))]
+    pub fn is_ordinary(&self) -> bool {
+        !self.device && !self.lent && self.charge.is_some()
+    }
+
     pub fn pages(&self) -> u64 {
         self.frames.len() as u64
     }

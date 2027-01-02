@@ -238,6 +238,8 @@ esp-image: kernel user driver-vm-guest x-server $(LIMINE_DIR) $(if $(SECURE_BOOT
 		$(foreach p,$(APP_PROGRAMS) $(APP_SERVICES),$(call app_program,$p))
 	# Which cards the guests have drivers for (ADR-0071).
 	cat $(DRIVER_LISTS) > $(PACKED)/user/driver-list
+	# And which packages with such a guest can be fetched, for which cards.
+	sh tools/driver-vm/package-list.sh $(wildcard tools/driver-vm/packages/*.txt) > $(PACKED)/user/driver-packages
 	cp $(PACKED)/kernel $(SLOT)/boot/kernel
 	cp $(PACKED)/user/* $(SLOT)/boot/user/
 	cp $(FONT_REGULAR) $(SLOT)/boot/user/font-regular.ttf

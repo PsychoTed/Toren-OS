@@ -21,7 +21,7 @@ test-cases = ["test-support"]
 # What those two share. Never on its own.
 test-support = []
 # Virtual machines for programs (ADR-0044), which the driver VM needs (docs/DRIVER_VM.md). x86-64 only.
-hypervisor = ["dep:x86_vcpu"]
+hypervisor = ["dep:x86_vcpu", "dep:sha2"]
 default = ["hypervisor"]
 
 [dependencies]
@@ -40,6 +40,8 @@ lz4_flex = { version = "=1.0.1", default-features = false }
 [target.'cfg(target_arch = "x86_64")'.dependencies]
 # Which card a guest has a driver for: reads the boot module `driver-list` (ADR-0071).
 toren-drivers = { path = "../user/toren-drivers" }
+# The files of driver packages (src/virtual_guest/packages.rs). Forced to its software backend, like chacha20 above.
+sha2 = { version = "=0.11.3", default-features = false, optional = true }
 x86_vcpu = { version = "=0.7.1", path = "third_party/x86_vcpu", optional = true }
 
 [build-dependencies]
@@ -61,5 +63,5 @@ opt-level = "s"
 debug = 1
 
 [lints.rust]
-# Set in .cargo/config.toml for chacha20 and poly1305 (software backends), checked in src/entropy.rs and src/mm/stow.rs.
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(chacha20_backend, values("soft"))', 'cfg(poly1305_backend, values("soft"))'] }
+# Set in .cargo/config.toml for chacha20, poly1305 and sha2 (software backends), checked in src/entropy.rs, src/mm/stow.rs and src/virtual_guest/packages.rs.
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(chacha20_backend, values("soft"))', 'cfg(poly1305_backend, values("soft"))', 'cfg(sha2_backend, values("soft"))'] }
