@@ -232,6 +232,8 @@ disks. Those had grown to 68 KiB of it (732 KiB with them, 664 without).
   (semihosting). `tests/aarch64-selftests.txt` lists the self-tests that cannot pass yet; the case fails
   if another one fails, and also if a listed one starts to pass. In CI it is the job `aarch64`, which
   `qemu` does not require yet.
+  `tests/wake_qemu.py` connects to a monitor of each QEMU every five seconds: now and then QEMU 8.2 sleeps past the machine's
+  timers, and a connection wakes it (DOS-372).
 - The test script is `tests/run.sh`. Logs: `build/test/<case>.log` (serial console) and `build/test/<case>.qemu.log` (QEMU's
   resets and guest errors). If QEMU exits without a test result (timeout, triple fault = QEMU code 0)
   the end of both is written directly in the output, so that a failure in CI can be read without the artifacts. On

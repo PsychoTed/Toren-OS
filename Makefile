@@ -409,7 +409,8 @@ iso-selftest: kernel-selftest user installer selector $(LIMINE_DIR)
 # settings-server and net-service, as tests/run.sh boots the self-tests: they measure resource ownership.
 ISO_HWTEST := build/toren-$(ARCH)-hwtest.iso
 IMG_HWTEST := build/toren-$(ARCH)-hwtest.img
-iso-hwtest: LIMINE_CONFIG := build/limine-hwtest.conf
+# `private`: the installer, which is built first, has the ordinary menu. This file does not exist then.
+iso-hwtest: private LIMINE_CONFIG := build/limine-hwtest.conf
 iso-hwtest: kernel-selftest user installer selector $(LIMINE_DIR)
 	python3 -I tests/check-shipped-kernel.py --hwtest $(KERNEL_SELFTEST)
 	mkdir -p build
@@ -431,6 +432,8 @@ iso-hwtest: kernel-selftest user installer selector $(LIMINE_DIR)
 img-hwtest: iso-hwtest
 	$(MAKE) -C $(LIMINE_DIR) limine
 	rm -f $(IMG_HWTEST) build/hwtest-boot.img build/hwtest-logs.img
+	# What an installation needs. The test's menu has none, and it would take half of the partition.
+	rm -f build/iso_root_hwtest/boot/user/system.image build/iso_root_hwtest/boot/user/$(INSTALLER)
 	mformat -C -i build/hwtest-boot.img -T 262144 -h 64 -s 32 -F -v TOREN-TEST ::
 	mcopy -s -i build/hwtest-boot.img build/iso_root_hwtest/boot build/iso_root_hwtest/EFI ::/
 	mdel -i build/hwtest-boot.img ::/boot/limine/limine-bios-cd.bin ::/boot/limine/limine-uefi-cd.bin
