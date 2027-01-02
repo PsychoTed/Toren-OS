@@ -74,6 +74,11 @@ Owner's direction (2026-12-27): use Linux's drivers, and let them be loaded onli
   driver. A new Linux brings the new cards, and nobody writes numbers. `tools/driver-vm/devices/rules.txt` has the few exceptions, each with its reason.
 - **The lists are in the system,** signed with it, also those of packages that are not on the computer. So Toren can say of every device: it works, a package for it can
   be fetched, or there is none.
+- **Nobody keeps versions by hand.** A weekly job on GitHub looks for a newer Linux and newer firmware, builds, and opens a pull request with the checksums and lists. A
+  person merges it, and a signed update of Toren brings the new list. Packages that were published stay, for the versions of Toren that point to them.
+- **The packages come from Toren's own GitHub releases** (the owner, 2027-01-01), also AMD's and Intel's later. Looked at first: GitLab.com's copy of linux-firmware allows 60
+  anonymous requests an hour for an address, kernel.org has only whole archives to download, and nobody else has the guest itself. The checksum decides, not the
+  address, so another source can be added.
 - **A list gives no rights.** What kind of device may be lent at all, and how it is reset and shielded, is still decided by the kernel (section 1, ADR-0067). A
   device of a kind that was never decided stays unused, whatever a list says.
 - Built so far: the lists, and the kernel lends by them instead of by lists of its own. It keeps the limits that are about safety: the kinds, the sound controllers that it can

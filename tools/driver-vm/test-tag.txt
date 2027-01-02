@@ -1,0 +1,22 @@
+object faea3d7bf80f735e5d82e7aff9702cf9001fdb07
+type commit
+tag v6.18.70
+tagger Greg Kroah-Hartman <gregkh@linuxfoundation.org> 1797783739 +0100
+
+This is the 6.18.70 stable release
+-----BEGIN PGP SIGNATURE-----
+
+iQIzBAABCgAdFiEEZH8oZUiU471FcZm+ONu9yGCSaT4FAmsoALsACgkQONu9yGCS
+aT6PlA//ZIbJm+ZJV+MxmAzephrFBKUQYec6VV+aa0xh50DEK7y3a/CYUsHExEk5
+tW4Lhi68mm/5n5L3p9Ne8LQ/Wl40NKzJKViARDU9colOMauOU54UET9DRAYHtVl3
++60rK1wcvt6dPX9EiAC375F/P+IhNYVrEiOetjDa3Ye+ayIfO01Pw+EUqpuz8KIh
+lAYt121UWVm0qU+4rs0IC53RMZTjYP1ECnMFVtcjhmkxBM7oPcZSwvqGLMoJgXCs
+YDZ1m6O6j2ngSCJg57id263QTUrlZHsdyabgtjYbhx7rJmLS/MUgj2nh8IMkgNlc
+aFLcf2jHo2ovmz4aF7Ju1idvUWu5uMrNHGfEhKDFtkZ04U1T120Whn+WXwBaLnLN
+RQEff6sLwL53wqvcvn47z4kdkUZYRZbsrS6UKWY8uIC56LaVILMb26HJJER+PF+3
+ADZc2vsEH9IVzEcAl/Am972PrZczrMoYu1bG8I2LcvXWKBdadB0TJqlTDrNttcUB
+GATFJGmCF3uSQjOanCLEIQXynRcrt//FSqeInln9Zjzh9trirks64kDFLP8tSIEk
+IPv5sFKpzAiyzg+TijLO7Ch3YBQf4t7gdxr7BxiEDgMJkUyE3n/8agqOlRRd53Yp
+gkETpm/fztblr3MsYm9cCEYlGzmRTq0oSwNVqT/PhnHusIlSFgE=
+=bmFk
+-----END PGP SIGNATURE-----

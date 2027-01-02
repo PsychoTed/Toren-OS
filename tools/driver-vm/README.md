@@ -10,6 +10,7 @@ Everything that a Toren image carries, with the source and licenses that must go
 GitHub runs the same script (`.github/workflows/driver-vm.yml`), tests the result in Toren and, on main,
 publishes it under the name in `guest.txt`. **A new guest:** give it a new name there and the checksums that the build prints;
 merging that publishes it. Then copy the file to `image.txt` in the next pull request, and images have it.
+`driver-update.yml` does all of this every week for a newer Linux and newer firmware, in pull requests that a person merges.
 
 ```sh
 W=/tmp/driver-vm                                   # outside the repository
@@ -119,6 +120,9 @@ Needs `gcc`, `make`, `flex`, `bison`, `bc`, `cpio`, the headers of libelf and Op
 | `image.txt`, `fetch-guest.sh` | The published guest that `make iso` puts into an image |
 | `packages/`, `build-graphics-release.sh`, `licenses-graphics.txt` | The driver package for NVIDIA's cards: what main publishes, and how it is built |
 | `try-package.sh` | Starts that package in plain QEMU, without a card |
+| `update.py` | Finds the newest Linux and firmware, and writes versions, checksums and release names, for `driver-update.yml` |
+| `linux-key.asc` | The key of Linux's stable maintainer: `update.py` takes only versions that are signed with it |
+| `apply-change.sh`, `test-update.py` | What that job may change in the repository, and the tests of it and of the signature |
 | `devices/`, `device-list.py` | Which PCI devices each guest has drivers for |
 | `build-release.sh`, `licenses.txt` | The whole guest, its source and its licenses |
 | `build-test-guest.sh` | After it: the same guest with the imitated access point, and the one that attacks |

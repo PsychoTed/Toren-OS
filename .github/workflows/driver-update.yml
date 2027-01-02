@@ -1,0 +1,174 @@
+# Looks every week for a newer Linux of our long-term line and newer firmware, builds the guests and the driver package with them, and opens a
+# pull request with the new versions, checksums and lists of devices (ADR-0071, section 3). Nobody writes those by hand. A person looks at it,
+# starts its tests ("Approve workflows to run", which GitHub wants for a pull request made by a workflow) and merges it. Releases that exist stay:
+# a version of Toren that is in use points to them.
+# GitHub lets this open a pull request only with Settings > Actions > General > "Allow GitHub Actions to create and approve pull requests".
+name: driver-update
+
+on:
+  schedule:
+    - cron: "41 3 * * 1"
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: driver-update
+  cancel-in-progress: false
+
+jobs:
+  look:
+    if: github.repository == 'PsychoTed/Toren-OS' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    outputs:
+      build: ${{ steps.look.outputs.build }}
+      what: ${{ steps.look.outputs.what }}
+      sum: ${{ steps.look.outputs.sum }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Is there something new?
+        id: look
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          # First an image gets the guest that main has published, which is a pull request of its own.
+          guest=$(tools/driver-vm/update.py image)
+          if [ -n "$guest" ]; then
+            gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100" --paginate --jq '.[].tag_name' > tags.txt
+            grep -qxF "$guest" tags.txt || { echo "::notice::$guest is not published yet"; git checkout tools; exit 0; }
+            echo "Images get the guest $guest" > what.txt
+          else
+            tools/driver-vm/update.py look > what.txt
+            [ -s what.txt ] || { echo "::notice::Nothing is newer"; exit 0; }
+            echo "build=true" >> "$GITHUB_OUTPUT"
+          fi
+          cat what.txt
+          { echo "what<<END"; cat what.txt; echo "END"; } >> "$GITHUB_OUTPUT"
+          git diff --binary -- tools/driver-vm > change.patch
+          echo "sum=$(sha256sum < change.patch | cut -d ' ' -f 1)" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v6
+        if: steps.look.outputs.what != ''
+        with:
+          name: looked
+          path: change.patch
+          retention-days: 1
+
+  build:
+    needs: look
+    if: needs.look.outputs.build == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v7
+        with:
+          name: looked
+          path: build/looked
+      # Into the index, so that what this job changes can be told apart from it.
+      - run: git apply --index build/looked/change.patch
+      - uses: ./.github/actions/remove-microsoft-apt-source
+      - name: Tools
+        # The same as in driver-vm.yml and driver-package.yml: another compiler or library gives other checksums than those check for.
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc-13 g++ binutils flex bison bc cpio zstd erofs-utils libelf-dev pkg-config \
+            libnl-3-dev libnl-genl-3-dev libssl-dev libc6-dev meson ninja-build python3-venv python3-mako python3-yaml python3-packaging \
+            glslang-tools spirv-tools libclang-dev llvm-19-dev clang-19 libclang-19-dev libclc-19 libclc-19-dev libllvmspirvlib-19-dev \
+            libdrm-dev libgbm-dev libepoxy-dev libvulkan-dev libvulkan1
+          sudo apt-get install -y --only-upgrade libc6 libc6-dev libdrm2 libelf1t64 libepoxy0 libexpat1 libgbm1 libgcc-s1 libstdc++6 libvulkan1 zlib1g libzstd1
+      - name: Rust (per rust-toolchain.toml)
+        run: |
+          rustup show
+          rustup target add x86_64-unknown-linux-musl
+      - name: The guests for network and sound
+        run: tools/driver-vm/build-release.sh build/driver-vm build/out
+      - name: The driver package
+        run: tools/driver-vm/build-graphics-release.sh build/graphics build/out
+      - name: The lists of devices, the checksums and the names
+        run: |
+          set -eu
+          tools/driver-vm/device-list.py network build/driver-vm/guest
+          tools/driver-vm/device-list.py sound build/driver-vm/sound-guest
+          tools/driver-vm/device-list.py graphics build/graphics/guest
+          tools/driver-vm/update.py pin build/out
+          git diff --stat
+          git diff --binary -- tools/driver-vm > change.patch
+      - uses: actions/upload-artifact@v6
+        with:
+          name: built
+          path: change.patch
+          retention-days: 1
+
+  # Apart from the build, so that nothing that was downloaded runs with the right to write.
+  propose:
+    needs: [look, build]
+    if: ${{ !cancelled() && needs.look.outputs.what != '' && (needs.build.result == 'success' || needs.build.result == 'skipped') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/download-artifact@v7
+        with:
+          name: looked
+          path: change/looked
+      - uses: actions/download-artifact@v7
+        if: needs.look.outputs.build == 'true'
+        with:
+          name: built
+          path: change/built
+      - name: Open the pull request, or renew the one that is open
+        env:
+          GH_TOKEN: ${{ github.token }}
+          WHAT: ${{ needs.look.outputs.what }}
+          BUILT: ${{ needs.look.outputs.build }}
+          LOOKED: ${{ needs.look.outputs.sum }}
+        run: |
+          set -euo pipefail
+          branch=automatic/driver-update
+          mv change "$RUNNER_TEMP/change"
+          change() { tools/driver-vm/apply-change.sh "$RUNNER_TEMP/change/$1/change.patch" "${@:2}"; }
+          # A job can put its own file in the place of another job's, but it cannot change what that job said.
+          echo "$LOOKED  $RUNNER_TEMP/change/looked/change.patch" | sha256sum --check
+          # What main runs after the merge comes from the job `look`, which runs nothing that it downloads. What was built brings only data.
+          if [ "$BUILT" = true ]; then
+            change looked tools/driver-vm/fetch-source.sh tools/driver-vm/fetch-firmware.sh tools/driver-vm/fetch-graphics-firmware.sh
+            change built tools/driver-vm/guest.txt tools/driver-vm/packages/graphics-nvidia.txt tools/driver-vm/devices/{network,sound,graphics}.txt
+          else
+            change looked tools/driver-vm/image.txt
+          fi
+          if [ "$BUILT" = true ]; then
+            title="Driver VM: newer Linux and firmware"
+            next="When this is merged, main publishes the new guest and the new driver package. The next run then lets the images have the guest."
+          else
+            title="Driver VM: $(head -n 1 <<< "$WHAT")"
+            next="The guest was tested and published by the pull request before this one."
+          fi
+          { echo "### $title"; echo; sed 's/^/- /; s/$/./' <<< "$WHAT"; } > changelog.d/driver-update-"$(date -u +%Y%m%d)".md
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout -q -B "$branch"
+          git add -A
+          git commit -q -m "$title" -m "$WHAT"
+          git push -q --force origin "$branch"
+          printf '%s\n\n%s\n\n%s\n' "Made by driver-update.yml, not by a person." "$(sed 's/^/- /' <<< "$WHAT")" \
+            "$next Its tests start with \"Approve workflows to run\" below. Nothing here has run on a real computer." > "$RUNNER_TEMP/body.md"
+          # A fork can have a branch of this name.
+          open=$(gh pr list --head "$branch" --state open --json number,isCrossRepository --jq '.[] | select(.isCrossRepository | not) | .number')
+          if [ -n "$open" ]; then
+            gh pr edit "$open" --title "$title" --body-file "$RUNNER_TEMP/body.md"
+          else
+            gh pr create --head "$branch" --base main --title "$title" --body-file "$RUNNER_TEMP/body.md"
+          fi
