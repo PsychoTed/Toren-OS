@@ -57,7 +57,8 @@ struct Held(&'static AtomicBool);
 
 impl Held {
     fn take(flag: &'static AtomicBool) -> Option<Held> {
-        (!flag.swap(true, Ordering::AcqRel)).then_some(Held(flag))
+        // Made only when it was free: one that is made and dropped frees what somebody else holds.
+        (!flag.swap(true, Ordering::AcqRel)).then(|| Held(flag))
     }
 }
 
@@ -359,7 +360,7 @@ pub(crate) fn test() -> bool {
     use crate::programs::{BootModuleGrant, Target};
     use crate::test::line;
     use alloc::sync::Arc;
-    let wait = |ms: u64, done: &dyn Fn() -> bool| {
+    let wait = |ms: u64, done: &mut dyn FnMut() -> bool| {
         (0..ms / 10).any(|_| {
             crate::sched::sleep_ms(10);
             done()
@@ -403,10 +404,12 @@ pub(crate) fn test() -> bool {
     check("registers", registers.is_some_and(|object| start(0, &[object, ramdisk.clone()]) == Err(Refusal::Memory(0))));
     check("unknown", start(1, &good()) == Err(Refusal::NoPackage));
     check("no_memory_again", no_memory());
-    let back = wait(5_000, &|| free() == before);
+    let back = wait(5_000, &mut || free() == before);
     line(format_args!("driver_vm_package refused free={} before={before}", free()));
     check("memory_back", back);
 
+    // A refused one leaves the door shut for the next.
+    let twice = |why| (0..2).all(|_| start(0, &good()) == Err(why));
     // Two at once: the second sees that the first is under way.
     let other = good();
     test_flip(&other[1], last);
@@ -414,8 +417,8 @@ pub(crate) fn test() -> bool {
         let _ = start(0, &other);
     });
     let under_way = wait_short(&|| STARTING.load(Ordering::Acquire));
-    check("two", first.is_ok() && under_way && now() == 3 && start(0, &good()) == Err(Refusal::Starting));
-    check("two_over", wait(60_000, &|| !STARTING.load(Ordering::Acquire)) && now() == 2);
+    check("two", first.is_ok() && under_way && now() == 3 && twice(Refusal::Starting));
+    check("two_over", wait(60_000, &mut || !STARTING.load(Ordering::Acquire)) && now() == 2);
     test_flip(&ramdisk, last);
 
     // Whatever somebody writes meanwhile, what is accepted is what the list says.
@@ -442,7 +445,7 @@ pub(crate) fn test() -> bool {
         WRITING.store(false, Ordering::Release);
         line(format_args!("driver_vm_package while_writing taken={taken} refused={refused}"));
         check("while_writing", writer.is_ok() && sound);
-        check("after_writing", wait(5_000, &|| checked_copy(1, &file, &ramdisk).is_ok()));
+        check("after_writing", wait(5_000, &mut || checked_copy(1, &file, &ramdisk).is_ok()));
     }
 
     // From a program, through the system call: what it may not do, and its end in the middle of a start.
@@ -455,13 +458,21 @@ pub(crate) fn test() -> bool {
     let ends = |args: &str, right| program(args, right).and_then(|process| process.wait(60_000));
     check("no_right", ends("packages denied", rights::GRANT) == Some(ExitStatus::Exited(0)));
     check("call", ends("packages query", rights::SEND) == Some(ExitStatus::Exited(0)));
+    // The program before may still be giving its memory back. All of it is when nothing has changed for a while.
+    let (mut last_seen, mut same) = (0, 0);
+    let settled = wait(5_000, &mut || {
+        same = if free() == last_seen { same + 1 } else { 0 };
+        last_seen = free();
+        same >= 10 && last_seen.abs_diff(before) < 16
+    });
+    check("settled", settled);
     let before = free();
     if let Some(process) = program("packages start", rights::SEND) {
         let under_way = wait_short(&|| STARTING.load(Ordering::Acquire));
         process.kill();
         let status = process.wait(20_000);
         drop(process);
-        let over = wait(5_000, &|| !STARTING.load(Ordering::Acquire) && free() == before);
+        let over = wait(5_000, &mut || !STARTING.load(Ordering::Acquire) && free() == before);
         line(format_args!("driver_vm_package ended under_way={under_way} status={status:?} over={over} free={} before={before}", free()));
         check("ended", under_way && status == Some(ExitStatus::Killed) && over && now() == 2);
     } else {
@@ -471,19 +482,19 @@ pub(crate) fn test() -> bool {
     // It starts, and again each time it ends, until that was too often.
     let used = || pci::lent_card_runs();
     check("started", ends("packages start", rights::SEND) == Some(ExitStatus::Exited(0)) && now() == 4);
-    check("one_guest", start(0, &good()) == Err(Refusal::Runs));
+    check("one_guest", twice(Refusal::Runs));
     for round in 0..=host::MAX_RESTARTS {
-        let runs = wait(60_000, &used);
+        let runs = wait(60_000, &mut { used });
         let guest = LAST.lock().take();
         check("runs", runs && guest.is_some() && now() == 4);
         drop(guest.inspect(|guest| guest.kill()));
-        let next = round == host::MAX_RESTARTS || wait(60_000, &|| LAST.lock().is_some());
+        let next = round == host::MAX_RESTARTS || wait(60_000, &mut || LAST.lock().is_some());
         check("next", next);
     }
-    check("failed", wait(60_000, &|| now() == 5));
-    check("failed_memory", wait(20_000, &|| !pci::retirement_pending() && free().abs_diff(before) < 64));
+    check("failed", wait(60_000, &mut || now() == 5));
+    check("failed_memory", wait(20_000, &mut || !pci::retirement_pending() && free().abs_diff(before) < 64));
     line(format_args!("driver_vm_package free={} before={before}", free()));
-    check("again", start(0, &good()) == Ok(()) && wait(60_000, &used) && now() == 4);
+    check("again", start(0, &good()) == Ok(()) && wait(60_000, &mut { used }) && now() == 4);
     pass
 }
 
