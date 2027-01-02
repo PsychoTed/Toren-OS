@@ -49,12 +49,12 @@ license() {
 }
 
 # The Surface Pro 2's Wi-Fi (88W8797).
-fetch marvell-wireless 1 d2c8aa87c981bd09f1bab833fe52a47c8eda079d51939cd9ac2771e5ad104c88
+fetch marvell-wireless 1.1 da85fff57bc4b4d8170f660c637ef91d26b2fdbb81d6a1e71f0d206fe9b1457e
 take mrvl usb8797_uapsta.bin
 license LICENCE.Marvell mrvl
 
 # Wired cards on PCI and USB (r8169, r8152), and Wi-Fi on USB (rtl8xxxu, rtw88).
-fetch realtek 1 bf1467efbb459ecb81cd2bd66b1a484fceaa8ca9539e5c440ab27e3d993665a7
+fetch realtek 1.2 7d79e70a5fa859c4d7581c12a7c2ab0de98c05c67a0ccffb4f223a986cb3f78d
 take rtl_nic rtl8105e-1.fw rtl8106e-1.fw rtl8106e-2.fw rtl8107e-2.fw rtl8125a-3.fw rtl8125b-2.fw rtl8125bp-2.fw \
     rtl8125d-1.fw rtl8125d-2.fw rtl8126a-2.fw rtl8126a-3.fw rtl8127a-1.fw rtl8153a-2.fw rtl8153a-3.fw rtl8153a-4.fw \
     rtl8153b-2.fw rtl8153c-1.fw rtl8156a-2.fw rtl8156b-2.fw rtl8168d-1.fw rtl8168d-2.fw rtl8168e-1.fw rtl8168e-2.fw \
@@ -69,7 +69,7 @@ take rtw88 rtw8723d_fw.bin rtw8812a_fw.bin rtw8814a_fw.bin rtw8821a_fw.bin rtw88
 license LICENCE.rtlwifi_firmware.txt rtw88
 
 # Wi-Fi on USB (rt2800usb, mt7601u, mt76x0u, mt76x2u, mt7921u).
-fetch mediatek 1 a6286360f1293e8fe9f16c9fe2b4e01dfd83bec748e55ff738f69ad5d94f2d41
+fetch mediatek 1.2 62cdf5561874901332b5c92f645466106c0ba7e09b072f9c9c7b842e680daa03
 take . mt7601u.bin mt7662.bin mt7662_rom_patch.bin
 license LICENCE.ralink_a_mediatek_company_firmware .
 take . rt2870.bin
@@ -81,7 +81,7 @@ later mediatek WIFI_RAM_CODE_MT7922_1.bin WIFI_MT7922_patch_mcu_1_1_hdr.bin
 cp "$out/lib/firmware/mediatek/LICENCE.mediatek" "$work/later/"
 
 # Built-in Wi-Fi (iwlwifi): of every card the newest file that the driver takes. From the 1000 to the BE200.
-fetch intel-wireless 2 2e16bc6160fd97c065eeedc7bcfbfc38f16eff66655260e5c2ae3b86ff614e35
+fetch intel-wireless 2.1 9c476c06c2fddd78eadaa190d1943628742f95b04e832db29ef357cdedbc778b
 later . iwlwifi-100-5.ucode iwlwifi-105-6.ucode iwlwifi-135-6.ucode iwlwifi-1000-5.ucode iwlwifi-2000-6.ucode \
     iwlwifi-2030-6.ucode iwlwifi-3160-17.ucode iwlwifi-3168-29.ucode iwlwifi-5000-5.ucode iwlwifi-5150-2.ucode \
     iwlwifi-6000-4.ucode iwlwifi-6000g2a-6.ucode iwlwifi-6000g2b-6.ucode iwlwifi-6050-5.ucode iwlwifi-7260-17.ucode \
@@ -96,7 +96,7 @@ later . iwlwifi-100-5.ucode iwlwifi-105-6.ucode iwlwifi-135-6.ucode iwlwifi-1000
 "$here/license.sh" "$work/files" LICENCE.iwlwifi_firmware >"$work/later/LICENCE.iwlwifi_firmware"
 
 # Built-in Wi-Fi (ath10k): of every card the newest file that the driver takes, and what it knows of each maker's board. ath9k needs none.
-fetch qualcomm-wireless 1 b5a8994734a9cda82008cb7b449aa2aab4eafa62e6813e24655b07eee6f41b7f
+fetch qualcomm-wireless 1.2 502af7beee9fe8e80afcd71e55ddb066e9e721d9847cb6eb8c913ed2d616fba3
 later ath10k/QCA6174/hw2.1 board.bin board-2.bin firmware-5.bin
 later ath10k/QCA6174/hw3.0 board.bin board-2.bin firmware-6.bin
 later ath10k/QCA9377/hw1.0 board.bin board-2.bin firmware-6.bin
@@ -116,7 +116,7 @@ later ath10k/QCA9984/hw1.0 board-2.bin firmware-5.bin
 } >"$work/later/LICENSE.QualcommAtheros_ath10k"
 
 # Built-in Wi-Fi (brcmfmac): every card on PCI that Ubuntu has firmware for. What the kernel lends is the same list (`devices/rules.txt`).
-fetch broadcom-wireless 1 6f5eb35901d57a2996d8b3407ff79048f44d627c9456a832a2d0954156a72694
+fetch broadcom-wireless 1.1 f26b3b1046cc9f1c20160e25956e9454bc7523dbd613753457daaa5a1f79024d
 later brcm brcmfmac4350-pcie.bin brcmfmac4350c2-pcie.bin brcmfmac4356-pcie.bin brcmfmac4356-pcie.clm_blob brcmfmac43570-pcie.bin \
     brcmfmac43570-pcie.clm_blob brcmfmac4358-pcie.bin brcmfmac43602-pcie.bin brcmfmac4366b-pcie.bin brcmfmac4366c-pcie.bin \
     brcmfmac4371-pcie.bin brcmfmac54591-pcie.bin brcmfmac54591-pcie.clm_blob

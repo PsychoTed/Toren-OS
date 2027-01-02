@@ -6,15 +6,15 @@
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 package=linux-firmware-nvidia-graphics
-# This one has run on an RTX 2060.
-sum=994a42b479b3e1bb2e8cc8e3b130a6428f79ac7eef0410bd6f92029dd4596fc3
+# Not tried on a real card yet.
+sum=7f4a410076c0b271968fd2c105a08763068ff44db3e4b176387f5d4c69a5b328
 # The newest that Linux 6.18 takes, for the processor that runs most of the driver on the card.
 version=570.144
 mkdir -p "$1"
 out=$(realpath "$1")
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
-"$here/fetch-ubuntu.sh" "main/l/$package/${package}_20260319.git217ca6e4-0ubuntu1_all.deb" "$sum" "$work/package.deb"
+"$here/fetch-ubuntu.sh" "main/l/$package/${package}_20260319.git217ca6e4-0ubuntu1.1_all.deb" "$sum" "$work/package.deb"
 dpkg-deb --extract "$work/package.deb" "$work/files"
 from=$work/files/usr/lib/firmware/nvidia to=$out/lib/firmware/nvidia
 rm -rf "${out:?}/lib"
