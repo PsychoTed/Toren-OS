@@ -241,8 +241,10 @@ pub struct Allocator {
     ditto_cursor: u64,
     /// Senaste bekräftade transaktion som allokatorn känner till.
     committed_txg: u64,
-    /// Extents allocated since the last commit, for [`discard_pending`](Self::discard_pending).
+    /// Extents allocated since the last commit began, for [`discard_pending`](Self::discard_pending).
     uncommitted: BlockSet,
+    /// Those of the transaction that is on its way to the disk, if there is one.
+    started: Option<BlockSet>,
 }
 
 #[expect(
@@ -267,6 +269,7 @@ impl Allocator {
             ditto_cursor: region.start + region.len / 2,
             committed_txg,
             uncommitted: BlockSet::default(),
+            started: None,
         }
     }
 
@@ -348,13 +351,20 @@ impl Allocator {
         self.defer(start, len, freed_in_txg)
     }
 
+    /// The transaction is complete and on its way to the disk. What is allocated from now on belongs to the next one.
+    pub(crate) fn txg_started(&mut self) {
+        self.started = Some(core::mem::take(&mut self.uncommitted));
+    }
+
     /// Talar om att `txg` är bekräftad. Släpper frigjorda områden vars fördröjning gått ut.
     pub fn txg_committed(&mut self, txg: u64) -> Result<(), AllocError> {
         if txg < self.committed_txg {
             return Err(AllocError::TxgOrder);
         }
         self.committed_txg = txg;
-        self.uncommitted = BlockSet::default();
+        if self.started.take().is_none() {
+            self.uncommitted = BlockSet::default();
+        }
         self.release_due();
         self.limit_deferred();
         Ok(())
@@ -368,6 +378,9 @@ impl Allocator {
         let committed = self.committed_txg;
         self.deferred.retain(|&t, _| t <= committed);
         self.free.absorb(&core::mem::take(&mut self.uncommitted));
+        if let Some(started) = self.started.take() {
+            self.free.absorb(&started);
+        }
     }
 
     /// Hämtar områden som ska kastas (TRIM). De blir allokerbara i och med detta anrop, så

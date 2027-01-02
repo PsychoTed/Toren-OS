@@ -1552,6 +1552,9 @@ pub struct Tree<D> {
     /// A commit tried to write the key area and failed afterwards: the staged keys may be on
     /// disk, so they stay and the area is written again with the next commit.
     key_area_retry: bool,
+    /// A commit is on its way to the disk ([`start_commit`](Self::start_commit)): how many repaired copies it makes
+    /// durable.
+    started: Option<u64>,
 }
 
 impl<D: BlockDevice> Tree<D> {
@@ -1634,6 +1637,7 @@ impl<D: BlockDevice> Tree<D> {
             pending_volume_keys: false,
             staged_gens: Vec::new(),
             key_area_retry: false,
+            started: None,
             stats: Reads {
                 stats: TreeStats::default(),
                 repair: true,
@@ -1852,6 +1856,7 @@ impl<D: BlockDevice> Tree<D> {
             pending_volume_keys: false,
             staged_gens: Vec::new(),
             key_area_retry: false,
+            started: None,
         };
         Ok((
             tree,
@@ -1969,6 +1974,7 @@ impl<D: BlockDevice> Tree<D> {
         &mut self,
         f: impl FnOnce(&mut Keystore, &mut dyn Entropy) -> Result<T, KeysError>,
     ) -> Result<T, TreeError> {
+        self.finish_commit()?;
         self.pool.check_writable()?;
         if self.pending_volume_keys {
             return Err(TreeError::Uncommitted);
@@ -2028,6 +2034,7 @@ impl<D: BlockDevice> Tree<D> {
     /// generation stays until the ring has moved past the last transaction that used it (32
     /// commits); needs a committed tree. Returns how many were removed. Once removed, an old copy of the key area is the only place such a key remains.
     pub fn retire_key_gens(&mut self) -> Result<usize, TreeError> {
+        self.finish_commit()?;
         if matches!(self.root, Some(Child::Dirty(_))) {
             return Err(TreeError::Uncommitted);
         }
@@ -2598,12 +2605,58 @@ impl<D: BlockDevice> Tree<D> {
     /// the transaction (when the failure came before the superblock writes) or the pool is
     /// mounted again.
     pub fn commit(&mut self) -> Result<u64, TreeError> {
+        self.finish_commit()?;
         self.pool.check_writable()?;
         let txg = self.pool.next_txg();
         let r = self.commit_inner(txg);
+        self.or_failed(r)
+    }
+
+    /// The first part of a [`commit`](Self::commit): everything of the transaction is on its way to the disk, and changes
+    /// from now on belong to the next one. It is not durable before [`continue_commit`](Self::continue_commit) has said
+    /// so. A failure until then loses both: it is the same as one in [`commit`](Self::commit), and noticed by the next
+    /// call that commits, discards or continues.
+    pub fn start_commit(&mut self) -> Result<(), TreeError> {
+        if !self.clones.is_empty() || self.pending_volume_keys {
+            // Seldom, and more than the superblock depends on those.
+            return self.commit().map(drop);
+        }
+        self.finish_commit()?;
+        self.pool.check_writable()?;
+        let txg = self.pool.next_txg();
+        let r = self.write_transaction(txg).map(drop);
+        self.or_failed(r)
+    }
+
+    /// Goes on with what [`start_commit`](Self::start_commit) started, without waiting for the device. True when it is
+    /// durable, or when nothing was started.
+    pub fn continue_commit(&mut self) -> Result<bool, TreeError> {
+        self.advance(false)
+    }
+
+    /// The same, but waits until it is durable.
+    pub fn finish_commit(&mut self) -> Result<(), TreeError> {
+        self.advance(true).map(drop)
+    }
+
+    /// Whether a commit is on its way to the disk.
+    pub fn is_committing(&self) -> bool {
+        self.started.is_some()
+    }
+
+    fn advance(&mut self, wait: bool) -> Result<bool, TreeError> {
+        if self.started.is_none() {
+            return Ok(true);
+        }
+        let r = self.advance_inner(wait);
+        self.or_failed(r)
+    }
+
+    fn or_failed<T>(&mut self, r: Result<T, TreeError>) -> Result<T, TreeError> {
         if r.is_err() {
             self.pool.mark_failed();
             self.stats.repair = false;
+            self.started = None;
         }
         r
     }
@@ -2636,6 +2689,8 @@ impl<D: BlockDevice> Tree<D> {
     /// Error [`PoolError::Failed`] if a superblock write failed: whether that transaction is
     /// durable is unknown, so mount again.
     pub fn discard(&mut self) -> Result<(), TreeError> {
+        // What was committed stays.
+        self.finish_commit()?;
         self.pool.recover()?;
         if let Some(ks) = self.keystore.as_mut() {
             for g in core::mem::take(&mut self.staged_gens).into_iter().rev() {
@@ -2654,6 +2709,21 @@ impl<D: BlockDevice> Tree<D> {
     }
 
     fn commit_inner(&mut self, txg: u64) -> Result<u64, TreeError> {
+        let clones = self.write_transaction(txg)?;
+        self.advance_inner(true)?;
+        self.pending_volume_keys = false;
+        self.key_area_retry = false;
+        for (src, dst) in clones {
+            for k in [src, dst] {
+                let keep = self.keep.entry(k).or_insert(0);
+                *keep = (*keep).max(txg);
+            }
+        }
+        Ok(txg)
+    }
+
+    /// Writes everything of the transaction and starts to make it durable. Returns the clones that it makes.
+    fn write_transaction(&mut self, txg: u64) -> Result<Vec<(Key, Key)>, TreeError> {
         // A fresh salt before the first block is written (TFS.md, "The nonce rule"): a failing
         // entropy source leaves the disk untouched.
         if let Some(c) = self.stats.crypt.as_mut() {
@@ -2718,19 +2788,19 @@ impl<D: BlockDevice> Tree<D> {
         }
         // An interruption here leaves the key of a volume that never came to be. It harms
         // nothing, and `retire_key_gens` removes it.
-        let committed = self.pool.commit(root_ptr)?;
-        self.pending_volume_keys = false;
-        self.key_area_retry = false;
-        debug_assert_eq!(committed, txg);
-        for (src, dst) in clones {
-            for k in [src, dst] {
-                let keep = self.keep.entry(k).or_insert(0);
-                *keep = (*keep).max(txg);
-            }
-        }
+        self.pool.begin(root_ptr)?;
+        self.space.txg_started();
         // Bekräftelsen flushar efter alla tidigare skrivningar, också lagningar (DFS-012).
-        self.stats.stats.repaired += core::mem::take(&mut self.stats.unflushed);
-        self.space.txg_committed(txg)?;
+        self.started = Some(core::mem::take(&mut self.stats.unflushed));
+        Ok(clones)
+    }
+
+    fn advance_inner(&mut self, wait: bool) -> Result<bool, TreeError> {
+        if !self.pool.advance(wait)? {
+            return Ok(false);
+        }
+        self.stats.stats.repaired += self.started.take().unwrap_or(0);
+        self.space.txg_committed(self.pool.txg())?;
         loop {
             let trim = self.space.take_trim();
             if trim.is_empty() {
@@ -2744,7 +2814,7 @@ impl<D: BlockDevice> Tree<D> {
                 }
             }
         }
-        Ok(txg)
+        Ok(true)
     }
 
     /// Skrubbning (DFS-010): läser **båda** kopiorna av varje nod i det senast bekräftade trädet,
@@ -2755,6 +2825,7 @@ impl<D: BlockDevice> Tree<D> {
     /// Kostnaden är en läsning av två block per nod i trädet, så skrubbning körs när systemet
     /// väljer (t.ex. schemalagt), inte vid varje montering.
     pub fn scrub(&mut self) -> Result<ScrubReport, TreeError> {
+        self.finish_commit()?;
         let before = self.stats.stats;
         let mut report = ScrubReport::default();
         if let Some(root) = self.pool.root() {
@@ -2804,7 +2875,9 @@ impl<D: BlockDevice> Tree<D> {
     }
 
     /// Avmonterar och lämnar tillbaka enheten. Ändringar efter senaste `commit` försvinner.
-    pub fn into_device(self) -> D {
+    pub fn into_device(mut self) -> D {
+        // If it fails, the disk has the transaction before it, as after a power cut.
+        let _ = self.finish_commit();
         self.pool.into_device()
     }
 }

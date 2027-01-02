@@ -581,13 +581,31 @@ impl<D: BlockDevice> Service<D> {
         self.trees.waiting.map(|waiting| waiting.limit.ns)
     }
 
-    /// Save what waits, and what programs changed in files that they map.
+    /// Save what waits, and what programs changed in files that they map. All of it is on the disk afterwards, also what
+    /// [`start_saving`](Self::start_saving) began with.
     pub fn save(&mut self) -> Result<(), Code> {
         let collected = self.collect();
         self.commit_waiting().and(collected)
     }
 
     pub(super) fn commit_waiting(&mut self) -> Result<(), Code> {
+        if self.trees.waiting.is_some() {
+            return self.commit_with(|fs| fs.commit().map(drop));
+        }
+        // What was changed before that may still be on its way.
+        let Some(fs) = self.fs.as_mut().filter(|fs| fs.is_committing()) else {
+            return Ok(());
+        };
+        fs.finish_commit().map_err(|e| {
+            self.lose();
+            code(e)
+        })
+    }
+
+    fn commit_with(
+        &mut self,
+        commit: impl FnOnce(&mut Fs<D>) -> Result<(), FsError>,
+    ) -> Result<(), Code> {
         if self.trees.waiting.take().is_none() {
             return Ok(());
         }
@@ -596,10 +614,32 @@ impl<D: BlockDevice> Service<D> {
             self.trees.sockets_changed = self.write_sockets().is_err();
         }
         let (fs, _) = self.fs()?;
-        fs.commit().map(drop).map_err(|e| {
+        commit(fs).map_err(|e| {
             self.lose();
             code(e)
         })
+    }
+
+    /// Like [`save`](Self::save), but the disk does the last part while others get their answers
+    /// ([`go_on_saving`](Self::go_on_saving)). Who wants to know that what it changed is saved asks for that
+    /// (`TREE_SYNC`).
+    pub fn start_saving(&mut self) -> Result<(), Code> {
+        let collected = self.collect();
+        self.start_commit().and(collected)
+    }
+
+    pub(super) fn start_commit(&mut self) -> Result<(), Code> {
+        self.commit_with(|fs| fs.start_commit())
+    }
+
+    /// After [`start_saving`](Self::start_saving), each time that the disk has done something. It does not wait for it.
+    pub fn go_on_saving(&mut self) {
+        if let Some(fs) = &mut self.fs
+            && fs.is_committing()
+            && fs.continue_commit().is_err()
+        {
+            self.lose();
+        }
     }
 
     /// Before somebody else changes something: a failure of theirs drops only their own change.
@@ -1405,7 +1445,7 @@ impl<D: BlockDevice> Service<D> {
         // The clock may have been set back.
         let is_time = |w: Waiting| now_ns.abs_diff(w.since) >= w.limit.ns;
         if is_full || self.trees.waiting.is_some_and(is_time) {
-            self.save()?;
+            self.start_saving()?;
         }
         Ok(())
     }

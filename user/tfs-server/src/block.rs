@@ -129,6 +129,12 @@ impl BlockClient {
         self.endpoint.0
     }
 
+    /// Whether a flush is a request to the disk that can go well.
+    #[allow(dead_code)] // for `hand.rs`
+    pub fn can_call_flush(&self) -> bool {
+        self.flags & FLAG_FLUSH != 0 && !self.failed
+    }
+
     /// A request that did not go through [`Self::call`] got this error.
     #[allow(dead_code)] // for `hand.rs`
     pub fn refused(&mut self, code: u32, block: u64, count: u64) -> IoError {

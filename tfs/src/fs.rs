@@ -1611,10 +1611,43 @@ impl<D: BlockDevice> Fs<D> {
 
     /// Bekräftar transaktionen (se [`Tree::commit`]).
     pub fn commit(&mut self) -> Result<u64, FsError> {
+        self.commit_with(|tree| tree.commit())
+    }
+
+    /// The first part of a [`commit`](Self::commit), see [`Tree::start_commit`]. Reads and changes can go on, and
+    /// [`continue_commit`](Self::continue_commit) has to be called until it is durable. After a failure everything since
+    /// the last transaction that is durable is lost.
+    pub fn start_commit(&mut self) -> Result<(), FsError> {
+        self.commit_with(|tree| tree.start_commit())
+    }
+
+    /// See [`Tree::continue_commit`].
+    pub fn continue_commit(&mut self) -> Result<bool, FsError> {
+        let r = self.tree.continue_commit();
+        self.aborted |= r.is_err();
+        Ok(r?)
+    }
+
+    /// See [`Tree::finish_commit`].
+    pub fn finish_commit(&mut self) -> Result<(), FsError> {
+        let r = self.tree.finish_commit();
+        self.aborted |= r.is_err();
+        Ok(r?)
+    }
+
+    /// Whether a commit is on its way to the disk.
+    pub fn is_committing(&self) -> bool {
+        self.tree.is_committing()
+    }
+
+    fn commit_with<T>(
+        &mut self,
+        commit: impl FnOnce(&mut Tree<D>) -> Result<T, TreeError>,
+    ) -> Result<T, FsError> {
         if self.aborted {
             return Err(FsError::Aborted);
         }
-        let r = self.commit_inner().map_err(|e| match e {
+        let r = self.commit_inner(commit).map_err(|e| match e {
             // Admission estimates; when the free space still runs out (see `admit`) the
             // caller gets the same error as an admission would give.
             FsError::Tree(TreeError::Space(AllocError::NoSpace { .. })) => FsError::PoolFull,
@@ -1628,7 +1661,10 @@ impl<D: BlockDevice> Fs<D> {
         r
     }
 
-    fn commit_inner(&mut self) -> Result<u64, FsError> {
+    fn commit_inner<T>(
+        &mut self,
+        commit: impl FnOnce(&mut Tree<D>) -> Result<T, TreeError>,
+    ) -> Result<T, FsError> {
         for st in self.vols.values_mut() {
             if st.meta_dirty {
                 self.tree
@@ -1657,7 +1693,7 @@ impl<D: BlockDevice> Fs<D> {
             self.tree
                 .insert(vol_space_key(vol), &encode_vol_space(&sp))?;
         }
-        Ok(self.tree.commit()?)
+        Ok(commit(&mut self.tree)?)
     }
 
     /// Re-encrypts the pool after a new master key ([`Tree::rotate_master`]): rewrites every

@@ -264,7 +264,9 @@ mod target {
     const TO_REMOVE: u64 = 1 << (2 * TREE_BITS);
     /// The kernel's bit there: the shell or the desktop has run for a while (`FILES_WORK` in kernel/src/fs.rs).
     const WORKS: u64 = 1 << 63;
-    const _: () = assert!(TO_REMOVE < WORKS);
+    /// The disk has flushed what it was given ([`hand::tell`]).
+    const FLUSHED: u64 = MEMORY << 1;
+    const _: () = assert!(TO_REMOVE < MEMORY && FLUSHED < WORKS);
     /// It has come. If the disk is locked then, the security version is kept when it is unlocked.
     static HAS_WORKED: AtomicBool = AtomicBool::new(false);
 
@@ -800,6 +802,7 @@ mod target {
         let mut request = [0; MAX_MESSAGE];
         let mut reply = [0; MAX_MESSAGE];
         let mut buffers = Buffers::default();
+        hand::tell(wake.0, FLUSHED);
         let (mut save_at, mut look_at) = (None, None);
         // The mount may have left some, before this thread could be told.
         let mut remove_at = Some(clock_get()?);
@@ -821,10 +824,11 @@ mod target {
             let now = clock_get()?;
             let may_wait = with_pool(|pool| {
                 let service = pool.service.as_mut()?;
+                // The clients are told in their next request if any of this fails.
                 if save_at.is_some_and(|at| now >= at) {
-                    // The clients are told in their next request if this fails.
-                    let _ = service.save();
+                    let _ = service.start_saving();
                 }
+                service.go_on_saving();
                 service.may_wait_ns()
             })?;
             save_at = may_wait.map(|ns| {
@@ -1396,6 +1400,24 @@ mod target {
             match self {
                 Device::Ram(d) => d.flush(),
                 Device::Disk(d) => d.flush(),
+            }
+        }
+        fn start_flush(&mut self) -> Result<(), IoError> {
+            match self {
+                Device::Ram(d) => d.start_flush(),
+                Device::Disk(d) => d.start_flush(),
+            }
+        }
+        fn flush_is_done(&mut self) -> bool {
+            match self {
+                Device::Ram(d) => d.flush_is_done(),
+                Device::Disk(d) => d.flush_is_done(),
+            }
+        }
+        fn finish_flush(&mut self) -> Result<(), IoError> {
+            match self {
+                Device::Ram(d) => d.finish_flush(),
+                Device::Disk(d) => d.finish_flush(),
             }
         }
         fn discard(&mut self, block: u64, count: u64) -> Result<(), IoError> {

@@ -17,6 +17,8 @@ pub trait Hand: BlockDevice {
     /// Start to read `count` blocks, or to write them from `data`. The last request is finished, and the blocks are on the
     /// disk and no more than one request can have.
     fn begin(&mut self, block: u64, count: u64, data: Option<&[u8]>);
+    /// Start a flush. `false`: there is none to wait for here.
+    fn begin_flush(&mut self) -> bool;
     /// Whether it is done.
     fn is_done(&self) -> bool;
     /// Wait until it is done.
@@ -38,6 +40,8 @@ enum Job {
         block: u64,
         count: u64,
     },
+    /// Nothing else goes on behind until [`BlockDevice::finish_flush`] has fetched what came of it.
+    Flush,
 }
 
 pub struct Behind<D: Hand> {
@@ -97,8 +101,12 @@ impl<D: Hand> Behind<D> {
 impl<D: Hand> Background for Behind<D> {
     fn start_read(&mut self, block: u64, count: u64) -> bool {
         let bytes = usize::try_from(count).map_or(usize::MAX, |n| n.saturating_mul(BLOCK_SIZE));
-        let is_writing = matches!(self.job, Job::Write { .. }) && !self.device.is_done();
-        if is_writing || !self.can(block, bytes) {
+        let is_busy = match self.job {
+            Job::Write { .. } => !self.device.is_done(),
+            Job::Flush => true,
+            Job::None | Job::Read { .. } => false,
+        };
+        if is_busy || !self.can(block, bytes) {
             return false;
         }
         // An old read that nobody fetched does not matter, and a write says itself that it failed.
@@ -128,7 +136,7 @@ impl<D: Hand> Background for Behind<D> {
 
     fn start_write(&mut self, block: u64, data: &[u8]) -> Result<bool, IoError> {
         self.check()?;
-        if !self.can(block, data.len()) {
+        if self.job == Job::Flush || !self.can(block, data.len()) {
             return Ok(false);
         }
         // A file that is copied is read and written in turn, and what is read ahead is fetched in between. What is still there
@@ -170,6 +178,32 @@ impl<D: Hand> BlockDevice for Behind<D> {
         self.device.flush()
     }
 
+    fn start_flush(&mut self) -> Result<(), IoError> {
+        // What a read got nobody fetches after this, also not that it failed.
+        let is_read = matches!(self.job, Job::Read { .. });
+        let done = self.finish();
+        if !is_read {
+            done?;
+        }
+        self.check()?;
+        if self.most > 0 && self.device.begin_flush() {
+            self.job = Job::Flush;
+        }
+        Ok(())
+    }
+
+    fn flush_is_done(&mut self) -> bool {
+        self.job != Job::Flush || self.device.is_done()
+    }
+
+    fn finish_flush(&mut self) -> Result<(), IoError> {
+        if self.job != Job::Flush {
+            return self.flush();
+        }
+        self.finish()?;
+        self.check()
+    }
+
     fn discard(&mut self, block: u64, count: u64) -> Result<(), IoError> {
         check_blocks(self.device.block_count(), block, count)?;
         self.settle(block, count)?;
@@ -201,6 +235,10 @@ mod tests {
         disk: MemDevice,
         begun: Option<(u64, u64, Option<Vec<u8>>)>,
         got: Vec<u8>,
+        /// A flush is under way, and what the disk had then.
+        flushing: Option<MemDevice>,
+        /// What survives a power cut.
+        safe: MemDevice,
         behind: Vec<(char, u64, u64)>,
         front: Vec<(char, u64, u64)>,
         fails: bool,
@@ -209,6 +247,8 @@ mod tests {
     impl Late {
         fn new(disk: MemDevice) -> Late {
             Late {
+                safe: disk.clone(),
+                flushing: None,
                 disk,
                 begun: None,
                 got: Vec::new(),
@@ -221,15 +261,28 @@ mod tests {
 
     impl Hand for Late {
         fn begin(&mut self, block: u64, count: u64, data: Option<&[u8]>) {
-            assert!(self.begun.is_none());
+            assert!(self.begun.is_none() && self.flushing.is_none());
             let kind = if data.is_some() { 'w' } else { 'r' };
             self.behind.push((kind, block, count));
             self.begun = Some((block, count, data.map(<[u8]>::to_vec)));
         }
+        fn begin_flush(&mut self) -> bool {
+            assert!(self.begun.is_none() && self.flushing.is_none());
+            self.behind.push(('f', 0, 0));
+            self.flushing = Some(self.disk.clone());
+            true
+        }
         fn is_done(&self) -> bool {
-            self.begun.is_none()
+            self.begun.is_none() && self.flushing.is_none()
         }
         fn finish(&mut self) -> Result<(), IoError> {
+            if let Some(had) = self.flushing.take() {
+                if self.fails {
+                    return Err(IoError::Medium { block: 0 });
+                }
+                self.safe = had;
+                return Ok(());
+            }
             let Some((block, count, data)) = self.begun.take() else {
                 return Ok(());
             };
@@ -264,6 +317,7 @@ mod tests {
             self.disk.write(block, buf)
         }
         fn flush(&mut self) -> Result<(), IoError> {
+            self.safe = self.disk.clone();
             self.disk.flush()
         }
         fn discard(&mut self, block: u64, count: u64) -> Result<(), IoError> {
@@ -359,6 +413,45 @@ mod tests {
         assert!(!d.start_read(BLOCKS, 1) && !d.start_read(0, 65) && !d.start_read(0, u64::MAX));
     }
 
+    #[test]
+    fn a_flush_goes_on_behind_and_says_what_came_of_it() {
+        let mut d = WritesTogether::new(Behind::new(Late::new(plain()), MOST), MOST);
+        // A write that is put together, or is on its way, comes before it.
+        d.write(8, &data(70, 7)).unwrap();
+        d.start_flush().unwrap();
+        assert!(!d.flush_is_done());
+        // Others read and write meanwhile. That is not part of it, and nothing else goes on behind.
+        let mut buf = data(1, 0);
+        d.read(8, &mut buf).unwrap();
+        assert_eq!(buf, data(1, 7));
+        d.write(8, &data(1, 9)).unwrap();
+        assert!(!d.device.start_read(100, 4));
+        assert_eq!(d.device.start_write(100, &data(4, 1)), Ok(false));
+        d.finish_flush().unwrap();
+        assert!(d.flush_is_done());
+        d.device.device.safe.read(8, &mut buf).unwrap();
+        assert_eq!(buf, data(1, 7));
+
+        d.start_flush().unwrap();
+        d.device.device.fails = true;
+        let error = Err(IoError::Medium { block: 0 });
+        assert_eq!(d.finish_flush(), error);
+        // It is told once, as by an ordinary one, also if the next one comes first.
+        d.start_flush().unwrap();
+        assert_eq!(d.start_flush(), error);
+        d.device.device.fails = false;
+        d.flush().unwrap();
+
+        // Without a part of the work behind it is an ordinary flush.
+        let mut d = Behind::new(Late::new(plain()), 0);
+        d.write(8, &data(1, 7)).unwrap();
+        d.start_flush().unwrap();
+        assert!(d.flush_is_done() && d.device.behind.is_empty());
+        d.finish_flush().unwrap();
+        d.device.safe.read(8, &mut buf).unwrap();
+        assert_eq!(buf, data(1, 7));
+    }
+
     #[derive(Clone, Debug)]
     enum Op {
         Read(u64, u64),
@@ -368,6 +461,8 @@ mod tests {
         Append(u64, u8),
         Discard(u64, u64),
         Flush,
+        StartFlush,
+        FinishFlush,
     }
 
     fn arb_op() -> impl Strategy<Value = Op> {
@@ -379,6 +474,8 @@ mod tests {
             6 => (1..20_u64, any::<u8>()).prop_map(|(n, byte)| Op::Append(n, byte)),
             1 => part().prop_map(|(at, n)| Op::Discard(at, n)),
             1 => Just(Op::Flush),
+            2 => Just(Op::StartFlush),
+            2 => Just(Op::FinishFlush),
         ]
     }
 
@@ -390,6 +487,8 @@ mod tests {
             let behind = Behind::new(Late::new(plain.clone()), MOST);
             let mut d = ReadsAhead::new(WritesTogether::new(behind, MOST), MOST);
             let (mut read_to, mut written_to) = (0, 0);
+            // What the disk has to have for good once the flush that was started is done.
+            let mut started = None;
             for op in ops.into_iter().chain([Op::Flush]) {
                 match op {
                     Op::Read(_, n) | Op::Follow(n) => {
@@ -409,6 +508,19 @@ mod tests {
                     Op::Discard(at, n) => {
                         prop_assert_eq!(d.discard(at, n), plain.discard(at, n));
                     }
+                    Op::StartFlush if started.is_none() => {
+                        d.start_flush().unwrap();
+                        started = Some(plain.clone());
+                    }
+                    Op::FinishFlush if let Some(mut had) = started.take() => {
+                        d.finish_flush().unwrap();
+                        prop_assert!(d.flush_is_done());
+                        let mut all = [data(BLOCKS, 0), data(BLOCKS, 0)];
+                        d.device.device.device.safe.read(0, &mut all[0]).unwrap();
+                        had.read(0, &mut all[1]).unwrap();
+                        prop_assert!(all[0] == all[1]);
+                    }
+                    Op::StartFlush | Op::FinishFlush => {}
                     Op::Flush => {
                         prop_assert_eq!(d.flush(), plain.flush());
                         let mut all = [data(BLOCKS, 0), data(BLOCKS, 0)];

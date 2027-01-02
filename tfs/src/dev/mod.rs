@@ -90,6 +90,25 @@ pub trait BlockDevice {
     /// Gör alla tidigare skrivningar beständiga. När `Ok` returneras överlever de ett strömavbrott.
     fn flush(&mut self) -> Result<(), IoError>;
 
+    /// Starts a [`flush`](Self::flush) of all writes until now and goes on, for a device that can do that while it gets
+    /// other requests. Writes from now on can still be lost after it. Every start is followed by
+    /// [`finish_flush`](Self::finish_flush) before the next start; other flushes may come in between.
+    fn start_flush(&mut self) -> Result<(), IoError> {
+        Ok(())
+    }
+
+    /// Whether [`finish_flush`](Self::finish_flush) would not wait for the device, or whether this device does the whole
+    /// flush there.
+    fn flush_is_done(&mut self) -> bool {
+        true
+    }
+
+    /// Waits until the started flush is done. `Ok`: what was written before [`start_flush`](Self::start_flush) survives a
+    /// power cut.
+    fn finish_flush(&mut self) -> Result<(), IoError> {
+        self.flush()
+    }
+
     /// Talar om att blocken inte längre används (TRIM). Innehållet blir ospecificerat.
     fn discard(&mut self, block: u64, count: u64) -> Result<(), IoError>;
 }
@@ -130,6 +149,18 @@ impl<T: BlockDevice + ?Sized> BlockDevice for &mut T {
 
     fn flush(&mut self) -> Result<(), IoError> {
         (**self).flush()
+    }
+
+    fn start_flush(&mut self) -> Result<(), IoError> {
+        (**self).start_flush()
+    }
+
+    fn flush_is_done(&mut self) -> bool {
+        (**self).flush_is_done()
+    }
+
+    fn finish_flush(&mut self) -> Result<(), IoError> {
+        (**self).finish_flush()
     }
 
     fn discard(&mut self, block: u64, count: u64) -> Result<(), IoError> {

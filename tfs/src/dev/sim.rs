@@ -87,6 +87,11 @@ pub struct CrashDevice {
     /// Strömmen går när `ops` når det här värdet.
     cut_at: Option<u64>,
     powered: bool,
+    /// After a started flush: how many of the versions in `pending` it makes durable.
+    flushing: Option<BTreeMap<u64, usize>>,
+    /// So many times more [`BlockDevice::flush_is_done`] says no, and how many times it does after each start.
+    polls: u32,
+    polls_each: u32,
 }
 
 impl CrashDevice {
@@ -108,7 +113,15 @@ impl CrashDevice {
             ops: 0,
             cut_at: None,
             powered: true,
+            flushing: None,
+            polls: 0,
+            polls_each: 0,
         }
+    }
+
+    /// From now on a started flush goes on until somebody has asked `n` times whether it is done, or waits for it.
+    pub fn slow_flushes(&mut self, n: u32) {
+        self.polls_each = n;
     }
 
     /// Väljer vad kastade block innehåller. Standard är [`DiscardMode::Any`].
@@ -241,6 +254,43 @@ impl BlockDevice for CrashDevice {
         }
         self.durable.copy_from_slice(&self.current);
         self.pending.clear();
+        if let Some(flushing) = &mut self.flushing {
+            flushing.clear();
+        }
+        Ok(())
+    }
+
+    fn start_flush(&mut self) -> Result<(), IoError> {
+        if !self.powered {
+            return Err(IoError::PowerLost);
+        }
+        assert!(self.flushing.is_none(), "one flush at a time");
+        let versions = self.pending.iter().map(|(&b, v)| (b, v.len()));
+        self.flushing = Some(versions.collect());
+        self.polls = self.polls_each;
+        Ok(())
+    }
+
+    fn flush_is_done(&mut self) -> bool {
+        let is_done = self.polls == 0;
+        self.polls = self.polls.saturating_sub(1);
+        is_done
+    }
+
+    fn finish_flush(&mut self) -> Result<(), IoError> {
+        if self.begin_op()? {
+            return Err(IoError::PowerLost);
+        }
+        // What was written since is as lost in a power cut as before.
+        for (block, count) in self.flushing.take().expect("a started flush") {
+            let versions = self.pending.get_mut(&block).expect("written before it");
+            let last = versions.drain(..count).next_back().expect("a version");
+            let off = block as usize * BLOCK_SIZE;
+            self.durable[off..off + BLOCK_SIZE].copy_from_slice(&last);
+            if versions.is_empty() {
+                self.pending.remove(&block);
+            }
+        }
         Ok(())
     }
 

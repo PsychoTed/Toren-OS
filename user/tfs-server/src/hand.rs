@@ -4,7 +4,7 @@
 
 use crate::behind::Hand;
 use crate::block::{BlockClient, call, place};
-use crate::blockproto::{BLOCK, READ, WRITE};
+use crate::blockproto::{BLOCK, ERR_IO, FLUSH, READ, WRITE};
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use libtoren::{Deadline, Endpoint, Error, Handle, Notification, OwnedHandle};
 use tfs::dev::{BlockDevice, IoError};
@@ -22,6 +22,15 @@ static IS_DONE: AtomicBool = AtomicBool::new(true);
 /// Notifications, which live as long as the program: 0 until the thread exists.
 static GO: AtomicU32 = AtomicU32::new(0);
 static DONE: AtomicU32 = AtomicU32::new(0);
+/// Whoever wants to know when a flush is done: a notification (0: nobody), and what to raise there.
+static TOLD: AtomicU32 = AtomicU32::new(0);
+static TOLD_BITS: AtomicU64 = AtomicU64::new(0);
+
+/// From now on `bits` are raised in `told` when a flush is done.
+pub fn tell(told: Handle, bits: u64) {
+    TOLD_BITS.store(bits, Ordering::Relaxed);
+    TOLD.store(told.raw(), Ordering::Release);
+}
 
 fn notification(of: &AtomicU32) -> Result<Notification, Error> {
     Handle::from_raw(of.load(Ordering::Acquire)).map(Notification)
@@ -60,25 +69,45 @@ pub extern "C" fn main(_: u64) -> ! {
         if IS_DONE.load(Ordering::Acquire) {
             continue;
         }
+        let op = OP.load(Ordering::Relaxed);
         let mut payload = [0; 16];
         payload[..8].copy_from_slice(&BLOCK_AT.load(Ordering::Relaxed).to_le_bytes());
         payload[8..12].copy_from_slice(&COUNT.load(Ordering::Relaxed).to_le_bytes());
         payload[12..].copy_from_slice(&OFFSET.load(Ordering::Relaxed).to_le_bytes());
         let result = Handle::from_raw(ENDPOINT.load(Ordering::Relaxed))
-            .map_err(|_| crate::blockproto::ERR_IO)
+            .map_err(|_| ERR_IO)
             .and_then(|endpoint| {
-                let op = OP.load(Ordering::Relaxed);
-                call(&Endpoint(endpoint), op, &payload, None, &mut [])
+                let payload = if op == FLUSH { &[][..] } else { &payload };
+                call(&Endpoint(endpoint), op, payload, None, &mut [])
             })
             .map_or_else(u64::from, |_| WENT_WELL);
         RESULT.store(result, Ordering::Relaxed);
         IS_DONE.store(true, Ordering::Release);
         let _ = notification(&DONE).and_then(|done| done.signal(1));
+        if op == FLUSH && TOLD.load(Ordering::Acquire) != 0 {
+            let bits = TOLD_BITS.load(Ordering::Relaxed);
+            let _ = notification(&TOLD).and_then(|told| told.signal(bits));
+        }
     }
 }
 
 /// The disk, with the thread.
 pub struct TwoHands(pub BlockClient);
+
+impl TwoHands {
+    /// Let the thread do it. The last request is finished.
+    fn go(&mut self, op: u32, block: u64, count: u64) {
+        ENDPOINT.store(self.0.endpoint().raw(), Ordering::Relaxed);
+        OP.store(op, Ordering::Relaxed);
+        BLOCK_AT.store(block, Ordering::Relaxed);
+        COUNT.store(count as u32, Ordering::Relaxed);
+        IS_DONE.store(false, Ordering::Release);
+        if notification(&GO).and_then(|go| go.signal(1)).is_err() {
+            RESULT.store(ERR_IO.into(), Ordering::Relaxed);
+            IS_DONE.store(true, Ordering::Release);
+        }
+    }
+}
 
 impl Hand for TwoHands {
     fn begin(&mut self, block: u64, count: u64, data: Option<&[u8]>) {
@@ -92,16 +121,17 @@ impl Hand for TwoHands {
                 core::ptr::copy_nonoverlapping(data.as_ptr(), place(offset), data.len());
             }
         }
-        ENDPOINT.store(self.0.endpoint().raw(), Ordering::Relaxed);
-        OP.store(if data.is_some() { WRITE } else { READ }, Ordering::Relaxed);
-        BLOCK_AT.store(block, Ordering::Relaxed);
-        COUNT.store(count as u32, Ordering::Relaxed);
         OFFSET.store(offset as u32, Ordering::Relaxed);
-        IS_DONE.store(false, Ordering::Release);
-        if notification(&GO).and_then(|go| go.signal(1)).is_err() {
-            RESULT.store(crate::blockproto::ERR_IO.into(), Ordering::Relaxed);
-            IS_DONE.store(true, Ordering::Release);
+        self.go(if data.is_some() { WRITE } else { READ }, block, count);
+    }
+
+    fn begin_flush(&mut self) -> bool {
+        // Without a cache in the disk there is nothing to wait for.
+        if !self.0.can_call_flush() {
+            return false;
         }
+        self.go(FLUSH, 0, 0);
+        true
     }
 
     fn is_done(&self) -> bool {

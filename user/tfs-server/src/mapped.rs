@@ -274,7 +274,7 @@ impl<D: BlockDevice> Service<D> {
             return Err(self.failed(e));
         }
         if self.trees.wait(0, bytes) {
-            self.commit_waiting()?;
+            self.start_commit()?;
         }
         Ok(())
     }

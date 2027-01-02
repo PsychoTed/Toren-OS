@@ -658,6 +658,116 @@ fn power_cut_at_every_point_with_files() {
     }
 }
 
+/// Like [`crash_workload`], but each commit goes on while files are read and changed.
+fn workload_behind(dev: &mut CrashDevice, seed: u64) -> (BTreeMap<u64, Model>, u64, bool) {
+    let mut snaps = BTreeMap::new();
+    let mut fs = match mkfs(&mut *dev, true) {
+        Ok(f) => f,
+        Err(_) => return (snaps, 0, false),
+    };
+    let mut m = Model::new();
+    // What the last commit that was started has.
+    let mut last = m.clone();
+    snaps.insert(fs.tree().pool().txg(), m.clone());
+    let mut rng = SimRng::new(seed);
+    let result = (|| {
+        for round in 0..140u64 {
+            match rng.below(12) {
+                0 if m.len() < 4 => {
+                    let f = fs.create_file(V, Some(12 + rng.below(4) as u8))?;
+                    m.insert(f, Vec::new());
+                }
+                1 if m.len() > 2 => {
+                    let f = *m.keys().next().unwrap();
+                    fs.remove_object(V, f)?;
+                    m.remove(&f);
+                }
+                2..=5 if !m.is_empty() => {
+                    let f = *m.keys().nth(rng.below(m.len() as u64) as usize).unwrap();
+                    let pos = rng.below(60_000) as usize;
+                    let d = bytes(round * 31 + rng.below(1000), rng.below(40_000) as usize);
+                    fs.write(V, f, pos as u64, &d)?;
+                    model_write(m.get_mut(&f).unwrap(), pos, &d);
+                }
+                6..=7 => {
+                    // It waits for the one before it.
+                    fs.finish_commit()?;
+                    snaps.insert(fs.tree().pool().next_txg(), m.clone());
+                    fs.start_commit()?;
+                    last = m.clone();
+                }
+                8 => {
+                    fs.finish_commit()?;
+                    snaps.insert(fs.tree().pool().next_txg(), m.clone());
+                    fs.commit()?;
+                    last = m.clone();
+                }
+                9 => {
+                    fs.discard()?;
+                    assert!(!fs.is_committing());
+                    m = last.clone();
+                }
+                _ => {
+                    fs.continue_commit()?;
+                }
+            }
+            if round % 8 == 0 && fs.tree().pool().device_ref().is_powered() {
+                assert_same(&mut fs, &m);
+            }
+        }
+        Ok::<(), FsError>(())
+    })();
+    let acked = fs.tree().pool().txg();
+    // The workload itself has room for everything.
+    assert!(
+        result.is_ok() || !fs.tree().pool().device_ref().is_powered(),
+        "{result:?}"
+    );
+    // Forgotten, not unmounted: what goes on is as it is when the power goes.
+    core::mem::forget(fs);
+    (snaps, acked, true)
+}
+
+/// The power goes at every request while commits go on behind other changes: the transaction that was on its way is there
+/// as a whole or not at all, and nothing of the one after it.
+#[test]
+fn power_cut_at_every_point_while_a_commit_goes_on() {
+    for (seed, polls) in [(5, 3), (6, 0), (7, 9)] {
+        let new = || {
+            let mut dev = CrashDevice::new(700);
+            dev.slow_flushes(polls);
+            dev
+        };
+        let mut full = new();
+        let (_, acked, _) = workload_behind(&mut full, seed);
+        assert!(acked > 15, "{acked}");
+        for cut in 1..=full.ops() {
+            let mut dev = new();
+            dev.cut_power_after(cut);
+            let (snaps, acked, created) = workload_behind(&mut dev, seed);
+            let mut rng = SimRng::new(cut * 3 + seed);
+            let img = dev.crash_image(&mut rng, cut % 2 == 0);
+            if !created {
+                continue;
+            }
+            let (mut fs, _) = Fs::open(img, true).unwrap();
+            let txg = fs.tree().pool().txg();
+            assert!(
+                txg == acked || txg == acked + 1,
+                "cut at {cut}: {txg}, durable {acked}"
+            );
+            let want = snaps[&txg].clone();
+            assert_same(&mut fs, &want);
+            let f = fs.create_file(V, None).unwrap();
+            fs.write(V, f, 0, b"after").unwrap();
+            fs.start_commit().unwrap();
+            let (mut fs, _) = Fs::open(fs.into_device(), true).unwrap();
+            assert_same(&mut fs, &want);
+            assert_file(&mut fs, f, b"after");
+        }
+    }
+}
+
 // ---------------------------------------------------------------- skrivförstärkning
 
 /// Skrivförstärkning för en fil på 16 MiB: sekventiell skrivning, och slumpade skrivningar om

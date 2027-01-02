@@ -163,6 +163,18 @@ impl<D: Background> BlockDevice for ReadsAhead<D> {
         self.device.flush()
     }
 
+    fn start_flush(&mut self) -> Result<(), IoError> {
+        self.device.start_flush()
+    }
+
+    fn flush_is_done(&mut self) -> bool {
+        self.device.flush_is_done()
+    }
+
+    fn finish_flush(&mut self) -> Result<(), IoError> {
+        self.device.finish_flush()
+    }
+
     fn discard(&mut self, block: u64, count: u64) -> Result<(), IoError> {
         self.changes(block, count);
         self.device.discard(block, count)

@@ -156,6 +156,16 @@ pub struct Pool<D> {
     unsure: bool,
     /// Incompat features the next transaction starts to use ([`require`](Self::require)).
     required: u64,
+    /// See [`begin`](Self::begin).
+    started: Option<Started>,
+}
+
+/// A transaction on its way to the disk: first a flush of what it points to, then its superblocks and a flush of them.
+#[derive(Debug)]
+struct Started {
+    next: Uberblock,
+    /// The superblocks are written.
+    is_written: bool,
 }
 
 impl<D: BlockDevice> Pool<D> {
@@ -233,6 +243,7 @@ impl<D: BlockDevice> Pool<D> {
             failed: false,
             unsure: false,
             required: 0,
+            started: None,
         };
         pool.commit(None)?;
         Ok(pool)
@@ -364,6 +375,7 @@ impl<D: BlockDevice> Pool<D> {
                 failed: false,
                 unsure: false,
                 required: 0,
+                started: None,
             },
             report,
         ))
@@ -375,12 +387,19 @@ impl<D: BlockDevice> Pool<D> {
     ///
     /// Vid fel blir poolen obrukbar ([`PoolError::Failed`] för alla senare skrivningar): det går
     /// inte att veta vad som nådde disken. Montera om för att fortsätta från det som är beständigt.
-    #[expect(
-        clippy::arithmetic_side_effects,
-        reason = "the rings lie inside the device"
-    )]
     pub fn commit(&mut self, root: Option<BlockPtr>) -> Result<u64, PoolError> {
+        self.advance(true)?;
+        self.begin(root)?;
+        self.advance(true)?;
+        Ok(self.current.txg)
+    }
+
+    /// The first part of a [`commit`](Self::commit). Until [`advance`](Self::advance) has said that it is done the
+    /// transaction is not durable, and [`root`](Self::root) is the one before it. What is written to the device
+    /// meanwhile belongs to the next transaction.
+    pub(crate) fn begin(&mut self, root: Option<BlockPtr>) -> Result<(), PoolError> {
         self.check_writable()?;
+        debug_assert!(self.started.is_none(), "one transaction at a time");
         let txg = self.max_txg.checked_add(1).ok_or(PoolError::TxgOverflow)?;
         let mut next = Uberblock {
             txg,
@@ -389,33 +408,70 @@ impl<D: BlockDevice> Pool<D> {
         };
         next.features.incompat |= self.required;
         // Validera före första skrivningen: ett fel här är ett programfel och lämnar disken orörd.
-        let block = next.encode().map_err(PoolError::Format)?;
-        let slot = Uberblock::slot_for(txg) as u64;
-        let g = self.label.geometry;
-        let result = (|| {
-            self.dev.flush()?;
-            self.dev.write(g.ring_a.start + slot, &block)?;
-            self.dev.write(g.ring_b.start + slot, &block)?;
-            self.dev.flush()
-        })();
-        match result {
-            Ok(()) => {
-                self.current = next;
-                self.required = 0;
-                self.on_disk
-                    .retain(|u| Uberblock::slot_for(u.txg) != Uberblock::slot_for(txg));
-                self.on_disk.insert(0, next);
-                self.doubtful &= !slot_bit(Uberblock::slot_for(txg));
-                self.max_txg = txg;
-                self.committed_since_open = true;
-                Ok(txg)
-            }
-            Err(e) => {
-                self.failed = true;
-                self.unsure = true;
-                Err(PoolError::Io(e))
-            }
+        next.encode().map_err(PoolError::Format)?;
+        if let Err(e) = self.dev.start_flush() {
+            return Err(self.give_up(e));
         }
+        self.max_txg = txg;
+        self.required = 0;
+        self.started = Some(Started {
+            next,
+            is_written: false,
+        });
+        Ok(())
+    }
+
+    /// Goes on with what [`begin`](Self::begin) began, and waits for the device only if `wait`. True when the transaction
+    /// is durable, or when there is none on its way.
+    #[expect(
+        clippy::arithmetic_side_effects,
+        reason = "the rings lie inside the device"
+    )]
+    pub(crate) fn advance(&mut self, wait: bool) -> Result<bool, PoolError> {
+        while let Some(started) = &self.started {
+            if !wait && !self.dev.flush_is_done() {
+                return Ok(false);
+            }
+            let (next, is_written) = (started.next, started.is_written);
+            let result = self.dev.finish_flush().and_then(|()| {
+                if is_written {
+                    return Ok(());
+                }
+                // What it points to is durable now.
+                let block = next.encode().map_err(|_| IoError::Medium { block: 0 })?;
+                let slot = Uberblock::slot_for(next.txg) as u64;
+                let g = self.label.geometry;
+                self.dev.write(g.ring_a.start + slot, &block)?;
+                self.dev.write(g.ring_b.start + slot, &block)?;
+                self.dev.start_flush()
+            });
+            if let Err(e) = result {
+                return Err(self.give_up(e));
+            }
+            if !is_written {
+                self.started = Some(Started {
+                    next,
+                    is_written: true,
+                });
+                continue;
+            }
+            let slot = Uberblock::slot_for(next.txg);
+            self.started = None;
+            self.current = next;
+            self.on_disk.retain(|u| Uberblock::slot_for(u.txg) != slot);
+            self.on_disk.insert(0, next);
+            self.doubtful &= !slot_bit(slot);
+            self.committed_since_open = true;
+        }
+        Ok(true)
+    }
+
+    /// A write or flush of a commit failed.
+    fn give_up(&mut self, e: IoError) -> PoolError {
+        self.started = None;
+        self.failed = true;
+        self.unsure = true;
+        PoolError::Io(e)
     }
 
     /// Alla giltiga överblock för poolen som fanns i ringen vid montering, högst txg först.

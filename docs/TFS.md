@@ -118,6 +118,11 @@ is detected on read.
 the superblock pointing to it is written and flushed. Write order: data → metadata → flush →
 superblock → flush.
 
+Others need not wait for the two flushes: `start_commit` writes the transaction and starts the first, and `continue_commit`
+takes the next step once the disk is done. What is changed meanwhile belongs to the next transaction, which starts no sooner than
+the last one is durable. The order on the disk is the same, and blocks that a transaction frees count as freed by it only when
+it is durable. `commit` does all of it at once.
+
 ## The nonce rule (formal)
 
 Invariant D2 in [SECURITY\_MODEL.md](SECURITY_MODEL.md): *a (key, nonce) pair never encrypts two
@@ -491,6 +496,10 @@ each request is a command, its data and a status, one at a time, and many sticks
   |2 files of 24 MiB|102 requests, 4.0 flushes|19 requests, 1.0 flushes|
 
   Not measured: a real USB stick.
+* **Saving in the background:** the changes of Linux programs are saved after at most a second, and `tfs-server` answers others while the disk
+  flushes. Only who asks for its changes to be on the disk (`TREE_SYNC`, from `fsync`) waits. The thread that reads and writes behind does the
+  flush, and nothing is read ahead meanwhile. A disk that takes one request at a time still lets a read wait for the flush, but not what is
+  kept in memory.
 * **File contents in memory:** `tfs-server` keeps parts of 64 KiB of the files that Linux programs map or read, and gives them to the next one that asks
 ([ADR-0066](adr/0066-linux-programs-share-the-file-pages-that-they-read.md)). Native programs do not have this yet.
 

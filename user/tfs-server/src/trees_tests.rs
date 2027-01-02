@@ -318,6 +318,46 @@ fn open_files_outlive_their_names() {
     assert_eq!(other.metadata(folder), Err(HostError::NotFound));
 }
 
+/// What the server's loop does until nothing is on its way to the disk.
+fn goes_on<D: BlockDevice>(service: &mut Service<D>) {
+    while service.fs().unwrap().0.is_committing() {
+        service.go_on_saving();
+    }
+}
+
+/// While the disk saves, requests get their answers, and who asks for its changes to be saved waits for that.
+#[test]
+fn requests_go_on_while_the_disk_saves() {
+    let shared = service();
+    let mut files = open(&shared, 0);
+    let root = files.root();
+    let file = files.create(root, b"f", Kind::File, 0o600).unwrap();
+    files.append(file, b"a").unwrap();
+    let is_saving = |shared: &Shared| shared.borrow_mut().0.fs().unwrap().0.is_committing();
+    let saved = |shared: &Shared| read(&mut after_crash(shared), b"/linux/f");
+    shared.borrow_mut().0.start_saving().unwrap();
+    assert!(is_saving(&shared));
+    assert_eq!(shared.borrow_mut().0.may_wait_ns(), None);
+    assert_eq!(saved(&shared), Err(ERR_NOT_FOUND));
+    let mut buf = [0; 8];
+    assert_eq!(files.read_file(file, 0, &mut buf), Ok(1));
+    files.append(file, b"b").unwrap();
+    assert_eq!(files.read_file(file, 0, &mut buf), Ok(2));
+    assert!(is_saving(&shared));
+    // The later change is not part of what is being saved, but it is saved next.
+    goes_on(&mut shared.borrow_mut().0);
+    assert_eq!(saved(&shared).unwrap(), b"a");
+    files.sync().unwrap();
+    assert!(!is_saving(&shared));
+    assert_eq!(saved(&shared).unwrap(), b"ab");
+    // Nothing waits, but it is not on the disk yet either.
+    files.append(file, b"c").unwrap();
+    shared.borrow_mut().0.start_saving().unwrap();
+    files.sync().unwrap();
+    assert!(!is_saving(&shared));
+    assert_eq!(saved(&shared).unwrap(), b"abc");
+}
+
 #[test]
 fn changes_are_saved_together_and_soon() {
     let shared = service();
@@ -348,9 +388,12 @@ fn changes_are_saved_together_and_soon() {
     files.append(file, b"a").unwrap();
     shared.borrow_mut().1 += SECOND;
     files.append(file, b"b").unwrap();
+    assert_eq!(commits(&shared), before + 1);
+    goes_on(&mut shared.borrow_mut().0);
     assert_eq!(commits(&shared), before + 2);
     // Much data does not wait.
     files.write_file(file, 0, &[1; 2 << 20]).unwrap();
+    goes_on(&mut shared.borrow_mut().0);
     assert!(commits(&shared) > before + 2);
 }
 
@@ -895,6 +938,7 @@ fn an_app_that_is_installed_is_saved_less_often() {
         let made = [&root[..], &[KIND_FILE], &[0o44, 1], name.as_bytes()].concat();
         let answer = service.handle_tree(id, TREE_CREATE, &made, &mut out, now);
         assert_eq!(answer.0, TREE_CREATE);
+        goes_on(service);
         count.get()[1] > before
     };
     assert!(!make(&mut service, 0, apps, "a", 10 * SECOND));
