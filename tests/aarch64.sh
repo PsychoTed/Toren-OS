@@ -163,6 +163,16 @@ case_devices() {
     esac
 }
 
+# Run QEMU for the case $1, and wake it now and then.
+emulate() {
+    local name=$1 emulator
+    shift
+    "$@" > "$OUT/$name.qemu.log" 2>&1 &
+    emulator=$!
+    python3 -I tests/wake_qemu.py "$OUT/$name.wake" "$emulator" &
+    wait "$emulator"
+}
+
 run_case() {
     local name=$1 level=$2 cores=$3 value=$4 kernel=$5 dir=kernel/target img="$OUT/$1.img" log="$OUT/$1.log" machine code why= module modules=() devices qemu input= input_rc=0
     local cmdline="test=$value boottrace"
@@ -181,7 +191,7 @@ run_case() {
     tools/arm-image.sh "$img" "$dir/$TARGET/release/kernel" "$cmdline" "${modules[@]}" ||
         { echo "FAIL     $name (no boot image)"; return 1; }
     case_devices "$name"
-    rm -f "$log.raw" "$OUT/$name.mon"
+    rm -f "$log.raw" "$OUT/$name.mon" "$OUT/$name.wake"
     case "$name" in
         xhci-driver) input=xhci-driver ;;
         usb-*-shell) input=$name ;;
@@ -194,15 +204,17 @@ run_case() {
     qemu=(timeout "$TIMEOUT" qemu-system-aarch64 -M "$machine" -cpu cortex-a76 -smp "$cores" -m 1G -bios "$AAVMF"
         -drive "file=$img,format=raw,if=none,id=boot" -device virtio-blk-device,drive=boot "${devices[@]}" -nic none -device ramfb -display none -no-reboot
         -semihosting)
+    # A second monitor, for tests/wake_qemu.py (DOS-372). Not `-qmp`: another thread answers that one, and the main loop sleeps on.
+    qemu+=(-chardev "socket,id=wake,path=$OUT/$name.wake,server=on,wait=off" -mon chardev=wake,mode=readline)
     # The first boot writes a file, which the second has to find.
-    [ "$value" != tfs_disk ] || "${qemu[@]}" -serial "file:$OUT/$name-boot1.log" -monitor none > "$OUT/$name.qemu.log" 2>&1
-    "${qemu[@]}" -serial "file:$log.raw" -monitor "unix:$OUT/$name.mon,server,nowait" > "$OUT/$name.qemu.log" 2>&1
+    [ "$value" != tfs_disk ] || emulate "$name" "${qemu[@]}" -serial "file:$OUT/$name-boot1.log" -monitor none
+    emulate "$name" "${qemu[@]}" -serial "file:$log.raw" -monitor "unix:$OUT/$name.mon,server,nowait"
     code=$?
     if [ -n "$input" ]; then
         [ "$code" = 16 ] || kill "$input" 2> /dev/null
         wait "$input" || input_rc=$?
     fi
-    rm -f "$img" "$OUT/$name.mon"
+    rm -f "$img" "$OUT/$name.mon" "$OUT/$name.wake"
     tr -d '\r' < "$log.raw" > "$log"; rm -f "$log.raw"
     grep -qx "Boot: EL${level#el}, .*" "$log" || why="did not run at ${level^^}"
     # The driver cases end before the kernel counts its stacks.
@@ -241,7 +253,7 @@ run_case() {
     echo "OK       $name"
 }
 
-export -f run_case case_devices check_selftests
+export -f run_case emulate case_devices check_selftests
 export AAVMF LIMINE_DIR TIMEOUT USER_DIR TARGET OUT KNOWN
 awk -v f="$FILTER" 'NF && index($1, f)' <<< "$CASES" > "$OUT/cases"
 [ -s "$OUT/cases" ] || { echo "No case matches '$FILTER'." >&2; exit 2; }
