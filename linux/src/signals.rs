@@ -3,6 +3,7 @@
 //! Signal state: what each signal does, which are blocked and which wait.
 
 use crate::Errno;
+use alloc::vec::Vec;
 use linux_raw_sys::general as raw;
 
 /// The highest signal number.
@@ -64,29 +65,33 @@ pub enum Delivery {
 struct Pending {
     /// Which ones, as a set: every system call asks.
     set: u64,
-    infos: [Option<Info>; LAST as usize],
+    /// Seldom any. Every thread has this, and it moves each time that another one makes a call.
+    infos: Vec<Info>,
 }
 
 impl Pending {
     const NONE: Pending = Pending {
         set: 0,
-        infos: [None; LAST as usize],
+        infos: Vec::new(),
     };
 
     fn put(&mut self, info: Info) {
-        let slot = index(info.signal).ok().and_then(|i| self.infos.get_mut(i));
-        if let Some(slot @ None) = slot {
-            *slot = Some(info);
-            self.set |= bit(info.signal);
+        let bit = bit(info.signal);
+        if self.set & bit == 0 && index(info.signal).is_ok() {
+            self.infos.push(info);
+            self.set |= bit;
         }
     }
 
     /// Take the lowest signal in `wanted`.
     fn take(&mut self, wanted: u64) -> Option<Info> {
-        let found = self.set & wanted;
-        let info = self.infos.get_mut(found.trailing_zeros() as usize)?.take();
-        self.set &= !found.isolate_lowest_one();
-        info
+        let lowest = (self.set & wanted).isolate_lowest_one();
+        if lowest == 0 {
+            return None;
+        }
+        self.set &= !lowest;
+        let at = self.infos.iter().position(|i| bit(i.signal) == lowest)?;
+        Some(self.infos.swap_remove(at))
     }
 }
 

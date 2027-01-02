@@ -116,6 +116,8 @@ pub struct Threads {
     listener: Option<usize>,
     /// The thread that has the lock.
     current: usize,
+    /// For [`Runtime::look_for_all`].
+    sources: Vec<Source>,
 }
 
 impl Threads {
@@ -126,6 +128,7 @@ impl Threads {
             used: 1,
             listener: None,
             current: 0,
+            sources: Vec::new(),
         };
         threads.known[0] = Known {
             key,
@@ -648,6 +651,7 @@ fn run_outside(runtime: Guard, place: usize, mut job: Running) -> Guard {
 fn wait(mut runtime: Guard, place: usize, key: u32) -> Guard {
     loop {
         let deadline = runtime.process.wakes_at(key).min(runtime.host.deadline);
+        runtime.process.set_sleeps(key, true);
         let threads = &mut runtime.host.threads;
         threads.known[place].sleeps = true;
         let listens = threads.listener.is_none();
@@ -676,6 +680,7 @@ fn wait(mut runtime: Guard, place: usize, key: u32) -> Guard {
             runtime.host.shared.note(bits);
             runtime.host.net.note(bits);
         }
+        runtime.process.set_sleeps(key, false);
         let threads = &mut runtime.host.threads;
         threads.known[place].sleeps = false;
         if listens {
@@ -781,12 +786,14 @@ impl Runtime {
     /// Ask the service about everything that the threads that sleep wait for, and the thread `also`. It says when
     /// something changes, so usually there is nothing to ask.
     fn look_for_all(&mut self, also: Option<u32>) {
-        let known = self.host.threads.known.iter().take(self.host.threads.used);
-        let sleepers = known.filter(|known| known.sleeps).map(|known| known.key);
-        let waits_for = |key| self.process.waits_for(key).iter().copied();
-        let sources = sleepers.chain(also).flat_map(waits_for);
-        let sources: Vec<Source> = sources.filter(at_the_service).collect();
-        self.host.shared.member.look(&sources);
+        let also = also.map_or(&[][..], |key| self.process.waits_for(key));
+        let sources = self.process.sleepers_wait_for().chain(also).copied();
+        // It is made after every call, so its memory stays.
+        let mut kept = core::mem::take(&mut self.host.threads.sources);
+        kept.clear();
+        kept.extend(sources.filter(at_the_service));
+        self.host.shared.member.look(&kept);
+        self.host.threads.sources = kept;
     }
 
     /// Returns whether some still sleep.
@@ -804,6 +811,7 @@ impl Runtime {
         } else {
             0
         };
+        let ready = self.process.who_can_continue(&mut self.host);
         let mut used = 0;
         for place in 0..self.host.threads.used {
             let Known {
@@ -830,8 +838,9 @@ impl Runtime {
             }
             // Somebody has to listen when the one that did goes on.
             let is_next = !listened;
-            if all || is_next || self.can_continue(key) {
+            if all || is_next || ready.contains(&key) {
                 listened = true;
+                self.process.set_sleeps(key, false);
                 self.host.threads.wake(place, notification);
             } else {
                 some_sleep = true;
