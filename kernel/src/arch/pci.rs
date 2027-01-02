@@ -5297,10 +5297,41 @@ pub(super) fn places() -> Option<Vec<super::iommu::Place>> {
     Some(places)
 }
 
-/// Take a device back from its driver: it has gone on trying to reach memory that is not its own.
+/// What was done about a device that goes on trying to reach memory that is not its own.
 #[cfg(target_arch = "x86_64")]
-pub(super) fn retire_trespasser(address: super::pci_dma::Address) {
-    retire(|function| function.address() == address);
+pub(super) enum Trespasser {
+    /// It was taken back from its driver.
+    Retired,
+    /// No driver has it: the firmware left it running. It can no longer start an access.
+    TurnedOff,
+    /// Nothing was to be done, or it did not work. The IOMMU stops its accesses all the same.
+    Left,
+}
+
+/// Stop a device that has gone on trying to reach memory that is not its own.
+#[cfg(target_arch = "x86_64")]
+pub(super) fn stop_trespasser(address: super::pci_dma::Address) -> Trespasser {
+    const BRIDGE: u32 = 0x06;
+    const DISPLAY: u32 = 0x03;
+    if retire(|function| function.address() == address) {
+        return Trespasser::Retired;
+    }
+    let Some(config) = FUNCTIONS.lock().iter().find(|function| function.address() == address).map(|function| function.config) else {
+        return Trespasser::Left;
+    };
+    let off = with_pci_alias(config, AliasAccess::START, || {
+        // A driver cannot be given the device meanwhile. A bridge also carries the accesses of what
+        // is behind it, and the screen may show what the firmware's graphics unit reads.
+        let functions = FUNCTIONS.lock();
+        let free = functions.iter().any(|function| {
+            function.address() == address && !function.assigned && function.root.is_none()
+                && !matches!(function.class >> 16, BRIDGE | DISPLAY)
+        });
+        let command = probe_command(None);
+        free && command != u16::MAX && command & COMMAND_MASTER != 0
+            && probe_command(Some(command & !COMMAND_MASTER)) & COMMAND_MASTER == 0
+    });
+    if off.is_ok_and(|off| off) { Trespasser::TurnedOff } else { Trespasser::Left }
 }
 
 /// How many functions [`snapshot`] visits.
@@ -5323,6 +5354,13 @@ pub(super) fn test_bus_master(address: super::pci_dma::Address, on: bool) -> Opt
         probe_command(Some(if on { command | COMMAND_MASTER } else { command }));
     }).ok()?;
     Some(u64::from(read_ecam(config, 0x10) & !0xf))
+}
+
+/// Whether a device can start accesses to memory.
+#[cfg(all(feature = "selftest", target_arch = "x86_64"))]
+pub(super) fn test_is_bus_master(address: super::pci_dma::Address) -> Option<bool> {
+    let config = FUNCTIONS.lock().iter().find(|function| function.address() == address)?.config;
+    Some(read_ecam(config, 4) as u16 & COMMAND_MASTER != 0)
 }
 
 /// Set the MSI message of a device that no driver takes, and turn it on.
