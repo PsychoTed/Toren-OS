@@ -998,10 +998,10 @@ pub trait Host {
     fn map_filled(&mut self, _addr: u64, _data: &[u8], _: Protection) -> Result<(), HostError> {
         Err(HostError::NotSupported)
     }
-    /// Map at exactly `addr`, where nothing is mapped, the pages of `file` from `offset`, whole pages inside one 64 KiB part of
-    /// it. For the program they are as from [`Host::map_filled`], but others can have the same ones as
-    /// long as nobody writes there. Returns how many bytes of the file there are from `offset`, at most `len`: no page is mapped
-    /// after the one with the last of them. With `NotSupported` the library reads the file instead.
+    /// Map at exactly `addr`, where nothing is mapped, the pages of `file` from `offset`: whole pages inside one 64 KiB part of
+    /// it, and as many of the next parts as it likes, up to `len`. For the program they are as from [`Host::map_filled`], but
+    /// others can have the same ones as long as nobody writes there. Returns how many bytes of the file were mapped: no page after
+    /// the one with the last of them. With `NotSupported` the library reads the file instead.
     fn map_same(
         &mut self,
         _addr: u64,
@@ -1456,9 +1456,11 @@ pub mod testing {
             file: Node,
             offset: u64,
         ) -> Result<u64, HostError> {
-            assert!(offset % 0x1_0000 + len <= 0x1_0000 && offset.is_multiple_of(PAGE));
+            assert!(offset % 0x1_0000 + len <= 0x4_0000 && offset.is_multiple_of(PAGE));
             assert!(prot.readable());
             let count = self.same.ok_or(HostError::NotSupported)?;
+            // One part, or two, and so on.
+            let len = len.min(0x1_0000 * (1 + u64::from(count % 4)) - offset % 0x1_0000);
             let mut data = vec![0; len as usize];
             let there = self.tree.read_file(file, offset, &mut data)?;
             data.truncate(there.next_multiple_of(PAGE as usize));

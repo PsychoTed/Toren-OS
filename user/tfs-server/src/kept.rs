@@ -14,7 +14,7 @@
 
 use super::{Code, Service, code};
 use crate::protocol::{
-    ERR_GRANTS_FULL, ERR_INTERNAL, ERR_IS_A_DIRECTORY, ERR_MALFORMED, MAPPED_BYTES,
+    ERR_GRANTS_FULL, ERR_INTERNAL, ERR_IS_A_DIRECTORY, ERR_MALFORMED, MAPPED_BYTES, MORE_PAGES,
 };
 use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, VecDeque};
@@ -183,18 +183,24 @@ impl Kept {
 }
 
 impl<D: BlockDevice> Service<D> {
-    /// `TREE_PAGES` from the client of tree `id`: the pages, and how many bytes of the file are in them. `make` makes
-    /// pages that hold what it gets, or gives `None` when there is no room.
+    /// `TREE_PAGES` from the client of tree `id`: `give` gets the pages of each part, and how many bytes of the file are in them.
+    /// `make` makes pages that hold what it gets, or gives `None` when there is no room.
     #[allow(dead_code)] // the installer, which shares this file, serves nobody
     pub fn keep_part(
         &mut self,
         id: usize,
         payload: &[u8],
         mut make: impl FnMut(&[u8]) -> Made,
-    ) -> Result<(&dyn Lent, u32), Code> {
+        mut give: impl FnMut(&dyn Lent, u32),
+    ) -> Result<(), Code> {
         let (node, rest) = payload.split_first_chunk().ok_or(ERR_MALFORMED)?;
-        let start = u64::from_le_bytes(rest.try_into().map_err(|_| ERR_MALFORMED)?);
-        let node = u64::from_le_bytes(*node);
+        let (start, rest) = rest.split_first_chunk().ok_or(ERR_MALFORMED)?;
+        let (node, start) = (u64::from_le_bytes(*node), u64::from_le_bytes(*start));
+        let more = match rest {
+            [] => 0,
+            [more @ 0..=MORE_PAGES] => *more,
+            _ => return Err(ERR_MALFORMED),
+        };
         if !start.is_multiple_of(PART) || start > i64::MAX as u64 {
             return Err(ERR_MALFORMED);
         }
@@ -205,7 +211,17 @@ impl<D: BlockDevice> Service<D> {
         }
         let reader = self.reader_of(id)?;
         let part = self.kept_part((node, start, reader), &mut make)?;
-        Ok((&*part.pages, part.len))
+        give(&*part.pages, part.len);
+        for i in 1..=u64::from(more) {
+            let key = (node, start + i * PART, reader);
+            let is_there = self.trees.kept.parts.contains_key(&key);
+            if !is_there || self.trees.mapped.is_written(node, key.1) {
+                break;
+            }
+            let part = self.kept_part(key, &mut make)?;
+            give(&*part.pages, part.len);
+        }
+        Ok(())
     }
 
     fn reader_of(&self, id: usize) -> Result<Reader, Code> {

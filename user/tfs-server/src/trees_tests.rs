@@ -1502,6 +1502,17 @@ impl Lent for Page {
     }
 }
 
+/// The bytes of the file in pages that were given.
+fn bytes(pages: &dyn Lent, len: u32) -> Vec<u8> {
+    assert!(pages.lend().is_err());
+    // The ones that were kept for a read are not of the test's own.
+    let mut data = vec![0; MAPPED_BYTES];
+    pages.read(0, &mut data);
+    assert!(data[len as usize..].iter().all(|b| *b == 0));
+    data.truncate(len as usize);
+    data
+}
+
 impl Seen {
     fn kept(&self) -> usize {
         Rc::strong_count(&self.0) - 1
@@ -1519,17 +1530,35 @@ impl Seen {
         let request = [node.to_le_bytes(), start.to_le_bytes()].concat();
         let mut made = false;
         let service = &mut shared.borrow_mut().0;
-        let (pages, len) = service.keep_part(id, &request, |data| {
+        let make = |data: &[u8]| {
             made = self.kept() < room;
             made.then(|| Box::new(Page(data.to_vec(), self.clone())) as Box<dyn Lent>)
+        };
+        let mut parts = Vec::new();
+        service.keep_part(id, &request, make, |pages, len| {
+            parts.push(bytes(pages, len))
         })?;
-        assert!(pages.lend().is_err());
-        // The ones that were kept for a read are not of `self`.
-        let mut data = vec![0; MAPPED_BYTES];
-        pages.read(0, &mut data);
-        assert!(data[len as usize..].iter().all(|b| *b == 0));
-        data.truncate(len as usize);
-        Ok((data, made))
+        assert_eq!(parts.len(), 1);
+        Ok((parts.remove(0), made))
+    }
+
+    /// `TREE_PAGES` for as many parts as there are in `start..`.
+    fn more(
+        &self,
+        shared: &Shared,
+        id: usize,
+        node: Node,
+        start: u64,
+        more: u8,
+    ) -> Result<Vec<Vec<u8>>, Code> {
+        let request = [&node.to_le_bytes()[..], &start.to_le_bytes(), &[more]].concat();
+        let make = |data: &[u8]| Some(Box::new(Page(data.to_vec(), self.clone())) as Box<dyn Lent>);
+        let mut parts = Vec::new();
+        let service = &mut shared.borrow_mut().0;
+        service.keep_part(id, &request, make, |pages, len| {
+            parts.push(bytes(pages, len))
+        })?;
+        Ok(parts)
     }
 }
 
@@ -1578,6 +1607,47 @@ fn what_programs_read_is_kept() {
     for _ in 0..3 {
         read(&mut files, short, 0, 5000, &wanted[..4095], 0);
     }
+}
+
+/// Who asks for a part can get those after it too, but only what is there anyway: nothing more is read for that.
+#[test]
+fn the_next_parts_if_they_are_kept() {
+    const PART: u64 = MAPPED_BYTES as u64;
+    let shared = service();
+    let seen = Seen::default();
+    let mut files = open(&shared, 0);
+    let mut other = open(&shared, 1);
+    let root = files.root();
+    let file = files.create(root, b"f", Kind::File, 0o644).unwrap();
+    let wanted: Vec<u8> = (0..5 * MAPPED_BYTES + 5000)
+        .map(|i| (i / 1000) as u8 | 1)
+        .collect();
+    files.write_file(file, 0, &wanted).unwrap();
+    files.hold(file);
+    assert_eq!(other.lookup(root, b"f").map(|found| found.0), Ok(file));
+    other.hold(file);
+    let parts: Vec<&[u8]> = wanted.chunks(MAPPED_BYTES).collect();
+    let get = |id, part: u64, more| seen.more(&shared, id, file, part * PART, more);
+    assert_eq!(get(0, 0, 4), Err(ERR_MALFORMED));
+    for part in [0, 1, 3, 4, 5] {
+        assert!(get(0, part, 3).unwrap().len() <= 2 && seen.kept() > 0);
+    }
+    assert_eq!(seen.kept(), 5);
+    assert_eq!(
+        get(0, 0, 3).unwrap(),
+        parts[..2],
+        "the third one is missing"
+    );
+    assert_eq!(get(0, 2, 3).unwrap(), parts[2..6]);
+    assert_eq!(get(0, 0, 3).unwrap(), parts[..4]);
+    assert_eq!(get(0, 0, 1).unwrap(), parts[..2]);
+    assert_eq!(get(0, 4, 3).unwrap(), parts[4..], "the file ends");
+    assert_eq!(seen.kept(), 6);
+    // What is there only because of somebody else counts as missing.
+    assert_eq!(get(1, 0, 3).unwrap(), parts[..1]);
+    // What was written is not given.
+    files.write_file(file, PART + 5, b"new").unwrap();
+    assert_eq!(get(0, 0, 3).unwrap(), parts[..1]);
 }
 
 #[test]
