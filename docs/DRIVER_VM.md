@@ -84,7 +84,7 @@ firmware `mrvl/usb8797_uapsta.bin`). The same chip carries Bluetooth, so both fo
 
 Tried on 2026-12-22 with QEMU's `microvm` machine, by taking devices away until Linux stopped:
 
-* **Needed:** 64 MiB of memory (32 MiB was enough for the QEMU test kernel, 24 was not), a local APIC with its
+* **Needed:** 64 MiB of memory, and 96 with more than one card (32 MiB was enough for the QEMU test kernel, 24 was not), a local APIC with its
   timer, an I/O APIC, `virtio` devices in memory-mapped form (named on the kernel command line) and a way to
   print (a 16550 serial port here).
 * **Not needed:** a PCI bus, ACPI tables, firmware, the old interrupt controller and timer (PIC, PIT), a

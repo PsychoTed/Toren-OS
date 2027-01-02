@@ -57,11 +57,19 @@ const PAGE: u64 = 4096;
 /// The guest's memory, in objects: the first MiB, and the rest above it or where the kernel says ([`boot::Layout`]).
 const PARTS: &[u64] = &[boot::HIGH_MEMORY, SIZE - boot::HIGH_MEMORY];
 const SIZE: u64 = 64 << 20;
+/// A guest with more than one card (DOS-381). Each has room for hundreds of frames that come in, and Linux's drivers take it when the card starts: with two
+/// of them nothing was left of 64 MiB, and the program that Wi-Fi needs was ended.
+const PARTS_CARDS: &[u64] = &[boot::HIGH_MEMORY, 64 << 20, 31 << 20];
 /// The graphics guest has Mesa and the firmware of its card in its RAM disk. No object is above 64 MiB, and each begins with a page of 2 MiB.
 const GRAPHICS_PARTS: &[u64] = &[boot::HIGH_MEMORY, 64 << 20, 64 << 20, 63 << 20];
 const PARTS_MAX: usize = 4;
 /// What the kernel gives for a network card without an IOMMU, which has to be at the same address for the guest.
-const OWN_SIZE: u64 = 64 << 20;
+#[derive(Clone, Copy)]
+struct OwnMemory {
+    at: u64,
+    size: u64,
+    object: Handle,
+}
 const MEMORY_VA: u64 = 0x1000_0000;
 /// The images. One that is too large meets what lies behind it, and then it is not mapped.
 const LINUX_VA: u64 = 0x2000_0000;
@@ -450,9 +458,13 @@ pub fn run(start: Startup<'_>) -> u32 {
         Some(purpose) => (purpose, true),
         None => (purpose, false),
     };
-    let own_memory = u64::from_str_radix(at, 16)
-        .ok()
-        .zip(start.capability("guest-memory"));
+    let own_memory = at.split_once('+').and_then(|(at, size)| {
+        Some(OwnMemory {
+            at: u64::from_str_radix(at, 16).ok()?,
+            size: u64::from_str_radix(size, 16).ok()?,
+            object: start.capability("guest-memory")?,
+        })
+    });
     // The kernel says so when the guest before this one has ended.
     if purpose == "again" {
         say(format_args!(
@@ -519,7 +531,7 @@ fn host(
     [creator, linux, ramdisk]: [Handle; 3],
     cards: [Option<Handle>; pci::CARDS],
     [service, usb, wifi, secrets, firmware, speaker, programs]: [Option<Handle>; 7],
-    own_memory: Option<(u64, Handle)>,
+    own_memory: Option<OwnMemory>,
     held: &mut Held<'_>,
     args: &str,
     exposed: bool,
@@ -587,20 +599,30 @@ fn host(
         wifi.guest_starts();
     }
 
-    let sizes = if graphics { GRAPHICS_PARTS } else { PARTS };
+    let own_parts;
+    let sizes = if graphics {
+        GRAPHICS_PARTS
+    } else if let Some(own) = &own_memory {
+        own_parts = [boot::HIGH_MEMORY, own.size];
+        &own_parts
+    } else if cards.iter().flatten().count() > 1 {
+        PARTS_CARDS
+    } else {
+        PARTS
+    };
     let mut parts: [Option<OwnedHandle>; PARTS_MAX] = [const { None }; PARTS_MAX];
     let mut regions = [(creator, 0); PARTS_MAX];
     let mut at = 0;
     let layout = match own_memory {
-        Some((high, _)) => Layout {
-            high,
-            end: high + OWN_SIZE,
+        Some(OwnMemory { at, size, .. }) => Layout {
+            high: at,
+            end: at + size,
         },
         None => Layout::low(sizes.iter().sum()),
     };
     for (i, &size) in sizes.iter().enumerate() {
         let object = match own_memory {
-            Some((_, memory)) if i == 1 => memory,
+            Some(OwnMemory { object, .. }) if i == 1 => object,
             _ => parts[i].insert(mem_create(size / PAGE)?).handle(),
         };
         let place = if i == 0 {

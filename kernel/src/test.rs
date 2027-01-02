@@ -551,7 +551,7 @@ pub fn run() -> ! {
     // Room for every failed self-test's name, before the leak check's baseline.
     #[cfg(feature = "selftest")]
     FAILED.lock().reserve(crate::selftest::TESTS.len());
-    let before = usage();
+    let (before, slabs_before) = (usage(), mm::heap::slab_stats());
     let (passed, total) = if CASE.load(Ordering::Relaxed) == CASE_STRESS {
         stress_case()
     } else if case == CASE_BOOT {
@@ -667,7 +667,23 @@ pub fn run() -> ! {
     // The processes that were measured last: a thread that has left the list can still be giving back its process and that one's memory, on
     // another core (DOS-173). What has leaked does not go away here.
     crate::sched::wait_threads(before.threads, 3000);
-    let after = usage();
+    // The thread leaves the list before the last of what it had is given back (DOS-383). What is still there after this is a leak.
+    let left = arch::monotonic_ns();
+    let waited_ms = || (arch::monotonic_ns() - left) / 1_000_000;
+    let mut after = usage();
+    while after != before && waited_ms() < 3000 {
+        crate::sched::sleep_ms(1);
+        after = usage();
+    }
+    let waited = waited_ms();
+    if waited > 0 {
+        line(format_args!("leak_check waited_ms={waited}"));
+    }
+    if after != before {
+        for (was, is) in slabs_before.iter().zip(mm::heap::slab_stats()).filter(|(was, is)| was.in_use != is.in_use) {
+            line(format_args!("leak_check size={} in_use={}->{}", is.size, was.in_use, is.in_use));
+        }
+    }
     // Läckor: allt självtestet allokerat ska vara frigjort. Slab-sidor som
     // sparas som reserv räknas inte (de är lediga, inte läckta).
     let leak_free = after == before;
