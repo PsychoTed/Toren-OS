@@ -314,7 +314,12 @@ pub const TREE_CLOSE_DOOR: u32 = 62;
 /// program that wants a copy of them. Reply: `u32` bytes of the file, and a capability for a memory object with the pages
 /// that hold them, and zeros after them, to map with `mem_map` (`LENT`). It works only for a short time. `ERR_GRANTS_FULL`: read
 /// the file instead.
+/// With a third field, `u8 more` (at most [`MORE_PAGES`]): also the parts after that one, as far as they are kept already, and no more
+/// than so many. The reply then has another `u32` and another capability for each, in order.
 pub const TREE_PAGES: u32 = 63;
+/// A message has four capabilities.
+#[allow(dead_code)] // for those who ask for them
+pub const MORE_PAGES: u8 = 3;
 /// `u64 folder`: whether somebody else has it, or a folder below it, as a tree. A program that runs has its own files so.
 /// Reply: `u8`, 1 or 0.
 pub const TREE_IN_USE: u32 = 64;

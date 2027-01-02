@@ -78,8 +78,8 @@ mod target {
     };
     use crate::pointer::Pointer;
     use crate::ports::{
-        Action, CONNECTED, MAX_PORTS, PORT_POWER, PORT_POWER_CONTROL, PortState, Protocol,
-        drain_status, power_write, protocols,
+        Action, CONNECTED, MAX_PORTS, PORT_POWER, PORT_POWER_CONTROL, PortState, Protocol, Turns,
+        disable_write, drain_status, power_write, protocols,
     };
     use crate::{link_device, net_device, net_link, usb_link};
     use core::fmt::{self, Write};
@@ -833,6 +833,7 @@ mod target {
         registers: u64,
         protocols: [Protocol; MAX_PORTS],
         states: [PortState; MAX_PORTS],
+        turns: Turns,
     }
 
     impl RootPorts {
@@ -843,6 +844,7 @@ mod target {
                 registers: count as u64,
                 protocols: [Protocol::UNKNOWN; MAX_PORTS],
                 states: [PortState::Detached; MAX_PORTS],
+                turns: Turns::default(),
             }
         }
 
@@ -921,12 +923,21 @@ mod target {
             })?;
             let now = clock_get().map_err(|_| "clock")?;
             let major = self.protocols[port - 1].major;
+            if major == 2 && !self.turns.may_reset(port) {
+                self.states[port - 1].wait_for_turn(now);
+            }
             let before = self.states[port - 1];
             let failed_before = matches!(before, PortState::Failed);
             let action = self.states[port - 1].observe(major, status, now);
             let (from, to) = (before.name(), self.states[port - 1].name());
             if from != to {
                 hwlog!("root port {port}: PORTSC={status:#010x} {from} -> {to}");
+            }
+            if matches!(
+                self.states[port - 1],
+                PortState::Detached | PortState::Failed
+            ) {
+                self.turns.done(port);
             }
             match action {
                 Action::None => {
@@ -940,7 +951,10 @@ mod target {
                     }
                 }
                 Action::Reset(value) => {
-                    regs.write(self.start + (port as u64 - 1) * PORT_STRIDE, value)
+                    if major == 2 {
+                        self.turns.reset(port);
+                    }
+                    regs.write(offset, value)
                 }
                 Action::Ready => report(format_args!(
                     "xhci-driver: root port {port} USB {major} link ready\n"
@@ -963,6 +977,21 @@ mod target {
             Ok(status)
         }
 
+        /// After an attempt to set up the device on `port`. One that is not used is turned off: it may still have
+        /// address 0, or one that the controller gives to the next device.
+        fn set_up(&mut self, regs: &Registers, port: usize, used: bool) {
+            let offset = self.start + (port as u64 - 1) * PORT_STRIDE;
+            if !used
+                && self.protocols[port - 1].major == 2
+                && let Some(value) = disable_write(regs.read(offset))
+            {
+                regs.write(offset, value);
+                // The write is to be there before the next device is reset.
+                let _ = regs.read(offset);
+            }
+            self.turns.done(port);
+        }
+
         fn discover(
             &mut self,
             io: &EventRegisters<'_>,
@@ -972,6 +1001,8 @@ mod target {
             slots: &mut endpoint0::Slots,
         ) -> Result<(), &'static str> {
             let count = self.count as usize;
+            // USB 2 devices are reset and set up one after the other below.
+            self.turns.scan(Some(0));
             for port in 1..=count {
                 self.advance(io.regs, port, false)?;
             }
@@ -1003,6 +1034,10 @@ mod target {
             }
 
             for port in 1..=count {
+                self.turns.scan(Some(port));
+                if matches!(self.states[port - 1], PortState::Debounce(_)) {
+                    self.reset_port(io, rings, port)?;
+                }
                 let status = self.advance(io.regs, port, false)?;
                 if self.states[port - 1].recovery_pending() {
                     report(format_args!(
@@ -1019,9 +1054,12 @@ mod target {
                         report(format_args!(
                             "xhci-driver: no available slot for root port {port}\n"
                         ));
+                        self.set_up(io.regs, port, false);
                         continue;
                     }
-                    match endpoint.enumerate(io, rings, self, port as u64, speed, slots) {
+                    let result = endpoint.enumerate(io, rings, self, port as u64, speed, slots);
+                    self.set_up(io.regs, port, matches!(result, Ok(Some(_))));
+                    match result {
                         Ok(_) => {}
                         // One port must not stop the scan of the others.
                         // Controller failures surface again on the next
@@ -1032,9 +1070,12 @@ mod target {
                     }
                 }
             }
+            self.turns.scan(Some(0));
             debug_write("xhci-driver: root port scan complete\n")
                 .map_err(|_| "root port log failed")?;
-            self.scan_hubs(io, rings, endpoint, slots_enabled, slots)
+            let result = self.scan_hubs(io, rings, endpoint, slots_enabled, slots);
+            self.turns.scan(None);
+            result
         }
 
         /// Enumerate what sits behind the hubs found at boot, including
@@ -1158,9 +1199,19 @@ mod target {
             }
             let offset = self.start + (port as u64 - 1) * PORT_STRIDE;
             let major = self.protocols[port - 1].major;
+            if major == 2 && !self.turns.may_reset(port) {
+                // Another device has no address yet: the port's timer resets it after that one.
+                if matches!(self.states[port - 1], PortState::Ready) {
+                    self.states[port - 1] = PortState::Debounce(now);
+                }
+                return;
+            }
             if let Action::Reset(value) =
                 self.states[port - 1].start_over(major, regs.read(offset), now)
             {
+                if major == 2 {
+                    self.turns.reset(port);
+                }
                 regs.write(offset, value);
             }
         }
@@ -1173,6 +1224,7 @@ mod target {
                 ));
                 if port != 0 && port as u64 <= self.count {
                     self.states[port - 1] = PortState::Failed;
+                    self.turns.done(port);
                 }
             }
         }
@@ -1195,7 +1247,8 @@ mod target {
         ) {
             for port in 1..=self.count as usize {
                 // Before the timers: a port that was reset can be ready again after them, with a device that is new.
-                if !matches!(self.states[port - 1], PortState::Ready) {
+                if !matches!(self.states[port - 1], PortState::Ready) || self.turns.is_waiting(port)
+                {
                     attempted[port - 1] = false;
                 }
                 if self.states[port - 1].deadline().is_some_and(|at| now >= at)
@@ -1205,6 +1258,7 @@ mod target {
                         "xhci-driver: root port {port} change failed: {error}\n"
                     ));
                     self.states[port - 1] = PortState::Failed;
+                    self.turns.done(port);
                 }
                 if let Some(at) = self.states[port - 1].deadline() {
                     *wake = (*wake).min(at);
@@ -1225,6 +1279,7 @@ mod target {
                 report(format_args!(
                     "xhci-driver: no available slot for root port {port}\n"
                 ));
+                self.set_up(io.regs, port, false);
                 return;
             }
             let status = match self.advance(io.regs, port, false) {
@@ -1234,6 +1289,7 @@ mod target {
                         "xhci-driver: root port {port} change failed: {error}\n"
                     ));
                     self.states[port - 1] = PortState::Failed;
+                    self.turns.done(port);
                     return;
                 }
             };
@@ -1245,10 +1301,11 @@ mod target {
             report(format_args!(
                 "xhci-driver: root port {port} connected usb_major={major} speed_id={speed} (hotplug)\n"
             ));
-            match persistent
+            let result = persistent
                 .endpoint
-                .enumerate(io, rings, self, port as u64, speed, slots)
-            {
+                .enumerate(io, rings, self, port as u64, speed, slots);
+            self.set_up(io.regs, port, matches!(result, Ok(Some(_))));
+            match result {
                 Ok(Some(index)) => {
                     if let Some(active) = slots[index].as_mut() {
                         active.arm(io);
