@@ -92,6 +92,7 @@ fi
 # one plus the cases of kernel/src/test/cases.rs, which type into the shell and use disks).
 # `install-by-hand` starts the ISO of `make iso` itself, unchanged, and types everything;
 # `install-by-hand-usb` does it on a USB disk, `install-by-hand-stick` on the stick that has the ISO.
+# `log-issues` starts the entry "Log issues" of the same ISO from a USB stick (tests/log_issues.py).
 # `install-beside` puts it in free space beside another system's partitions, in the same way.
 # `install-disks` chooses among three disks, and starts from two of them (tests/install_disks.py).
 # `install-partitions` makes, formats and removes partitions, and then installs beside them (tests/install_partitions.py).
@@ -261,6 +262,7 @@ install-by-hand          uefi max     2 install_by_hand release
 install-by-hand-usb      uefi max     2 install_by_hand release
 install-by-hand-stick    uefi max     2 install_by_hand release
 install-cancel           uefi max     2 install_cancel  cases
+log-issues               uefi max     2 log_issues      release
 install-plain            uefi max     2 install_plain   cases
 install-refused          uefi max     2 install_refused cases
 update-refused           uefi max     2 update_refused  cases
@@ -527,6 +529,18 @@ install_by_hand_case() {
     echo "$name|$verdict|$((SECONDS - start))" > "$OUT/$name.result"
 }
 
+# `log-issues`: the same ISO as a USB stick, and a keyboard (tests/log_issues.py).
+log_issues_case() {
+    local name=$1 cpu=$2 smp=$3 dir="$OUT/$1" start=$SECONDS verdict=OK
+    rm -rf "$dir" && mkdir -p "$dir"
+    timeout $((5 * TIMEOUT)) python3 -I tests/log_issues.py "$dir" "$ISO" \
+        qemu-system-x86_64 -M q35 -cpu "$cpu" -m 512M -smp "$smp" -bios "$OVMF" \
+        > "$OUT/$name.log" 2>&1 || verdict="FAIL (the end of $OUT/$name.log says where)"
+    rm -f "$dir"/*.raw
+    echo "33 33" > "$OUT/$name.rc"
+    echo "$name|$verdict|$((SECONDS - start))" > "$OUT/$name.result"
+}
+
 # `install-beside`: the same ISO and keyboard, on a disk that another system shares
 # (tests/install_beside.py).
 install_beside_case() {
@@ -759,6 +773,7 @@ run_case_once() {
     [[ "$1" = install-partitions ]] && { install_partitions_case "$1" "$3" "$4"; return; }
     [[ "$1" = install-disks ]] && { install_disks_case "$1" "$3" "$4"; return; }
     [[ "$1" = install-beside ]] && { install_beside_case "$1" "$3" "$4"; return; }
+    [[ "$1" = log-issues ]] && { log_issues_case "$1" "$3" "$4"; return; }
     [[ "$1" = install-by-hand* ]] && { install_by_hand_case "$1" "$3" "$4"; return; }
     local name=$1 fw=$2 cpu=$3 smp=$4 value=$5 kernel=$6 iso="$OUT/iso-$6-${5//:/-}.iso" elf=$KERNEL
     [ "$kernel" = selftest ] && elf=$KERNEL_SELFTEST
@@ -2668,7 +2683,7 @@ run_case() {
     echo "$n|$verdict|$secs|retried: QEMU crashed, code $rc/$first_boot" > "$OUT/$name.result"
 }
 
-export -f untouched_sum run_case_once run_case update_file_case update_watch_case install_by_hand_case install_beside_case install_disks_case install_partitions_case tfs_recovery_check extra_boot installed_sum same_files update_check update_refuses menu_of new_system new_selector
+export -f untouched_sum run_case_once run_case update_file_case update_watch_case install_by_hand_case log_issues_case install_beside_case install_disks_case install_partitions_case tfs_recovery_check extra_boot installed_sum same_files update_check update_refuses menu_of new_system new_selector
 export TEST_FILES TEST_UPDATE_CHECK NEXT_CHECK TEST_SHELL NOTICES ISO_ROOT TFS_RECOVERY SIGN_UPDATE UPDATE_KEYS TEST_UPDATER NEXT_UPDATER LINUX_PROGRAMS LINUX_DISK LINUX_SHELL LINUX_APPS LINUX_WINE LINUX_WINDOWS LINUX_WINDOWS_APPS LINUX_GTK LINUX_SOUND LINUX_SOUND_APPS OUT TIMEOUT OVMF ISO KERNEL KERNEL_SELFTEST KERNEL_CASES KERNEL_INSTALLED SELFTESTS VIRTUAL_GUEST VIRTUAL_GUEST_ACCEL
 # Keep the timer and 20-vCPU parking cases away from the parallel batch.
 # DOS-192: the parking case has aborted in QEMU's host RAM code under load.

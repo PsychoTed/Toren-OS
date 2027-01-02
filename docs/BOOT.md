@@ -295,10 +295,14 @@ record the last line, then try the relevant bypass independently.
   config-space access for a BDF and the BAR inventory of each function.
 - `original` (the entry **without my changes**, a normal boot to the desktop) shows and uses the system's own files instead of the ones the
   user has put in their place ([ADR-0064](adr/0064-changing-system-files.md)). The changes stay on the disk.
-- `hwlog` (the entry **hardware log**, a normal boot) shows the lines of the hardware log on the
+- `hwlog` (in the entry **Log issues**, a normal boot to the shell) shows the lines of the hardware log on the
   screen, each beginning with `hw`. The log itself (`log hw`) is on in every boot unless
   it is turned off in Settings, and here always: what the kernel and the drivers do with the hardware, step by step
   ([ADR-0046](adr/0046-logs-for-crashes-the-system-and-the-hardware.md)).
+- `log-start` (the entry **Log issues**) makes the first shell do `log save` by itself, 15 seconds after it started, and once more
+  before `shutdown` and `reboot`. The file goes to the partition `TOREN-LOGS` of the USB stick, which `make iso` puts behind the
+  system (`tools/iso-logs.sh`) and which is only there if the stick was written as an image. A start that stops before the shell
+  writes nothing: then the last lines on the screen are what there is.
 - `pci=off` skips enumeration and BAR inventory. Devices are unavailable
   through the PCI driver interface in this mode.
 - `iommu=off` leaves the IOMMUs off, for a computer whose firmware describes them wrongly. `security` and `hwinfo` show it.

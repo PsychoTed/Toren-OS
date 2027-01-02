@@ -433,6 +433,8 @@ pub enum Msg {
     HwLogEmpty,
     HwLogFailed,
     LogSaveOpen,
+    LogStart,
+    LogStarted,
     LogSaving,
     LogSaved,
     LogNotSaved,
@@ -1418,6 +1420,14 @@ pub fn t(lang: Lang, msg: Msg) -> &'static str {
         Msg::HwLogFailed => (
             "Could not switch the hardware log",
             "Kunde inte slå på eller av hårdvaruloggen",
+        ),
+        Msg::LogStart => (
+            "This start is written to the USB stick, in the partition TOREN-LOGS. It takes about half a minute.",
+            "Den här starten skrivs till USB-stickan, i partitionen TOREN-LOGS. Det tar ungefär en halv minut.",
+        ),
+        Msg::LogStarted => (
+            "Do what goes wrong, and write 'log save'. 'shutdown' and 'reboot' save once more by themselves.",
+            "Gör det som går fel och skriv 'log save'. 'shutdown' och 'reboot' sparar en gång till av sig själva.",
         ),
         Msg::LogSaveOpen => (
             "The file is not encrypted: anyone who has the stick can read it.",
