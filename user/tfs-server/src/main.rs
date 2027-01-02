@@ -111,8 +111,8 @@ mod target {
     use core::cell::UnsafeCell;
     use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
     use libtoren::{
-        Deadline, Endpoint, Error, Handle, Message, Notification, OwnedHandle, RandomQuality,
-        clock_get, debug_write, exit, file_time_ns, random_fill,
+        Deadline, Endpoint, Error, Handle, MAX_CAPS, Message, Notification, OwnedHandle,
+        RandomQuality, clock_get, debug_write, exit, file_time_ns, random_fill,
         startup::Startup,
         wire::{HEADER_SIZE, MAX_MESSAGE, u32_at, u64_at},
     };
@@ -915,6 +915,8 @@ mod target {
             let out = &mut reply[HEADER_SIZE..capacity];
             // A capability for the answer.
             let mut given = None;
+            // Or several, for this answer alone.
+            let mut parts = Vec::new();
             let allowed = match protocol::decode(message.bytes()) {
                 // Only that one comes with a capability.
                 Ok(p) if !has_more && sent.is_some() == (p.op == TREE_WRITE_SHARED) => {
@@ -950,11 +952,7 @@ mod target {
                     given = object;
                     (op, len)
                 }
-                Ok(p) if p.op == TREE_PAGES => {
-                    let (op, len, object) = lend_part(id, p.payload, out, buffers)?;
-                    given = object;
-                    (op, len)
-                }
+                Ok(p) if p.op == TREE_PAGES => lend_part(id, p.payload, out, buffers, &mut parts)?,
                 Ok(p) => tree_request(id, p.op, p.payload, out)?,
                 Err(code) => failure(out, code),
             };
@@ -963,7 +961,7 @@ mod target {
                 let size = protocol::encode(answer.buffer_mut(), op, len)
                     .map_err(|_| Error::InvalidArgument)?;
                 answer.set_len(size)?;
-                if let Some(given) = &given {
+                for given in given.iter().chain(&parts) {
                     answer.push_cap(given.handle())?;
                 }
             }
@@ -1083,26 +1081,33 @@ mod target {
         payload: &[u8],
         out: &mut [u8],
         buffers: &mut Buffers,
-    ) -> Result<(u32, usize, Option<OwnedHandle>), Error> {
-        let lent = with_pool(|pool| {
+        given: &mut Vec<OwnedHandle>,
+    ) -> Result<(u32, usize), Error> {
+        let mut parts = Vec::with_capacity(MAX_CAPS);
+        let asked = with_pool(|pool| {
             let service = pool.service.as_mut().ok_or(protocol::ERR_INTERNAL)?;
-            let (pages, len) = service.keep_part(id, payload, crate::shared::kept)?;
-            Ok((pages.lend(), len))
+            service.keep_part(id, payload, crate::shared::kept, |pages, len| {
+                parts.push((pages.lend(), len));
+            })
         })?;
-        let given = lent.and_then(|(object, len)| {
+        if let Err(code) = asked {
+            return Ok(failure(out, code));
+        }
+        let mut counts = out.as_chunks_mut().0.iter_mut();
+        for (object, len) in parts {
             // Only without memory, and the client can read the file.
-            let given = object.and_then(|object| buffers.lend(object));
-            Ok((given.map_err(|_| protocol::ERR_GRANTS_FULL)?, len))
-        });
-        Ok(match (given, out.first_chunk_mut()) {
-            (Ok((object, len)), Some(count)) => {
-                *count = len.to_le_bytes();
-                (TREE_PAGES, 4, Some(object))
-            }
-            (given, _) => {
-                let (op, len) = failure(out, given.err().unwrap_or(protocol::ERR_INTERNAL));
-                (op, len, None)
-            }
+            let Ok(object) = object.and_then(|object| buffers.lend(object)) else {
+                break;
+            };
+            let Some(count) = counts.next() else {
+                break;
+            };
+            *count = u32::to_le_bytes(len);
+            given.push(object);
+        }
+        Ok(match given.len() {
+            0 => failure(out, protocol::ERR_GRANTS_FULL),
+            parts => (TREE_PAGES, parts * 4),
         })
     }
 

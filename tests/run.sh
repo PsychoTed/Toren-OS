@@ -1439,6 +1439,13 @@ run_case_once() {
         124) verdict="TIMEOUT (${TIMEOUT} s)" ;;
         *) verdict="FAIL (QEMU code $rc)" ;;
     esac
+    if [[ "$name" = xhci-driver && "$verdict" = OK ]] &&
+        # A USB 2 device is reset when the one before it has been set up, never two together (DOS-378).
+        ! awk '/^xhci-driver: root port [0-9]+ USB 2 reset complete/ { if (waits && waits != $4) bad = 1; waits = $4; resets++ }
+               /^xhci-driver: root port [0-9]+ connected usb_major=2/ { if ($4 == waits) waits = 0 }
+               END { exit bad || resets < 2 }' "$OUT/$name.log"; then
+        verdict="FAIL (two USB 2 devices at address 0 together)"
+    fi
     if [[ "$name" = xhci-driver && "$verdict" = OK ]]; then
         if [[ "$input_rc" != 0 ]] ||
             ! grep -aqE 'root port 3 DCI=3 reports received=(1[6-9]|[2-9][0-9]|[1-9][0-9]{2,}) input=true' "$OUT/$name.log" ||
@@ -1572,6 +1579,8 @@ sys.exit(0 if ok else 1)
             { [ "$reports" = yes ] &&
                 [ "$(grep -acE '^IOMMU: stopped 0000:[0-9a-f]{2}:[0-9a-f]{2}\.0 from writing to 0x[0-9a-f]+000 \(reason ' "$OUT/$name.log")" -lt 2 ]; }; then
             verdict="FAIL (the device was not held: expected $held)"
+        elif [ "$reports" = yes ] && [ "$(grep -ac '^IOMMU: .* went on, and no driver has it, so it was turned off' "$OUT/$name.log")" != 1 ]; then
+            verdict="FAIL (a device without a driver that goes on is to be turned off, and that said once)"
         fi
     fi
     if [[ "$name" = sdhci-driver && "$verdict" = OK ]]; then

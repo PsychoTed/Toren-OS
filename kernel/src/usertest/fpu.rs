@@ -165,7 +165,7 @@ pub fn test_user_fpu() -> bool {
     // More programs than CPUs, so they are switched against each other and move.
     let mut moves = 0;
     for round in 0..5u64 {
-        let running: Vec<_> = (0..(cpus + 2).min(8) as u64).map(|k| start(1 + k + 16 * round, None)).collect();
+        let running: Vec<_> = (0..(cpus + 2) as u64).map(|k| start(1 + k + 16 * round, None)).collect();
         // A program cannot see which CPU it runs on there: the scheduler tells.
         #[cfg(target_arch = "aarch64")]
         {

@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MIT OR Apache-2.0
-"""Tests what stands between driver-update.yml's downloads and the repository: apply-change.sh and the signature in update.py."""
+"""Tests what stands between driver-update.yml's downloads and the repository: apply-change.sh and the signature in update.py. And that license.sh
+finds a license in both forms that Ubuntu's packages have had."""
 
+import gzip
 import os
 import runpy
 import subprocess
@@ -86,5 +88,23 @@ def signature():
             sys.exit(f"FAIL {what} was taken")
 
 
+def licenses():
+    text = "One card only.\n\n  No warranty.\n"
+    together = ("Files: a/*\nCopyright: A\nLicense: Redistributable-a\n\nLicense: Redistributable-a-b\n Another one.\n\n"
+                "License: Redistributable-a\n One card only.\n .\n   No warranty.\n\nLicense: GPL-2+\n Not this.\n")
+    for form, file, content in (("its own file", "licenses/LICENCE.a.txt.gz", gzip.compress(text.encode())), ("all in one", "copyright", together.encode())):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "usr/share/doc/linux-firmware-maker" / file
+            path.parent.mkdir(parents=True)
+            path.write_bytes(content)
+            (path.parents[len(Path(file).parts) - 1] / "copyright").touch()
+            found = subprocess.run([HERE / "license.sh", folder, "LICENCE.a.txt"], capture_output=True, text=True)
+            missing = subprocess.run([HERE / "license.sh", folder, "LICENSE.none"], capture_output=True, text=True)
+        if found.stdout != text or found.returncode or not missing.returncode:
+            sys.exit(f"FAIL license, {form}: {found} {missing}")
+        print(f"ok: a license is found, {form}, and a missing one is an error")
+
+
 changes()
 signature()
+licenses()

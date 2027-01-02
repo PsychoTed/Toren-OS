@@ -14,7 +14,7 @@ use super::tables::{Range, Unit};
 use super::unit::{Error, Fault, Interrupt, Registers, Source};
 use super::{FOUND, Vendor, amd, intel};
 use crate::acpi::MAX_IOAPICS;
-use crate::arch::pci::{Detach, NotLent};
+use crate::arch::pci::{Detach, NotLent, Trespasser};
 use crate::mm::frame::{self, Account};
 use crate::mm::{self, MapFlags};
 use crate::sync::Mutex;
@@ -27,7 +27,9 @@ const USB: u32 = 0x0c_0330;
 const LOOK_MS: u64 = 500;
 /// Lines about stopped accesses in the log, for all devices together.
 const LINES: u64 = 20;
-/// A device that has been stopped at this many looks loses its driver.
+/// And for one device, so that one that goes on does not hide the others (DOS-377).
+const LINES_EACH: u32 = 10;
+/// A device that has been stopped at this many looks loses its driver, or is turned off if it has none.
 const LOOKS: u32 = 20;
 
 /// What a unit does.
@@ -918,7 +920,7 @@ pub fn status(f: impl FnOnce(&[State], u64, u64)) {
     f(states, STOPPED.load(Ordering::Relaxed), PAGES.load(Ordering::Relaxed));
 }
 
-/// Report accesses that were stopped, and end the driver of a device that goes on.
+/// Report accesses that were stopped, and stop a device that goes on.
 fn watch() {
     let mut looks: Vec<(Address, u32)> = Vec::new();
     let mut lines = 0;
@@ -944,7 +946,19 @@ fn watch() {
         for (device, fault) in seen.into_iter().flatten() {
             STOPPED.fetch_add(1, Ordering::Relaxed);
             let (s, b, d, f) = device;
-            if lines < LINES {
+            let count = match looks.iter_mut().find(|(other, _)| *other == device) {
+                Some((_, count)) => {
+                    *count = count.wrapping_add(1);
+                    *count
+                }
+                None => {
+                    if looks.try_reserve(1).is_ok() {
+                        looks.push((device, 1));
+                    }
+                    1
+                }
+            };
+            if lines < LINES && count <= LINES_EACH {
                 lines += 1;
                 if fault.interrupt {
                     crate::println!(
@@ -961,24 +975,19 @@ fn watch() {
                 }
                 if lines == LINES {
                     crate::println!("IOMMU: more stopped accesses are only counted");
+                } else if count == LINES_EACH {
+                    crate::println!("IOMMU: more stopped accesses of {s:04x}:{b:02x}:{d:02x}.{f} are only counted");
                 }
             }
-            let count = match looks.iter_mut().find(|(other, _)| *other == device) {
-                Some((_, count)) => {
-                    *count += 1;
-                    *count
-                }
-                None => {
-                    if looks.try_reserve(1).is_ok() {
-                        looks.push((device, 1));
-                    }
-                    1
-                }
-            };
-            if count == LOOKS {
-                crate::println!("IOMMU: {s:04x}:{b:02x}:{d:02x}.{f} goes on, so its driver loses it");
-                looks.retain(|(other, _)| *other != device);
-                crate::arch::pci::retire_trespasser(device);
+            if count % LOOKS == 0 {
+                let done = match crate::arch::pci::stop_trespasser(device) {
+                    Trespasser::Retired => "so its driver lost it",
+                    Trespasser::TurnedOff => "and no driver has it, so it was turned off",
+                    // It may get a driver later, so it is looked at again, but said once.
+                    Trespasser::Left if count == LOOKS => "and is only stopped",
+                    Trespasser::Left => continue,
+                };
+                crate::println!("IOMMU: {s:04x}:{b:02x}:{d:02x}.{f} went on, {done}");
             }
         }
     }

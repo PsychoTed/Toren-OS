@@ -5,6 +5,7 @@
 # that Ubuntu has: Atheros' files for ath9k_htc are in no package. What only the drivers in wifi-pci.config ask for is in the
 # archive: all of it would not fit into the guest's memory.
 set -eu
+here=$(cd "$(dirname "$0")" && pwd)
 version=20260319.git217ca6e4
 mkdir -p "$1"
 out=$(realpath "$1") archive=$(realpath "$2")
@@ -44,7 +45,7 @@ later() {
 }
 # license NAME DIRECTORY: the terms want it next to the files, wherever they go.
 license() {
-    gzip -dc "$work/files/usr/share/doc/$package/licenses/$1.gz" >"$out/lib/firmware/$2/$1"
+    "$here/license.sh" "$work/files" "$1" >"$out/lib/firmware/$2/$1"
 }
 
 # The Surface Pro 2's Wi-Fi (88W8797).
@@ -92,7 +93,7 @@ later . iwlwifi-100-5.ucode iwlwifi-105-6.ucode iwlwifi-135-6.ucode iwlwifi-1000
     iwlwifi-ty-a0-gf-a0-89.ucode iwlwifi-ty-a0-gf-a0.pnvm \
     iwlwifi-ma-b0-gf-a0-89.ucode iwlwifi-ma-b0-gf-a0.pnvm iwlwifi-ma-b0-gf4-a0-89.ucode iwlwifi-ma-b0-gf4-a0.pnvm \
     iwlwifi-ma-b0-hr-b0-89.ucode iwlwifi-gl-c0-fm-c0-98.ucode iwlwifi-gl-c0-fm-c0.pnvm iwlwifi-sc-a0-gf-a0-100.ucode
-gzip -dc "$work/files/usr/share/doc/$package/licenses/LICENCE.iwlwifi_firmware.gz" >"$work/later/LICENCE.iwlwifi_firmware"
+"$here/license.sh" "$work/files" LICENCE.iwlwifi_firmware >"$work/later/LICENCE.iwlwifi_firmware"
 
 # Built-in Wi-Fi (ath10k): of every card the newest file that the driver takes, and what it knows of each maker's board. ath9k needs none.
 fetch qualcomm-wireless 1 b5a8994734a9cda82008cb7b449aa2aab4eafa62e6813e24655b07eee6f41b7f
@@ -105,7 +106,7 @@ later ath10k/QCA988X/hw2.0 board.bin firmware-5.bin
 later ath10k/QCA99X0/hw2.0 board-2.bin firmware-5.bin
 later ath10k/QCA9984/hw1.0 board-2.bin firmware-5.bin
 {
-    gzip -dc "$work/files/usr/share/doc/$package/licenses/LICENSE.QualcommAtheros_ath10k.gz"
+    "$here/license.sh" "$work/files" LICENSE.QualcommAtheros_ath10k
     # What Qualcomm wants said about others' code in these files. Some cards share one notice.
     for notice in QCA6174/hw2.1/notice_ath10k_firmware-5 QCA6174/hw3.0/notice_ath10k_firmware-6 QCA9887/hw1.0/notice_ath10k_firmware-5 \
         QCA99X0/hw2.0/notice_ath10k_firmware-5 QCA4019/hw1.0/notice_ath10k_firmware-5; do
@@ -120,8 +121,8 @@ later brcm brcmfmac4350-pcie.bin brcmfmac4350c2-pcie.bin brcmfmac4356-pcie.bin b
     brcmfmac43570-pcie.clm_blob brcmfmac4358-pcie.bin brcmfmac43602-pcie.bin brcmfmac4366b-pcie.bin brcmfmac4366c-pcie.bin \
     brcmfmac4371-pcie.bin brcmfmac54591-pcie.bin brcmfmac54591-pcie.clm_blob
 for name in LICENCE.broadcom_bcm43xx LICENCE.cypress; do
-    gzip -dc "$work/files/usr/share/doc/$package/licenses/$name.gz" >"$work/later/$name"
+    "$here/license.sh" "$work/files" "$name" >"$work/later/$name"
 done
 
-"$(dirname "$0")/pack-firmware.sh" "$work/later" "$archive"
+"$here/pack-firmware.sh" "$work/later" "$archive"
 du -sh "$out/lib/firmware" "$archive"

@@ -1151,7 +1151,7 @@ mod target {
                 Msg::ShuttingDown
             };
             if self.logs_start {
-                self.log("save");
+                self.save_log();
             }
             out!(self, "{YELLOW}{}{NORMAL}\n", self.t(msg));
             self.out.flush();

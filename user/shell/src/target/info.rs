@@ -8,7 +8,7 @@
 //! JSON keys and values are those the kernel shell used, so scripts keep
 //! working when the shell moves.
 
-use super::{CYAN, DIM, GREEN, NORMAL, RED, Shell, YELLOW};
+use super::{BRIGHT, CYAN, DIM, GREEN, NORMAL, RED, Shell, YELLOW};
 use crate::json::Json;
 use crate::text::{Msg, Plain};
 use core::fmt::Write;
@@ -1115,7 +1115,10 @@ impl Shell {
         let kind = match log {
             _ if words.next().is_some() => None,
             None => return self.events(json),
-            Some("save") if rest.is_none() && !json => return self.save_log(),
+            Some("save") if rest.is_none() && !json => {
+                self.save_log_and_repeat();
+                return;
+            }
             Some("system") => Some(kind::SYSTEM_LOG),
             Some("hw") => match rest {
                 Some("on") => return self.turn_hardware_log(json, true),
@@ -1152,25 +1155,65 @@ impl Shell {
         const SETTLES_NS: u64 = 15_000_000_000;
         out!(self, "{YELLOW}{}{NORMAL}\n", self.t(Msg::LogStart));
         self.out.flush();
-        let end = libtoren::clock_get()
-            .unwrap_or(0)
-            .saturating_add(SETTLES_NS);
-        while libtoren::clock_get().is_ok_and(|now| now < end) {
-            // A key is kept for the next line.
-            if self.wake.wait(libtoren::Deadline::At(end)).is_err() {
-                break;
-            }
-            self.read_keys();
-        }
-        self.save_log();
+        self.rest(SETTLES_NS, false);
+        self.save_log_and_repeat();
         out!(self, "{}\n", self.t(Msg::LogStarted));
     }
 
-    /// `log save`: every log as text, in a new file on a USB stick (ADR-0046 section 4).
-    fn save_log(&mut self) {
-        let Some(launcher) = self.launcher() else {
+    /// On the text console the lines of the USB drivers and the Wi-Fi, which start again after the save, push what came of it
+    /// off the screen. So it is said once more when they are done.
+    fn save_log_and_repeat(&mut self) {
+        let saved = self.save_log();
+        if self.windows.is_some() {
             return;
-        };
+        }
+        self.until_quiet();
+        if let Some(Ok((Ok(()), name))) = &saved {
+            out!(
+                self,
+                "\n{BRIGHT}{} TOREN-LOGS\\{name}{NORMAL}\n",
+                self.t(Msg::LogSaved)
+            );
+        } else {
+            out!(self, "\n{RED}{}{NORMAL}\n", self.t(Msg::LogNotSaved));
+        }
+    }
+
+    /// Wait for `ns`, or with `for_key` until a key comes. Keys are kept for the next line. False: a key came.
+    fn rest(&mut self, ns: u64, for_key: bool) -> bool {
+        let end = libtoren::clock_get().unwrap_or(0).saturating_add(ns);
+        while libtoren::clock_get().is_ok_and(|now| now < end) {
+            if self.wake.wait(libtoren::Deadline::At(end)).is_err() {
+                break;
+            }
+            if self.read_keys() > 0 && for_key {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Wait until neither log has got a line for a while, a key comes, or it has taken too long.
+    fn until_quiet(&mut self) {
+        const LOOK_NS: u64 = 500_000_000;
+        /// Joining a Wi-Fi network is silent for four seconds on a Surface Pro 2.
+        const QUIET: u32 = 12;
+        const LOOKS: u32 = 60;
+        let (mut before, mut quiet) = (None, 0);
+        for _ in 0..LOOKS {
+            let lines = [kind::SYSTEM_LOG, kind::HARDWARE_LOG]
+                .map(|log| self.log_totals(log).map(|totals| totals.0));
+            quiet = if Some(lines) == before { quiet + 1 } else { 0 };
+            before = Some(lines);
+            if quiet == QUIET || !self.rest(LOOK_NS, true) {
+                break;
+            }
+        }
+    }
+
+    /// `log save`: every log as text, in a new file on a USB stick (ADR-0046 section 4).
+    pub(super) fn save_log(&mut self) -> Option<Result<Written, libtoren::Error>> {
+        let launcher = self.launcher()?;
         out!(
             self,
             "{YELLOW}{}{NORMAL}\n{}\n",
@@ -1178,11 +1221,13 @@ impl Shell {
             self.t(Msg::LogSaving)
         );
         self.out.flush();
-        match self.write_log(launcher) {
+        let result = self.write_log(launcher);
+        match &result {
             Ok((Ok(()), name)) => out!(self, "{} TOREN-LOGS\\{name}\n", self.t(Msg::LogSaved)),
             Ok((Err(_), why)) => out!(self, "{RED}{}: {why}{NORMAL}\n", self.t(Msg::LogNotSaved)),
             Err(e) => out!(self, "{RED}{}: {e:?}{NORMAL}\n", self.t(Msg::LogNotSaved)),
         }
+        Some(result)
     }
 
     pub(super) fn write_log(&mut self, launcher: Handle) -> Result<Written, libtoren::Error> {

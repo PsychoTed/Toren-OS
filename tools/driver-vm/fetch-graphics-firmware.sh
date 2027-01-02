@@ -23,7 +23,7 @@ mkdir -p "$to"
 for card in tu102 tu104 tu106 tu116 tu117; do cp -a "$from/$card" "$to/"; done
 # Of the older version only what the newer one leads to.
 find "$to" -name '*-[0-9]*' ! -name "*-$version.bin.zst" ! -name 'bootloader-*' -delete
-gzip -dc "$work/files/usr/share/doc/$package/licenses/LICENCE.nvidia.gz" >"$to/LICENCE.nvidia"
+"$here/license.sh" "$work/files" LICENCE.nvidia >"$to/LICENCE.nvidia"
 # Some links lead to files that older cards have too.
 missing() { find "$to" -xtype l; }
 while [ -n "$(missing)" ]; do

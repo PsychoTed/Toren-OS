@@ -22,6 +22,8 @@ const TO_MEMORY: u64 = 2;
 /// Where the device has its own buffer, in its own addresses.
 const BUFFER: u64 = 0x4_0000;
 const WAIT_NS: u64 = 5_000_000_000;
+/// Twenty looks of half a second, and time for the ones that find no report.
+const GOES_ON_NS: u64 = 40_000_000_000;
 
 struct Edu(usize);
 
@@ -184,6 +186,19 @@ fn comes_and_goes(device: Address, edu: &Edu, known: u64, target: u64) -> bool {
     ok & step("the rest stays", writes(known))
 }
 
+/// Write where it may not until the kernel turns the device off.
+fn goes_on(device: Address, edu: &Edu, target: u64) -> bool {
+    let end = crate::arch::monotonic_ns() + GOES_ON_NS;
+    while crate::arch::monotonic_ns() < end {
+        match pci::test_is_bus_master(device) {
+            Some(true) if edu.store(target) => crate::sched::sleep_ms(100),
+            Some(false) => return true,
+            _ => return false,
+        }
+    }
+    false
+}
+
 /// `None`: the test could not be done. Otherwise whether the kernel's memory was protected.
 pub fn run() -> Option<bool> {
     let device = pci::test_find(EDU)?;
@@ -240,6 +255,8 @@ pub fn run() -> Option<bool> {
         // QEMU's AMD unit stops a device without a domain in silence, in 10.2 too.
         let reported = settled() > before;
         ok &= amd || step("that was reported too", reported);
+        // No driver has this device, as one that the firmware left running. It goes on until it is turned off.
+        ok &= amd || step("turned off when it goes on", goes_on(device, &edu, target) && holds(target, 0x11));
     }
     ok &= pci::test_bus_master(device, false).is_some();
     // The pages stay with the test: without an IOMMU nothing proves that the device is done.
