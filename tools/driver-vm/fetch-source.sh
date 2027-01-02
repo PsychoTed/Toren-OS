@@ -3,9 +3,9 @@
 # A long-term version (6.18, with fixes until December 2028, kernel.org plans) from the repository of
 # its maintainer. A new version: change both lines, and rerun the driver VM's tests.
 set -eu
-version=6.18.70
+version=6.18.71
 # Of the unpacked archive: GitHub may pack the same files anew.
-sum=0a71e6030011fb59755fc8283303a12f296d9e6b9f968ae5e3b992a715e3ffdc
+sum=e5e42861b1ad7dea2f9cbc1530684276422d2707acf71f6dbe626195883b708e
 mkdir -p "$1"
 curl --fail --silent --show-error --location --output "$1.tar.gz" \
     "https://codeload.github.com/gregkh/linux/tar.gz/refs/tags/v$version"
