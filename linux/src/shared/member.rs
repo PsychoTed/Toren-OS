@@ -89,6 +89,9 @@ pub struct Member<C: Channel> {
     most_old: usize,
     /// How often [`Member::look`] was called since `known` had more.
     looks: usize,
+    /// What the last one was about, and [`Told::version`] then: as long as both are the same there is nothing to ask.
+    looked: u64,
+    looked_at: Vec<Source>,
     /// The flags of open files that other processes have too. `known` says whether they are still the same.
     flags: BTreeMap<OpenFile, u32>,
     /// Pipes as a reader finds them, from the group's last answer. Of earlier ones only those with nothing to read: when
@@ -131,6 +134,8 @@ impl<C: Channel> Member<C> {
             known: Told::new(),
             most_old: MAX_OLD,
             looks: 0,
+            looked: 0,
+            looked_at: Vec::new(),
             flags: BTreeMap::new(),
             states: BTreeMap::new(),
             ahead: BTreeMap::new(),
@@ -605,8 +610,17 @@ impl<C: Channel> Member<C> {
         }
         self.listen_directly(sources);
         self.news = false;
+        let counts = self.listens && !self.woken && !self.does_something;
+        if counts && self.looked == self.known.version() && self.looked_at == sources {
+            return;
+        }
         let done = self.ask_about(sources);
         self.news = !done;
+        if done {
+            self.looked = self.known.version();
+            self.looked_at.clear();
+            self.looked_at.extend_from_slice(sources);
+        }
     }
 
     /// The states of these now, as [`Pipes::look`] wants them.

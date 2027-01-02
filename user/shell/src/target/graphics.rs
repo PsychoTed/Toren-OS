@@ -56,6 +56,7 @@ impl Shell {
                 self.t(Msg::GraphicsMemory),
                 times.memory / 1000,
             ),
+            Err(NOT_THERE) => out!(self, "{RED}{}{NORMAL}\n", self.t(Msg::GraphicsOff)),
             Err(code) => {
                 out!(
                     self,
@@ -74,6 +75,9 @@ pub(super) fn for_program(service: Handle) -> Option<OwnedHandle> {
     let (_, [way, _]) = call(Endpoint(service), gp::PROGRAM, &[], &[], &mut []).ok()?;
     way
 }
+
+/// The first call reached nobody: the guest comes with a driver package, or has failed.
+const NOT_THERE: u32 = 14_000 + gp::ERR_LOST;
 
 /// The step that failed, over the protocol's code or 255.
 fn try_card(service: Endpoint) -> Result<Times, u32> {
@@ -254,5 +258,12 @@ fn call(
             .copy_from_slice(packet.payload);
         Ok(Ok((packet.payload.len(), caps)))
     };
-    exchange().unwrap_or(Err(255))
+    exchange().unwrap_or_else(|error| {
+        // No guest runs: it was not started, or it has just ended.
+        Err(if error == Error::PeerDead {
+            gp::ERR_LOST
+        } else {
+            255
+        })
+    })
 }

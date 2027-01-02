@@ -177,6 +177,7 @@ pub enum Msg {
     HelpSound,
     HelpGraphics,
     NoGraphics,
+    GraphicsOff,
     GraphicsBroken,
     GraphicsAnswers,
     GraphicsOpen,
@@ -799,6 +800,10 @@ pub fn t(lang: Lang, msg: Msg) -> &'static str {
         Msg::NoGraphics => (
             "There is no graphics card that Toren can lend",
             "Det finns inget grafikkort som Toren kan låna ut",
+        ),
+        Msg::GraphicsOff => (
+            "Toren has a graphics card to lend, but no graphics guest runs",
+            "Toren har ett grafikkort att låna ut, men ingen grafikgäst är igång",
         ),
         Msg::GraphicsBroken => (
             "The graphics guest does not answer as it should",

@@ -151,6 +151,8 @@ pub struct Function {
     note: Option<DriverNote>,
     /// The kind of guest that has a driver for it, says `driver-list` ([`find_guests`]).
     guest: Option<DriverClass>,
+    /// Only the guest of this driver package has it, which is not part of the system (`virtual_guest::packages`).
+    package: Option<u8>,
 }
 
 impl Function {
@@ -586,6 +588,7 @@ fn scan_with<R: FnMut(u8, u8, usize) -> u32>(
                     returning_usb_ports: false,
                     note: None,
                     guest: None,
+                    package: None,
                     root: None,
                     owner: 0,
                 });
@@ -2238,6 +2241,7 @@ pub(super) fn add_fixed(fixed: Fixed) -> Option<()> {
         returning_usb_ports: false,
         note: None,
         guest: None,
+        package: None,
         root: None,
         owner: 0,
     });
@@ -2358,6 +2362,12 @@ fn find_guests(found: &mut [Function]) {
     if file("vm-host").is_none() && (!crate::fs::install_boot() || crate::fs::update_boot()) {
         return;
     }
+    #[cfg(feature = "hypervisor")]
+    let packages = crate::virtual_guest::packages::list();
+    #[cfg(feature = "hypervisor")]
+    if packages.is_none() && file("vm-host").is_some() {
+        crate::println!("PCI: driver-packages is missing or damaged, so no driver can be fetched");
+    }
     let list = file("driver-list")
         .and_then(|module| core::str::from_utf8(module.bytes()).ok())
         .filter(|list| toren_drivers::is_list(list));
@@ -2376,6 +2386,16 @@ fn find_guests(found: &mut [Function]) {
             class: function.class,
         };
         function.guest = toren_drivers::driver(list, name, &device).map(|_| guest);
+        // A guest that is in the system comes first.
+        #[cfg(feature = "hypervisor")]
+        if let Some(packages) = packages
+            && !(function.guest.is_some() && crate::virtual_guest::host::is_built_in(name))
+        {
+            function.package = crate::virtual_guest::packages::for_card(packages, name, &device);
+            if function.package.is_some() {
+                function.guest = Some(guest);
+            }
+        }
     }
 }
 
@@ -3324,6 +3344,10 @@ pub static ONLY_SHIELDED: core::sync::atomic::AtomicBool = core::sync::atomic::A
 /// stands in the way of `function`.
 #[cfg(target_arch = "x86_64")]
 fn group_taken(functions: &[Function], function: &Function) -> Option<super::pci_dma::Address> {
+    // A driver of Toren's own has another part of the card, which would be reset with it.
+    if let Some(part) = functions.iter().find(|other| other.assigned && is_part_of(other, function)) {
+        return Some(part.address());
+    }
     if !only_shielded(function) {
         return None;
     }
@@ -3337,24 +3361,31 @@ fn group_taken(functions: &[Function], function: &Function) -> Option<super::pci
         .find(|&other| super::iommu::together(function.address(), other))
 }
 
-/// A graphics card that a guest may have, of which `function` is another part: its sound over HDMI or its USB-C. They stay unused, also
-/// before the card is lent, since they are reset with it and it reaches them. Only when there is a guest for it, and the card can be lent.
+/// Are they two functions of one card, of which `card` is the one that draws? They are reset together, and reach each other.
+#[cfg(target_arch = "x86_64")]
+fn is_part_of(function: &Function, card: &Function) -> bool {
+    (card.segment, card.bus, card.device) == (function.segment, function.bus, function.device)
+        && card.function != function.function
+        && driver_class(card) == Some(DriverClass::Graphics)
+}
+
+/// A graphics card that a guest may have, of which `function` is another part: its sound over HDMI or its USB-C. With a guest for the card
+/// in the system they stay unused, also before the card is lent, if it can be lent. With a driver package only from the time that its
+/// guest starts until it has failed: nobody knows whether the package is ever fetched.
 #[cfg(target_arch = "x86_64")]
 fn part_of_graphics(functions: &[Function], function: &Function) -> Option<super::pci_dma::Address> {
     #[cfg(feature = "hypervisor")]
-    if crate::virtual_guest::host::lends_graphics() {
-        return functions.iter()
-            .filter(|card| {
-                (card.segment, card.bus, card.device) == (function.segment, function.bus, function.device)
-                    && card.function != function.function
-                    && driver_class(card) == Some(DriverClass::Graphics)
-                    && resets_itself(card.config).is_some()
-            })
-            .map(Function::address)
-            .find(|&card| super::iommu::shielded(card).is_ok());
+    return functions.iter().filter(|card| is_part_of(function, card)).find(|card| match card.package {
+        _ if card.assigned || card.quarantine.is_some() => true,
+        // Also while its next guest is about to start.
+        Some(package) => crate::virtual_guest::packages::runs(package),
+        None => crate::virtual_guest::host::lends_graphics() && resets_itself(card.config).is_some() && super::iommu::shielded(card.address()).is_ok(),
+    }).map(Function::address);
+    #[cfg(not(feature = "hypervisor"))]
+    {
+        let _ = (functions, function);
+        None
     }
-    let _ = (functions, function);
-    None
 }
 
 pub fn claim(address: (u16, u8, u8, u8)) -> Result<TryArc<Device>, ClaimError> {
@@ -3702,15 +3733,15 @@ pub(crate) enum Purpose {
     Graphics,
 }
 
-/// The cards that could be lent to the virtual machine for `purpose`.
+/// The cards that could be lent to the virtual machine for `purpose`: to that of the system, or to that of a driver package.
 #[cfg(all(feature = "hypervisor", target_arch = "x86_64"))]
-pub(crate) fn cards_for_guests(purpose: Purpose) -> Vec<(u16, u8, u8, u8)> {
+pub(crate) fn cards_for_guests(purpose: Purpose, package: Option<u8>) -> Vec<(u16, u8, u8, u8)> {
     let class = match purpose {
         Purpose::Network => DriverClass::Lent,
         Purpose::Sound => DriverClass::Sound,
         Purpose::Graphics => DriverClass::Graphics,
     };
-    FUNCTIONS.lock().iter().filter(|function| driver_class(function) == Some(class)).map(Function::address).collect()
+    FUNCTIONS.lock().iter().filter(|function| driver_class(function) == Some(class) && function.package == package).map(Function::address).collect()
 }
 
 /// The case `driver_vm_refused`: is a wired card there, and why did no guest get it?
@@ -5128,6 +5159,8 @@ pub fn snapshot(visit: &mut dyn FnMut(&FunctionInfo)) -> (usize, bool) {
                 s::DRIVER_NOT_LENT
             }
             (None, Some(DriverNote::Started | DriverNote::Serving)) => s::DRIVER_ENDED,
+            #[cfg(all(feature = "hypervisor", target_arch = "x86_64"))]
+            (None, None) if f.package.is_some() && is_lent(f) && crate::virtual_guest::vm::supported().is_some() => s::DRIVER_TO_FETCH,
             // Without a guest or virtualization nobody has asked for it.
             #[cfg(target_arch = "x86_64")]
             (None, None) if is_lent(f) => s::DRIVER_NONE,
@@ -5869,6 +5902,27 @@ fn test_broadcom_writes() -> bool {
     true
 }
 
+/// The USB-C port of a card that the guest of a driver package has, or is about to have, is not given out, and the card not while the port is in use.
+#[cfg(all(feature = "selftest", feature = "hypervisor", target_arch = "x86_64"))]
+fn test_parts_of_graphics(rtx: &Function, known: bool) -> bool {
+    let card = Function { function: 0, package: Some(0), assigned: false, quarantine: None, ..*rtx };
+    let port = Function { function: 2, class: XHCI_CLASS, guest: None, package: None, ..card };
+    let taken = |function: &Function| Function { assigned: true, ..*function };
+    let elsewhere = Function { device: port.device ^ 1, ..port };
+    let in_use = |card: &Function, function: &Function| part_of_graphics(&[*card, port, elsewhere], function) == Some(card.address());
+    let stands = |port: &Function| group_taken(&[card, *port], &card) == Some(port.address());
+    // Nobody has started the package: Toren's own driver has the port.
+    !in_use(&card, &port)
+        && in_use(&taken(&card), &port) == known
+        // One of the system's that is lent, and a port of something else.
+        && in_use(&Function { package: None, ..taken(&card) }, &port) == known
+        && !in_use(&taken(&card), &elsewhere)
+        && !in_use(&taken(&card), &card)
+        && stands(&taken(&port)) == known
+        && !stands(&port)
+        && !stands(&taken(&elsewhere))
+}
+
 /// Which graphics cards a guest can have, which of their registers it never maps, and what it writes to their real configuration.
 #[cfg(feature = "selftest")]
 fn test_second_graphics() -> bool {
@@ -5900,7 +5954,7 @@ fn test_second_graphics() -> bool {
             && driver_class(&card(0x1022, 0x7445, 0x040100)).is_none();
         let allowed = (0..0x1004).flat_map(|offset| [0, 1, u32::MAX].map(|value| (offset, value)))
             .filter(|&(offset, value)| graphics_may_write(offset, value));
-        cards && kept && allowed.eq([(0x704, 0)])
+        cards && kept && allowed.eq([(0x704, 0)]) && test_parts_of_graphics(&rtx, known)
     }
     #[cfg(not(all(feature = "hypervisor", target_arch = "x86_64")))]
     true

@@ -224,6 +224,44 @@ The list decides what would work, never what is safe. That stays in the kernel: 
 The list is the one of the sources, and the guest the one that `image.txt` names. When a new guest gets or loses a driver, the two differ until `image.txt` has the
 new guest. Then a card is lent in vain, or not yet, and nothing worse.
 
+### Driver packages
+
+A guest does not have to be in the system: it can be fetched later as a driver package (ADR-0071, section 3). `tools/driver-vm/packages/`
+says what each package consists of, and `tools/driver-vm/package-list.sh` makes the boot module `driver-packages` from that and the lists of devices. So the system knows, signed
+with it, which cards a package would drive, and the length and SHA-384 of each file.
+
+The kernel (`kernel/src/virtual_guest/packages.rs`) gives each card at most one package: that of the first in the list which has a driver for it, and none when the system has a guest of
+its own for that card. A package only ever gets its own cards. A program with the capability `driver-packages` hands in the files with the system call `driver_package`
+([ABI.md](ABI.md), 67). The kernel copies them, checks its copy against the list, and starts `vm-host` with it, by the same rules as for the system's own guests: kinds, reset, shielding.
+
+**What fetches them** is the service `driver-service` (`user/driver-service`), which runs only when a device here needs a package. It
+
+1. looks in `/system/drivers` on Toren's disk. A file counts only with the right SHA-384, each time;
+2. fetches what is missing from the release of that name on Toren's GitHub page, when there is a network and room on the disk. Without a disk of Toren's own, as on a stick that only tries Toren, it fetches
+   nothing. An attempt that failed is repeated after 15 seconds, then after longer and longer pauses, at most an hour, and without a network at most two minutes;
+3. hands the files to the kernel, which checks its own copy.
+
+The user decides whether anything is fetched: with a box in the installer, which is ticked and only there when a device needs a package, and in Settings, Drivers, which also shows how
+far it is. On a computer where nobody was asked, because it was installed before a package for it existed, the desktop says that a driver is fetched from GitHub and where to
+turn that off, and it begins 20 seconds later. Turning it off stops what is under way, and keeps what is there. A later
+version of a package replaces the files, but those that the system in the other slot used stay, so that a return to it does not need a network.
+
+If the computer stops, or is turned off, within 20 seconds after a package was started, the package is not started again by itself: Settings says why, and has a button to try again. The same goes for
+one whose guest has failed three times in a row.
+
+Not done: the same files from a USB stick, for a computer without a network, and firmware in parts.
+
+What a guest that starts so late is connected to:
+
+| Kind | Programs' way to it | Before it starts, and after it has failed |
+|---|---|---|
+| Graphics | The endpoint `graphics` is made when Toren starts, if a card here has a package. So the shell has the way to it from the beginning | Calls fail at once (`PEER_DEAD`), since nobody can receive them, and programs draw without the card. A later start uses the same endpoint |
+| Sound, network | Cannot be packages yet: the sound service only starts together with the guest in the system. Lists with them are refused, except in the tests | |
+
+Each guest is started again when it ends, at most three times in a row. Then the card is reset and nobody has it, and the memory of the files is given back. A second NVIDIA card's other functions, its
+sound and its USB-C port, stay with Toren's own drivers until the package is started: nobody knows whether it ever is. If one of them is in use then, the
+package is refused, and `hwinfo` names it. From the start until the package has failed they are not given out.
+
 ### Which cards
 
 | Maker | Linux driver | Tried |

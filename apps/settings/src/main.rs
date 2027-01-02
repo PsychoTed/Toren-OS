@@ -5,7 +5,8 @@
 //! and saves the logs on a USB stick (ADR-0046). The page Date and time chooses the time zone
 //! (ADR-0057), Language and keyboard the language and the layout, and Network
 //! whether a card that the computer cannot shield is used (ADR-0067). Security has that choice and the others
-//! between protection and speed (ADR-0028). Updates turns the daily look for a newer version on or off (ADR-0058). The app only reads settings
+//! between protection and speed (ADR-0028). Updates turns the daily look for a newer version on or off (ADR-0058). Drivers says
+//! how far the service is that fetches driver packages, and whether it may (ADR-0071). The app only reads settings
 //! (`settings-read`); the rest goes through the import worker
 //! (`theme-import`), which cannot keep a look or a scale either, and the log worker
 //! (`logs`), which never tells what is in a log and also saves the time zone, the language, the layout,
@@ -23,6 +24,8 @@ mod appearance;
 mod card;
 #[cfg(any(target_os = "none", test))]
 mod display;
+#[cfg(any(target_os = "none", test))]
+mod drivers;
 #[cfg(any(target_os = "none", test))]
 mod export;
 #[cfg(any(target_os = "none", test))]
@@ -84,6 +87,7 @@ fn main() {}
 mod target {
     use crate::appearance::Page;
     use crate::display::Display;
+    use crate::drivers::Drivers;
     use crate::locale::Locale;
     use crate::network::Network;
     use crate::protections::{Protections, Wishes};
@@ -147,6 +151,8 @@ mod target {
             .and_then(worker::display)
             .map(|worker| Display::new(worker, screen));
         let log_worker = start.capability("logs");
+        let drivers = start.capability("drivers").and_then(worker::drivers);
+        let drivers = drivers.map(Drivers::new);
         let logs = log_worker.and_then(worker::logs);
         let time = log_worker
             .and_then(worker::time)
@@ -199,7 +205,7 @@ mod target {
             time,
             locale,
             (network, security, updates),
-            logs,
+            (logs, drivers),
         );
         toren_app::run(start, "settings", page, &crate::TRANSLATIONS)
     }

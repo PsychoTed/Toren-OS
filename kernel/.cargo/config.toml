@@ -4,12 +4,13 @@ target = "x86_64-unknown-none"
 # x86_64: målets standard är redan position-oberoende (static PIE) med
 # kod-modellen "kernel", vilket är exakt vad KASLR kräver.
 
-# chacha20 (entropy.rs) and poly1305 (mm/stow.rs) would pick AVX2/SSE2 at run time on x86-64 and NEON on aarch64; the kernel
-# saves no SIMD registers, so force the portable backends. Both files refuse to build without it.
+# chacha20 (entropy.rs), poly1305 (mm/stow.rs) and sha2 (virtual_guest/packages.rs) would pick AVX2/SSE2 at run time on x86-64 and NEON on aarch64; the kernel
+# saves no SIMD registers, so force the portable backends. The files refuse to build without it.
+# sha2 also without unrolled loops, which are 13 KiB larger.
 [target.x86_64-unknown-none]
-rustflags = ["--cfg", 'chacha20_backend="soft"', "--cfg", 'poly1305_backend="soft"']
+rustflags = ["--cfg", 'chacha20_backend="soft"', "--cfg", 'poly1305_backend="soft"', "--cfg", 'sha2_backend="soft"', "--cfg", 'sha2_backend_soft="compact"']
 
 # aarch64: the soft-float target, so that the compiler never puts a program's SIMD registers
 # to use inside the kernel. Position-independent for KASLR (build.rs links it as a PIE).
 [target.aarch64-unknown-none-softfloat]
-rustflags = ["-C", "relocation-model=pic", "--cfg", 'chacha20_backend="soft"', "--cfg", 'poly1305_backend="soft"']
+rustflags = ["-C", "relocation-model=pic", "--cfg", 'chacha20_backend="soft"', "--cfg", 'poly1305_backend="soft"', "--cfg", 'sha2_backend="soft"', "--cfg", 'sha2_backend_soft="compact"']

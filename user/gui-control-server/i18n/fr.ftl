@@ -148,6 +148,7 @@ linux-file-no-libraries = { $app } a besoin de bibliothèques absentes ici. Elle
 
 # Les fichiers du système propres à l'utilisateur sont écartés : le bureau n'a pas tenu une minute, deux fois (ADR-0064).
 system-files-skipped = Vos fichiers du système ne servent pas : le bureau s'est arrêté deux fois. Voir Système dans Fichiers.
+driver-fetched = Toren télécharge un pilote de GitHub. À désactiver dans Paramètres, Pilotes.
 
 # Toren looks for updates by itself (ADR-0058). { $app } is the version, and then a number of days over 30.
 update-found = Toren OS { $app } est disponible. Voir Mises à jour dans Paramètres.

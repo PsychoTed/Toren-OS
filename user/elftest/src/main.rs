@@ -54,6 +54,7 @@ const SYS_RANDOM_FILL: u64 = 36;
 const SYS_MEM_READ_ONLY: u64 = 48;
 const SYS_MEM_PROTECT: u64 = 50;
 const SYS_PROTECTION_SET: u64 = 65;
+const SYS_DRIVER_PACKAGE: u64 = 67;
 const SYS_THREAD_CREATE: u64 = 6;
 const SYS_CLOCK: u64 = 7;
 const SYS_THREAD_EXIT: u64 = 8;
@@ -877,6 +878,50 @@ extern "C" fn start(startup: *const u8) -> ! {
             }
             // The kernel's test looks at what holds now.
             exit(syscall(SYS_PROTECTION_SET, handle, (which - b'0').into(), (value - b'0').into()).0);
+        }
+        if &e[..len] == b"driver-packages" {
+            let packages = u64::from(u32_at(e, 24));
+            let named = |name: &[u8]| {
+                (0..caps).map(|i| &block[32 + i * 32..64 + i * 32]).find(|e| e[..24].strip_prefix(name).is_some_and(|rest| rest[0] == 0))
+                    .map_or(0, |e| u32_at(e, 24))
+            };
+            let files = [named(b"linux"), named(b"ramdisk")];
+            let start = |handle: u64, index: u64, files: &[u32]| syscall5(SYS_DRIVER_PACKAGE, handle, 2, index, files.as_ptr() as u64, files.len() as u64);
+            // Too much for the stack.
+            static TEXT: [AtomicU64; 2048] = [const { AtomicU64::new(0) }; 2048];
+            let at = TEXT.as_ptr() as u64;
+            match args {
+                b"packages denied" => {
+                    if syscall5(SYS_DRIVER_PACKAGE, packages, 1, 0, at, 16384).0 != CAP_DENIED || start(packages, 0, &files).0 != CAP_DENIED {
+                        fail(160, b"packages without the right");
+                    }
+                    exit(0);
+                }
+                b"packages query" => {
+                    let (status, answer) = syscall5(SYS_DRIVER_PACKAGE, packages, 1, 0, at, 16384);
+                    let length = answer >> 32;
+                    // SAFETY: the kernel wrote there, within the array.
+                    let written = unsafe { core::ptr::read_volatile(at as *const [u8; 21]) };
+                    if status != 0 || answer as u32 != 2 || &written != b"package test sound\nfi" {
+                        fail(161, b"query of a package");
+                    }
+                    let refused = |got: (u64, u64), want| if got != want { fail(162, b"a wrong call for a package") };
+                    refused(syscall5(SYS_DRIVER_PACKAGE, packages, 1, 0, at, length - 1), (INVALID_ARGUMENT, answer));
+                    refused(syscall5(SYS_DRIVER_PACKAGE, packages, 1, 0, 8, 16384), (INVALID_ARGUMENT, 0));
+                    refused(syscall5(SYS_DRIVER_PACKAGE, packages, 1, 1, at, 16384), (INVALID_ARGUMENT, 0));
+                    refused(syscall5(SYS_DRIVER_PACKAGE, packages, 3, 0, at, 2), (INVALID_ARGUMENT, 0));
+                    refused(start(packages, 1, &files), (INVALID_ARGUMENT, 0));
+                    refused(start(packages, 0, &files[..1]), (INVALID_ARGUMENT, 0));
+                    // No memory, and the files the wrong way round: the first is too long.
+                    refused(start(packages, 0, &[files[0], packages as u32]), (CAP_DENIED, 0));
+                    refused(start(packages, 0, &[files[1], files[0]]), (INVALID_ARGUMENT, 1));
+                    if start(u64::from(files[0]), 0, &files).0 != CAP_DENIED {
+                        fail(163, b"a file as the right to start");
+                    }
+                    exit(0);
+                }
+                _ => exit(start(packages, 0, &files).0),
+            }
         }
         if &e[..len] == b"new-code" {
             let right = u64::from(u32_at(e, 24));

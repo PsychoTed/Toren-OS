@@ -232,6 +232,8 @@ disks. Those had grown to 68 KiB of it (732 KiB with them, 664 without).
   (semihosting). `tests/aarch64-selftests.txt` lists the self-tests that cannot pass yet; the case fails
   if another one fails, and also if a listed one starts to pass. In CI it is the job `aarch64`, which
   `qemu` does not require yet.
+  `tests/wake_qemu.py` connects to a monitor of each QEMU every five seconds: now and then QEMU 8.2 sleeps past the machine's
+  timers, and a connection wakes it (DOS-372).
 - The test script is `tests/run.sh`. Logs: `build/test/<case>.log` (serial console) and `build/test/<case>.qemu.log` (QEMU's
   resets and guest errors). If QEMU exits without a test result (timeout, triple fault = QEMU code 0)
   the end of both is written directly in the output, so that a failure in CI can be read without the artifacts. On
@@ -1159,10 +1161,15 @@ gets the card of the one before. `make test-driver-vm-attack` has a guest that t
 writes all over its configuration (`tools/driver-vm/try-lend`); the same orders must work inside its memory. Without an IOMMU (`driver-vm-attack-no-iommu`) the attack must succeed, so that what the user is told stays true. It needs a guest that is built first, so
 only the workflow `driver-vm` runs it on GitHub. QEMU does not show real resets or how long anything takes.
 
-`make test-driver-vm-sound` does the same for a sound controller and its guest (ADR-0071): `driver-vm-sound-*` listens to QEMU's recording of a tone and waits
+`make test-driver-vm-sound` does the same for a sound controller and its guest (ADR-0071), one case at a time, since they play in real time (DOS-373): `driver-vm-sound-*` listens to QEMU's recording of a tone and waits
 until Toren has the controller back, `driver-vm-sound-play-*` types `sound` into the shell, which plays through the sound service, `driver-vm-lend-sound-*` kills `vm-host` four times while it plays, and `driver-vm-refused-sound-no-iommu` checks that nobody gets
-the controller without an IOMMU. In `driver-vm-attack-sound-iommu-intel` the attacking guest has it instead.
+the controller without an IOMMU. `driver-vm-package-sound-iommu-intel` starts the same guest as a driver package (ADR-0071): changed, too long and foreign files, too little
+memory, two starts at once, a caller that writes to the files meanwhile and one that is ended in the middle must be refused without losing a page, and the guest must come back three times and then count as failed.
+In `driver-vm-attack-sound-iommu-intel` the attacking guest has it instead.
 `make test-sound-panel` sets the volume on the desktop with the same guest (`tests/sound_panel.py`): slider, switch and keys, and what a terminal sets.
+`make test-driver-package` goes all the way with the same guest as a package that a server has (`tests/driver_package.py`): the desktop says that it fetches a driver, and it runs; the next start takes
+it from the disk; turned off in Settings nothing is fetched; a wrong file, on the disk or from the server, is not used; what stopped the computer is not started by itself; and who unticks the
+installer's box gets nothing. QEMU has no NVIDIA card, so only the kernel with `test-cases` takes a package for sound.
 
 The case `driver-vm-usb` runs the same script: there the adapter must reach Toren through Linux in the driver VM, on AMD
 virtualization that QEMU emulates. In `driver-vm-restart`, and in `driver-vm-restart-hub` with the adapter behind a hub, the kernel kills `vm-host` four times (`tests/driver_vm_restart.py`): three times Toren

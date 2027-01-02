@@ -21,6 +21,8 @@ pub const WIFI_READY: u64 = 1 << (u64::BITS - 9);
 pub const VOLUME_READY: u64 = 1 << (u64::BITS - 10);
 /// There is something to say about updates (`update_note`).
 pub const UPDATE_READY: u64 = 1 << (u64::BITS - 11);
+/// A driver is about to be fetched, and the user is to know (`drivers_worker`).
+pub const DRIVERS_READY: u64 = 1 << (u64::BITS - 12);
 /// What no window's endpoint raises.
 pub const RESERVED: u64 = INPUT_READY
     | LAUNCH_READY
@@ -32,7 +34,8 @@ pub const RESERVED: u64 = INPUT_READY
     | INSTALLED_READY
     | WIFI_READY
     | VOLUME_READY
-    | UPDATE_READY;
+    | UPDATE_READY
+    | DRIVERS_READY;
 
 /// The bits that windows' endpoints raise.
 const SHARED: u32 = RESERVED.trailing_zeros();
@@ -213,7 +216,7 @@ mod tests {
     #[test]
     fn local_notification_bits_are_separate_from_endpoint_bits() {
         for index in 0..500 {
-            assert_eq!(endpoint_bit(index), 1 << (index % 53));
+            assert_eq!(endpoint_bit(index), 1 << (index % 52));
         }
     }
 
@@ -243,7 +246,7 @@ mod tests {
             |_, _| panic!("no window went away"),
         );
         assert_eq!(result, Err(Error::TimedOut));
-        assert_eq!(served, [7, 60, 113, 166, 7, 60, 113, 166]);
+        assert_eq!(served, [8, 60, 112, 164, 8, 60, 112, 164]);
     }
 
     #[test]

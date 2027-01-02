@@ -3,7 +3,7 @@
 
 use crate::card;
 use crate::icons::icon;
-use crate::{display, display::Display, export, ids};
+use crate::{display, display::Display, drivers, drivers::Drivers, export, ids};
 use crate::{locale, locale::Locale, logs::Logs, network, network::Network, time, time::Time};
 use crate::{protections, security, security::Security, updates, updates::Updates};
 use alloc::boxed::Box;
@@ -48,6 +48,7 @@ pub enum Msg {
     Network(network::Msg),
     Security(security::Msg),
     Updates(updates::Msg),
+    Drivers(drivers::Msg),
     /// Open the list of what every app may do, and whether it opened.
     ShowRights,
     RightsShown(Result<(), PickError>),
@@ -63,6 +64,7 @@ pub enum Section {
     Network,
     Security,
     Updates,
+    Drivers,
     Permissions,
     Logs,
 }
@@ -130,6 +132,8 @@ pub struct Page<L, W, G> {
     security: Option<Security<G>>,
     /// Also from the log worker.
     updates: Option<Updates<G>>,
+    /// `None` where no device needs a driver that is fetched.
+    drivers: Option<Drivers>,
     /// `None` without the import worker: then the page only exports.
     worker: Option<W>,
     /// A job is running. The buttons stay on, so that they keep the focus.
@@ -160,7 +164,7 @@ where
         time: Option<Time<G>>,
         locale: Option<Locale<G>>,
         (network, security, updates): SystemPages<G>,
-        logs: Option<G>,
+        (logs, drivers): (Option<G>, Option<Drivers>),
     ) -> Self {
         let mut page = Self {
             look,
@@ -172,6 +176,7 @@ where
             network,
             security,
             updates,
+            drivers,
             worker,
             busy: false,
             listing: false,
@@ -254,7 +259,7 @@ where
 
     /// Without its workers the app only shows and exports the look.
     fn has_pages(&self) -> bool {
-        self.logs.is_some() || self.display.is_some()
+        self.logs.is_some() || self.display.is_some() || self.drivers.is_some()
     }
 
     /// The pages there are, with their names.
@@ -277,6 +282,9 @@ where
         }
         if self.updates.is_some() {
             pages.push((Section::Updates, ids::UPDATES));
+        }
+        if self.drivers.is_some() {
+            pages.push((Section::Drivers, ids::DRIVERS));
         }
         if self.has_pages() {
             pages.push((Section::Permissions, ids::PERMISSIONS));
@@ -412,7 +420,8 @@ where
             || self.locale.as_ref().is_some_and(Locale::busy)
             || self.network.as_ref().is_some_and(|n| n.wishes.busy())
             || self.security.as_ref().is_some_and(|s| s.wishes.busy())
-            || self.updates.as_ref().is_some_and(Updates::busy);
+            || self.updates.as_ref().is_some_and(Updates::busy)
+            || self.drivers.as_ref().is_some_and(Drivers::busy);
         let mut timers = Vec::new();
         if asked {
             timers.push(every("worker", POLL, Msg::Poll));
@@ -428,6 +437,13 @@ where
         if self.security.as_ref().is_some_and(|s| s.wishes.ticks()) {
             let tick = Msg::Security(security::Msg::Tick);
             timers.push(every("security", protections::TICK, tick));
+        }
+        if self.section == Section::Drivers {
+            timers.push(every(
+                "drivers",
+                drivers::TICK,
+                Msg::Drivers(drivers::Msg::Tick),
+            ));
         }
         if self.section == Section::Time {
             let tick = Msg::Time(time::Msg::Tick);
@@ -477,6 +493,11 @@ where
                 {
                     updates.update(updates::Msg::Open);
                 }
+                if section == Section::Drivers
+                    && let Some(drivers) = &mut self.drivers
+                {
+                    drivers.update(drivers::Msg::Open);
+                }
             }
             Msg::Enter => {
                 if self.section == Section::Time {
@@ -519,6 +540,11 @@ where
                     updates.update(message);
                 }
             }
+            Msg::Drivers(message) => {
+                if let Some(drivers) = &mut self.drivers {
+                    drivers.update(message);
+                }
+            }
             Msg::ShowRights => {
                 self.rights = Status::None;
                 return Task::ShowRights;
@@ -544,6 +570,9 @@ where
                 }
                 if let Some(updates) = &mut self.updates {
                     updates.poll();
+                }
+                if let Some(drivers) = &mut self.drivers {
+                    drivers.poll();
                 }
                 if let Some(time) = &mut self.time {
                     time.poll();
@@ -678,6 +707,10 @@ where
             (Section::Updates, ..) if let Some(updates) = &self.updates => {
                 page.extend(updates.view());
                 &updates.status
+            }
+            (Section::Drivers, ..) if let Some(drivers) = &self.drivers => {
+                page.extend(drivers.view());
+                &drivers.status
             }
             (Section::Permissions, ..) => {
                 let show = line(ids::SHOW_RIGHTS, ids::SHOW_RIGHTS_HINT, Msg::ShowRights);

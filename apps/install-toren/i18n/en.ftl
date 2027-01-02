@@ -55,6 +55,7 @@ device-has-driver = Toren has a driver
 device-picture = Shows the picture, no 3D yet
 device-needs-cable = A cable shows whether it works
 device-not-now = Not used while installing
+device-to-fetch = Its driver is fetched later
 device-no-driver = No driver yet
 disk = Disk
 disk-silent = It does not answer
@@ -141,6 +142,8 @@ program-games = Windows games
 program-games-hint = Proton, which many Windows games need. About 700 MB to fetch.
 program-browser = Web browser
 program-browser-hint = Firefox. About 300 MB to fetch.
+program-drivers = Drivers for this computer
+program-drivers-hint = From Toren's own page on GitHub. Without them, the devices that wait for a driver do not work.
 # On the same page, ticked from the start (ADR-0058).
 updates = Look for updates by itself
 updates-hint = Toren asks GitHub once a day which version is the latest, and says so when there is a newer one. Nothing is installed by itself. You can change this in Settings.

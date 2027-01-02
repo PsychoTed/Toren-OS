@@ -2,7 +2,7 @@
 //! What the person has answered so far, and what follows from it. Nothing is written before the last page.
 
 use crate::MANAGES;
-use crate::devices::{Device, devices};
+use crate::devices::{Device, Works, devices};
 use crate::field::{Field, Fields, WORDS};
 use crate::ids;
 use crate::network::Network;
@@ -20,7 +20,8 @@ use toren_gui::app::{
 use toren_settings::{Keymap, Language, logs};
 use toren_setup::plan::{GIB, MIB, Plan, Refused, TOREN_MIN};
 use toren_setup::{
-    Card, Computer, Disk, Format, Order, Phase, Range, Refusal, Request, Room, Secrets, State, Use,
+    Card, Computer, DRIVERS, Disk, Format, NO_DRIVERS, Order, Phase, Range, Refusal, Request, Room,
+    Secrets, State, Use,
 };
 use toren_time::Zone;
 use zeroize::Zeroizing;
@@ -129,7 +130,7 @@ pub enum Msg {
     Listen,
     Near(usize),
     Join,
-    /// [`GAMES`] or [`BROWSER`].
+    /// One of the bits of [`Order::programs`], or both about drivers, of which one is always set.
     Program(u8),
     Updates,
     Next,
@@ -847,11 +848,23 @@ impl<S: System> Setup<S> {
         ready && self.missing().is_none()
     }
 
+    /// Does a device here need a driver that the installed Toren fetches?
+    pub fn fetches_drivers(&self) -> bool {
+        self.devices
+            .iter()
+            .any(|device| device.works == Works::ToFetch)
+    }
+
     fn go(&mut self, page: Page) {
         self.page = page;
         self.act = None;
         if page == Page::Devices {
             self.devices = devices(&self.system.devices(), &self.network);
+            match self.fetches_drivers() {
+                true if self.programs & (DRIVERS | NO_DRIVERS) == 0 => self.programs |= DRIVERS,
+                true => {}
+                false => self.programs &= !(DRIVERS | NO_DRIVERS),
+            }
         }
         self.typed = match page {
             Page::Place => Some(Field::City),

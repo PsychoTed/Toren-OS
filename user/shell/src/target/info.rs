@@ -2281,6 +2281,10 @@ impl Shell {
                 }
                 out!(self, "\n");
             }
+            15 => out!(
+                self,
+                "driver comes from Toren's releases, not started (Settings, Drivers)\n"
+            ),
             _ => out!(self, "no driver\n"),
         }
     }

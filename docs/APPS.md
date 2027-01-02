@@ -86,6 +86,8 @@ Sections: **Time and date** (time zone, 24 h clock, set the clock), **Language a
 of the powerbox, from the Apps menu and the Settings app, [ADR-0065](adr/0065-an-app-library-with-flathub.md)), **Storage** (links to
 the Disk manager).
 
+**Drivers** (ADR-0071) is only there on a computer with a device whose driver is fetched: how far that is, why it does not go on, and whether Toren may fetch drivers.
+
 The clock is set from the network ([ADR-0056](adr/0056-the-clock-from-the-network.md)). Gaps: the clock cannot be set by hand. The `system-info` capability is created only for the
 shell and is not transferable (ABI.md syscall 42), so Settings needs a grant path (Usage has one: the grant `usage`).
 

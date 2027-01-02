@@ -879,6 +879,9 @@ mod installed_apps;
 mod app_library;
 #[path = "update_watch.rs"]
 mod update_watch;
+#[cfg(all(target_arch = "x86_64", feature = "hypervisor"))]
+#[path = "driver_service.rs"]
+mod driver_service;
 #[path = "spawn.rs"]
 pub(crate) mod spawn;
 
@@ -893,11 +896,17 @@ const SESSION_RECONNECT_CAP: &str = "gui-reconnect";
 
 /// Start a compositor and its clients, with a private recovery channel per client.
 pub fn start_session(compositor: Target, clients: &[Target], managed: bool) -> Result<(Arc<Process>, Vec<Arc<Process>>), StartError> {
-    use crate::cap::{Endpoint, Table, rights};
     let Target::Module(module) = compositor;
     if managed && clients.is_empty() {
         return session_launcher::start(module).map(|p| (p, Vec::new()));
     }
+    start_session_with(module, clients, managed)
+}
+
+/// With programs that are there from the start. Not inlined: the desktop is started without them, and needs the room on the stack.
+#[inline(never)]
+fn start_session_with(module: &'static Module, clients: &[Target], managed: bool) -> Result<(Arc<Process>, Vec<Arc<Process>>), StartError> {
+    use crate::cap::{Endpoint, Table, rights};
     if clients.is_empty() || clients.len() > SESSION_MAX_CLIENTS {
         return Err(StartError::TooLong);
     }
@@ -943,7 +952,7 @@ pub fn start_session(compositor: Target, clients: &[Target], managed: bool) -> R
             session_launcher::start_terminal(m, crate::arch::keymap().code(), &[gui_grant, reconnect_grant], None, None)
         } else {
             let grants = session_launcher::GRANT_SETTINGS_READ | session_launcher::GRANT_KEYMAP;
-            session_launcher::start_app(m, grants, &[gui_grant, reconnect_grant], None, None, None).map(|(app, _)| app)
+            session_launcher::start_app(m, grants, &[gui_grant, reconnect_grant], session_launcher::Workers::default(), None).map(|(app, _)| app)
         };
         match result {
             Ok(p) => {

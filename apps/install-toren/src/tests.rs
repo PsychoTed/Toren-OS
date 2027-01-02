@@ -6,7 +6,9 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use std::format;
 use toren_settings::{Keymap, Language, logs};
-use toren_setup::{Card, Change, Computer, Disk, Format, GAMES, Phase, Refusal, Room, State};
+use toren_setup::{
+    Card, Change, Computer, DRIVERS, Disk, Format, GAMES, NO_DRIVERS, Phase, Refusal, Room, State,
+};
 
 /// From the page about the password to the last one, in English.
 fn encrypt(test: &mut Test) {
@@ -72,7 +74,8 @@ fn beside_windows_with_a_shared_partition() {
     assert_eq!((*format, name.as_str()), (Format::ExFat, "SHARED"));
     assert_eq!(order.password.as_deref().unwrap(), "correct horse");
     assert_eq!(order.zone, "Europe/Stockholm");
-    assert_eq!(order.programs, GAMES);
+    // The box for drivers is ticked already.
+    assert_eq!(order.programs, GAMES | DRIVERS);
     // Nobody unticked it.
     assert!(order.updates);
     assert_eq!(
@@ -655,4 +658,32 @@ fn it_goes_on_without_a_network() {
     test.wait();
     assert!(test.has("A network cable is connected."));
     assert!(network_in_the_order(&mut test).is_empty());
+}
+
+#[test]
+fn the_box_for_drivers_is_ticked_and_only_there_when_one_is_needed() {
+    let mut test = Test::new("en", [windows(), blank()].into());
+    assert_eq!(test.ui.app().programs, 0);
+    test.go_to_the_disks();
+    assert_eq!(test.ui.app().programs, DRIVERS);
+    test.click("Next");
+    test.click("Next");
+    test.click("Drivers for this computer");
+    assert_eq!(test.ui.app().programs, NO_DRIVERS, "asked, and no");
+    // The same when the person goes back to the devices and on again.
+    for _ in 0..3 {
+        test.click("Back");
+    }
+    test.click("Next");
+    assert_eq!(test.ui.app().programs, NO_DRIVERS);
+    // No device waits for one.
+    test.world.0.borrow_mut().devices = function(0x10de, 0x1f11, 0x03_0000, 2);
+    test.click("Back");
+    test.click("Back");
+    test.click("Next");
+    assert_eq!(test.ui.app().programs, 0);
+    test.click("Next");
+    test.click("Next");
+    test.click("Next");
+    assert!(test.has("Web browser") && !test.has("Drivers for this computer"));
 }

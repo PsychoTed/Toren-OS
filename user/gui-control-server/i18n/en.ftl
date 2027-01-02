@@ -155,6 +155,9 @@ system-files-skipped = Your own system files are not used: the desktop stopped t
 update-found = Toren OS { $app } is available. See Updates in Settings.
 update-blind = Toren has not been able to look for updates for { $app } days. See Updates in Settings.
 
+# A driver package for a graphics card is about to be fetched, and the user was never asked (ADR-0071). Drivers is the page with that name in Settings.
+driver-fetched = Toren fetches a driver from GitHub. To turn that off: Settings, Drivers.
+
 # The Wi-Fi panel under the tray's network icon. The name of the network comes after wifi-joined and wifi-joining, and under wifi-password.
 wifi-no-service = Wi-Fi is not available on this computer
 wifi-broken = The Wi-Fi service does not answer

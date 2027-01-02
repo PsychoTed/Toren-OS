@@ -27,6 +27,7 @@ fn table_flags(format: X86NestedPagingFormat, leaf: bool) -> u64 {
 
 pub(crate) mod host;
 mod lapic;
+pub(crate) mod packages;
 mod runner;
 #[cfg(feature = "selftest")]
 pub(crate) mod tests;

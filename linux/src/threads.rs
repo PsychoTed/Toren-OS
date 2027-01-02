@@ -16,6 +16,7 @@ use crate::{
     Bases, Clock, ErrandId, Errno, Host, OpenFile, Outcome, Passed, Process, Processes, Registers,
     Source,
 };
+use alloc::boxed::Box;
 use alloc::vec::Vec;
 use linux_raw_sys::general as raw;
 
@@ -63,6 +64,8 @@ pub struct Thread {
     pub filters: Filters,
     /// The call that has not ended yet.
     pub call: Option<Call>,
+    /// The host has said that it sleeps ([`Process::set_sleeps`]).
+    sleeps: bool,
 }
 
 /// What a call remembers while it waits.
@@ -202,6 +205,7 @@ impl Thread {
             robust: 0,
             filters: Filters::default(),
             call: None,
+            sleeps: false,
         }
     }
 
@@ -277,7 +281,9 @@ impl Process {
         if self.thread.key == key {
             Some((&self.thread, &self.signals.own))
         } else {
-            self.threads.get(&key).map(|thread| (thread, &thread.own))
+            self.threads
+                .get(&key)
+                .map(|thread| (&**thread, &thread.own))
         }
     }
 
@@ -290,9 +296,11 @@ impl Process {
 
     /// Whether a thread that got [`Outcome::Wait`] can go on. The host repeats its call then.
     pub fn can_continue(&self, host: &mut impl Host, key: u32) -> bool {
-        let Some((thread, own)) = self.other(key) else {
-            return false;
-        };
+        let found = self.other(key);
+        found.is_some_and(|(thread, own)| self.can_thread_continue(host, thread, own))
+    }
+
+    fn can_thread_continue(&self, host: &mut impl Host, thread: &Thread, own: &Own) -> bool {
         if self.stopped {
             return self.signals.is_killed(own);
         }
@@ -311,10 +319,42 @@ impl Process {
             || call.again
             || self.signals.waiting(own) & call.signals != 0
             || thread.is_woken()
-            || are_ready(host, &call.sources).contains(&true)
+            || !call.sources.is_empty() && are_ready(host, &call.sources).contains(&true)
             || call
                 .deadline
                 .is_some_and(|deadline| host.now(Clock::Monotonic) >= deadline)
+    }
+
+    /// Whether the thread `key` sleeps until the host wakes it. For [`Process::sleepers_wait_for`] and [`Process::who_can_continue`],
+    /// which the host asks after every call: programs have a hundred threads, and looking each of them up takes longer than most
+    /// calls.
+    pub fn set_sleeps(&mut self, key: u32, sleeps: bool) {
+        if self.thread.key == key {
+            self.thread.sleeps = sleeps;
+        } else if let Some(thread) = self.threads.get_mut(&key) {
+            thread.sleeps = sleeps;
+        }
+    }
+
+    fn sleepers(&self) -> impl Iterator<Item = (&Thread, &Own)> {
+        let others = self.threads.values().map(|thread| (&**thread, &thread.own));
+        let all = others.chain([(&*self.thread, &self.signals.own)]);
+        all.filter(|(thread, _)| thread.sleeps)
+    }
+
+    /// What those that sleep wait for, as [`Process::waits_for`] says it of one.
+    pub fn sleepers_wait_for(&self) -> impl Iterator<Item = &Source> {
+        let calls = self
+            .sleepers()
+            .filter_map(|(thread, _)| thread.call.as_ref());
+        calls.flat_map(|call| &call.sources)
+    }
+
+    /// Those that sleep for which [`Process::can_continue`] says yes.
+    pub fn who_can_continue(&self, host: &mut impl Host) -> Vec<u32> {
+        let can = |(thread, own): &(&Thread, &Own)| self.can_thread_continue(host, thread, own);
+        let ready = self.sleepers().filter(can);
+        ready.map(|(thread, _)| thread.key).collect()
     }
 
     /// What a thread waits for, and [`Process::can_continue`] asks the host about.
@@ -368,7 +408,7 @@ impl Process {
         if has(raw::CLONE_CHILD_CLEARTID) {
             thread.clear = r.r10;
         }
-        self.threads.insert(number, thread);
+        self.threads.insert(number, Box::new(thread));
         for (flag, addr) in [
             (raw::CLONE_PARENT_SETTID, r.rdx),
             (raw::CLONE_CHILD_SETTID, r.r10),
@@ -653,6 +693,7 @@ impl Process {
         self.thread.clear = 0;
         self.thread.robust = 0;
         self.thread.call = None;
+        self.thread.sleeps = false;
         self.alarm = Alarm::OFF;
     }
 }
@@ -837,6 +878,17 @@ mod tests {
                     }
                     Op::TimePasses => host.time += 1_000_000_000,
                 }
+                // The same for all at once. Those that the host does not call sleepers do not count.
+                for (i, thread) in threads.iter().enumerate() {
+                    p.set_sleeps(*thread, model.waiting.contains_key(thread) && i % 5 != 4);
+                }
+                let sleeps = |thread: &&u32| threads.iter().position(|t| t == *thread).unwrap() % 5 != 4;
+                let ends = model.waiting.iter().filter(|(_, (_, end))| end.is_some());
+                let mut expected: Vec<u32> = ends.map(|(thread, _)| thread).filter(sleeps).copied().collect();
+                let mut found = p.who_can_continue(&mut host);
+                expected.sort();
+                found.sort();
+                prop_assert_eq!(found, expected);
                 for thread in &threads {
                     let Some((call, end)) = model.waiting.get(thread) else {
                         prop_assert!(!p.must_stop(*thread));

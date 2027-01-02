@@ -10,6 +10,9 @@
 //!   do ([`RIGHTS`]) and where in the menu it is ([`GROUP`]),
 //!   and which of them are pinned to the dock ([`PINS`]).
 //!
+//! `tfs-apps` has more senders, each with a badge of its own, for services that get one folder or one number
+//! ([`Access::of`]).
+//!
 //! The powerbox's own sender on `tfs-powerbox` (badge 0, ADR-0037) is an ordinary client that
 //! may also use the powerbox's private directory ([`POWERBOX_ROOT`]), where it keeps the grants
 //! the user made permanent. Nobody else reaches that directory, and the powerbox never reaches
@@ -139,7 +142,17 @@ pub enum Access {
     Updates,
     /// `tfs-apps` with [`NOTES_BADGE`]: the program that looks for updates, which keeps its notes (`lowest.rs`) and has no file.
     Notes,
+    /// `tfs-apps` with [`DRIVERS_BADGE`]: the service that fetches driver packages, which gets [`DRIVERS_ROOT`] to change.
+    Drivers,
 }
+
+/// The kernel gives it to `driver-service` alone (`kernel/src/fs.rs`).
+pub const DRIVERS_BADGE: u64 = 3;
+/// Where that one keeps the packages, and whether the user wants them (`user/driver-service/src/store.rs`). The user may look and change
+/// things there: the kernel checks each file before it starts it.
+pub const DRIVERS_ROOT: &[u8] = b"/system/drivers";
+/// Whether drivers may be fetched (`driver-service/src/store.rs`).
+const DRIVERS_CHOICE: &[u8] = b"/system/drivers/fetch";
 
 /// The kernel gives it to `updater` alone (`kernel/src/fs.rs`).
 pub const UPDATES_BADGE: u64 = 2;
@@ -155,6 +168,7 @@ impl Access {
             (Access::Apps, PACKAGES_BADGE) => Access::Packages,
             (Access::Apps, UPDATES_BADGE) => Access::Updates,
             (Access::Apps, NOTES_BADGE) => Access::Notes,
+            (Access::Apps, DRIVERS_BADGE) => Access::Drivers,
             _ => self,
         }
     }
@@ -344,9 +358,9 @@ pub fn for_app(payload: &[u8]) -> Option<(&[u8], u32, &[u8])> {
     Some((app, op, path))
 }
 
-/// Whether `path` is [`INSTALLED_ROOT`] itself.
-fn is_installed_root(path: &[u8]) -> bool {
-    match (parts(path), parts(INSTALLED_ROOT)) {
+/// Whether `path` is `root` itself.
+fn is_root(path: &[u8], root: &[u8]) -> bool {
+    match (parts(path), parts(root)) {
         (Some((path, len)), Some((root, root_len))) => path[..len] == root[..root_len],
         _ => false,
     }
@@ -367,7 +381,8 @@ pub fn check_open_tree(access: Access, op: u32, path: &[u8]) -> Result<(), u32> 
         _ if matches!(op, TREE_OF_HOME | OPEN_HOME) => is_starter,
         Access::General => true,
         Access::Apps => check_apps(op, path).unwrap_or(false),
-        Access::Packages => op == TREE && is_installed_root(path),
+        Access::Packages => op == TREE && is_root(path, INSTALLED_ROOT),
+        Access::Drivers => op == TREE && is_root(path, DRIVERS_ROOT),
         Access::Settings | Access::Powerbox | Access::Secrets | Access::Updates | Access::Notes => {
             false
         }
@@ -391,7 +406,18 @@ pub fn check(access: Access, op: u32, paths: &[&[u8]]) -> Result<(), u32> {
     if access == Access::Packages {
         // It is not there before the first app. All else goes through the tree.
         return match paths {
-            [path] if op == MKDIR && is_installed_root(path) => Ok(()),
+            [path] if op == MKDIR && is_root(path, INSTALLED_ROOT) => Ok(()),
+            _ => Err(ERR_DENIED),
+        };
+    }
+    if access == Access::Drivers {
+        // The same, and nothing else has to be there on a new disk.
+        return match paths {
+            [path] if op == MKDIR && (is_root(path, b"/system") || is_root(path, DRIVERS_ROOT)) => {
+                Ok(())
+            }
+            // By path, because the installer has no tree: what the person chose.
+            [path] if op == WRITE && is_root(path, DRIVERS_CHOICE) => Ok(()),
             _ => Err(ERR_DENIED),
         };
     }
@@ -422,7 +448,12 @@ pub fn check(access: Access, op: u32, paths: &[&[u8]]) -> Result<(), u32> {
             (Access::Secrets, Place::Above) => op == MKDIR,
             (_, Place::Secret)
             | (
-                Access::Secrets | Access::Apps | Access::Packages | Access::Updates | Access::Notes,
+                Access::Secrets
+                | Access::Apps
+                | Access::Packages
+                | Access::Updates
+                | Access::Notes
+                | Access::Drivers,
                 _,
             ) => false,
         };
@@ -832,11 +863,42 @@ mod tests {
             assert!(check_open_tree(packages, TREE, path).is_err(), "{path:?}");
         }
         assert!(!ok(packages, RENAME, &[root, DATA]) && !ok(packages, DISKS, &[]));
+        // The service that fetches drivers: the same for its folder, and the way there.
+        let drivers = Access::Apps.of(DRIVERS_BADGE);
+        assert_eq!(drivers, Access::Drivers);
+        assert_eq!(Access::General.of(DRIVERS_BADGE), Access::General);
+        let (system, root) = (&b"/system"[..], &b"/system/drivers"[..]);
+        assert!(ok(drivers, MKDIR, &[system]) && ok(drivers, MKDIR, &[root]));
+        assert!(check_open_tree(drivers, TREE, root).is_ok());
+        assert!(check_open_tree(drivers, TREE_TO_READ, root).is_err());
+        for path in [
+            system,
+            b"/",
+            APP,
+            b"/apps",
+            b"/user",
+            b"/system/settings",
+            b"/system/drivers2",
+            b"/system/drivers/../settings",
+        ] {
+            assert!(check_open_tree(drivers, TREE, path).is_err(), "{path:?}");
+            for op in [LIST, READ, WRITE, REMOVE] {
+                assert!(!ok(drivers, op, &[path]), "op {op} {path:?}");
+            }
+            assert!(path == system || !ok(drivers, MKDIR, &[path]), "{path:?}");
+        }
+        let choice = &b"/system/drivers/fetch"[..];
+        assert!(ok(drivers, WRITE, &[choice]) && !ok(Access::Settings, WRITE, &[choice]));
+        for op in [LIST, READ, MKDIR, REMOVE] {
+            assert!(!ok(drivers, op, &[choice]), "op {op}");
+        }
+        assert!(!ok(drivers, RENAME, &[root, DATA]) && !ok(drivers, DISKS, &[]));
         // The home goes to an app only through those who start apps.
         for (access, may) in [
             (Access::General, true),
             (Access::Apps, true),
             (packages, false),
+            (drivers, false),
             (Access::Settings, false),
             (Access::Powerbox, false),
             (Access::Secrets, false),

@@ -98,6 +98,8 @@ pub struct Inside {
     pub has_guest: bool,
     pub status: u8,
     pub about: Vec<u8>,
+    /// What the kernel says about the devices.
+    pub devices: Vec<u8>,
 }
 
 /// A device as the kernel tells about it, with what its driver does.
@@ -187,16 +189,7 @@ impl System for World {
     }
 
     fn devices(&self) -> Vec<u8> {
-        [
-            function(0x8086, 0xa0ed, 0x0c_0330, 3),
-            function(0x10de, 0x1f08, 0x03_0000, 2),
-            function(0x10de, 0x10f9, 0x04_0300, 0),
-            function(0x8086, 0xa170, 0x04_0300, 1),
-            function(0x8086, 0x2723, 0x02_8000, 14),
-            function(0x10ec, 0x8168, 0x02_0000, 3),
-            function(0x144d, 0xa808, 0x01_0802, 4),
-        ]
-        .concat()
+        self.0.borrow().devices.clone()
     }
 
     fn numbers(&self) -> [u8; 4] {
@@ -243,6 +236,17 @@ impl Test {
             has_guest: true,
             status: wifi::IDLE,
             about: Vec::new(),
+            devices: [
+                function(0x8086, 0xa0ed, 0x0c_0330, 3),
+                function(0x8086, 0x3e9b, 0x03_0000, 2),
+                function(0x10de, 0x1f11, 0x03_0000, 15),
+                function(0x10de, 0x10f9, 0x04_0300, 0),
+                function(0x8086, 0xa170, 0x04_0300, 1),
+                function(0x8086, 0x2723, 0x02_8000, 14),
+                function(0x10ec, 0x8168, 0x02_0000, 3),
+                function(0x144d, 0xa808, 0x01_0802, 4),
+            ]
+            .concat(),
         })));
         let environment = Environment {
             language,

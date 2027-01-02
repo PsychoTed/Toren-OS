@@ -9,6 +9,7 @@ password is told, and the right one joins. The Toren that was installed joins it
 password is nowhere in the clear. `make test-driver-vm-wifi-install` does all of it.
 """
 import os
+import re
 import runpy
 import shutil
 import subprocess
@@ -36,6 +37,11 @@ def join(pc):
     pc.key("ret")
     pc.says("Ansluten till ”toren-test”.", 90)
     print("ok: a wrong password is told, and the right one joins", flush=True)
+
+
+def without_key(log):
+    """The log without the words of the recovery key. One key of 85 has the word that is looked for."""
+    return re.sub(rb"(\b\d+\.|\bOrd \d+:) horse\b", b"", log)
 
 
 def main():
@@ -66,9 +72,11 @@ def main():
         pc.wait(rb"gui-wifi: \d+ \d+ Joined ", 90)
         log += pc.text()
     print("ok: the installed Toren joins the network by itself", flush=True)
-    # With the space: the disk has America/Whitehorse, and `horse` is a word that a recovery key can have.
-    if b" horse" in log or b" horse" in disk.read_bytes():
-        raise SystemExit("FAIL the Wi-Fi password is in the clear in the log or on the disk")
+    # With the space: the disk has America/Whitehorse. And `horse` is a word that a recovery key can have, which the log of a test
+    # shows with its number: "7. horse" on the page with the words, and "Ord 7: horse" where it is typed back.
+    for where, data in (("log", without_key(log)), ("disk", disk.read_bytes())):
+        if (at := data.find(b" horse")) >= 0:
+            raise SystemExit(f"FAIL the Wi-Fi password is in the clear in the {where}, at {at}: {data[max(at - 80, 0):at + 40]}")
     print("ok: no password in the log or in the clear on the disk", flush=True)
 
 

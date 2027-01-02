@@ -41,6 +41,8 @@ const DRIVER_VM_LEND: u8 = 180;
 const DRIVER_VM_REFUSED: u8 = 179;
 /// The choice of network cards, while the driver VM runs.
 const DRIVER_VM_CARDS: u8 = 178;
+/// A driver package, with the sound guest as what it consists of.
+const DRIVER_VM_PACKAGE: u8 = 174;
 /// `test=install_*`: how to type the confirmation code, and the exit code
 /// the installer must give for it.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -65,6 +67,7 @@ pub(super) fn set(value: &str) -> u8 {
         "driver_vm_lend" | "driver_vm_lend_sound" => DRIVER_VM_LEND,
         "driver_vm_refused" | "driver_vm_refused_list" | "driver_vm_refused_sound" => DRIVER_VM_REFUSED,
         "driver_vm_cards" => DRIVER_VM_CARDS,
+        "driver_vm_package_sound" => DRIVER_VM_PACKAGE,
         "tfs_disk" => TFS_DISK,
         "swap" => SWAP,
         "unreadable" => UNREADABLE,
@@ -116,6 +119,12 @@ pub(super) fn run(case: u8) {
     if case == DRIVER_VM_CARDS {
         let ok = crate::virtual_guest::host::test_cards();
         line(format_args!("driver_vm_cards {}", if ok { "pass" } else { "fail" }));
+        exit(ok);
+    }
+    #[cfg(all(feature = "hypervisor", target_arch = "x86_64"))]
+    if case == DRIVER_VM_PACKAGE {
+        let ok = crate::virtual_guest::packages::test();
+        line(format_args!("driver_vm_package {}", if ok { "pass" } else { "fail" }));
         exit(ok);
     }
     if case == TFS_DISK {

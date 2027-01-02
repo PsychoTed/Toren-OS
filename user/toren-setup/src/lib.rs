@@ -57,6 +57,9 @@ pub const PASSWORD_MAX: usize = 255;
 pub const GAMES: u8 = 1;
 /// A web browser.
 pub const BROWSER: u8 = 2;
+/// The driver packages for this computer's devices (ADR-0071), or not. Neither: there is no such device, so nobody was asked.
+pub const DRIVERS: u8 = 4;
+pub const NO_DRIVERS: u8 = 8;
 /// The longest network: a name and a password.
 pub const NETWORK_MAX: usize = 255;
 
@@ -304,7 +307,7 @@ pub struct Order {
     pub zone: String,
     /// The Wi-Fi network for the installed Toren, as a request to join it (`user/wifi-protocol.rs`). Empty: none.
     pub network: Zeroizing<Vec<u8>>,
-    /// To fetch when the installed Toren has a network: [`GAMES`] and [`BROWSER`].
+    /// To fetch when the installed Toren has a network: [`GAMES`], [`BROWSER`], and [`DRIVERS`] or [`NO_DRIVERS`].
     pub programs: u8,
     /// The installed Toren looks for a newer version by itself (ADR-0058 section 8).
     pub updates: bool,
