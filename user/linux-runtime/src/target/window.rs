@@ -208,8 +208,6 @@ pub struct News {
     pub mouse: Vec<([i32; 2], PointerEvent)>,
     /// Scancodes, and whether the key is down. 0 for a new start without any.
     pub keys: Vec<(u16, bool)>,
-    /// The picture was shown, and there is room for the next.
-    pub shown: bool,
     /// The user wants to close the window.
     pub close: bool,
     /// The user has closed it without asking the program.
@@ -615,7 +613,7 @@ impl ToplevelWindow {
                         _ => Picked::Failed,
                     });
                 }
-                Some(CompositorEvent::DrawNext) => (self.room, news.shown) = (true, true),
+                Some(CompositorEvent::DrawNext) => self.room = true,
                 Some(CompositorEvent::CloseRequested { serial }) => {
                     // The program decides, and may ask the user first. A second try offers to end it.
                     let decision = CloseDecision::Pending;
