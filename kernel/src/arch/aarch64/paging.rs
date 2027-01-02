@@ -632,14 +632,20 @@ pub fn stats() -> (u64, u64) {
     (TABLES.load(Ordering::Relaxed), HUGE_PAGES.load(Ordering::Relaxed))
 }
 
-/// Make the top-level entries for the heap, the stacks and the direct map of RAM. After this the
+/// Devices mapped by `map_phys` may be below this. QEMU's `virt` has them up to 1 TiB, a Raspberry Pi 5 below 128 GiB.
+pub fn device_limit() -> u64 {
+    1 << 40
+}
+
+/// Make the top-level entries for the heap, the stacks and the direct map of RAM and devices. After this the
 /// kernel half gets no new ones (`KernelSlotMissing`). No process holds a copy of them, as on
 /// x86_64, so this only catches a mapping that is far from where it should be.
 pub fn freeze_kernel_half() {
     use crate::mm::{SLOT_HEAP, SLOT_STACKS, slot_base};
     let _g = LOCK.lock();
     let root = ROOT.load(Ordering::Relaxed);
-    let (first, last) = (mm::hhdm_offset(), mm::hhdm_offset() + frame::max_phys() - 1);
+    let end = (mm::hhdm_offset() + frame::max_phys().max(device_limit())).min(slot_base(SLOT_HEAP));
+    let (first, last) = (mm::hhdm_offset(), end - 1);
     let direct = (index(first, 3)..=index(last, 3)).map(|slot| slot_base(slot as u64));
     for virt in [slot_base(SLOT_HEAP), slot_base(SLOT_STACKS)].into_iter().chain(direct) {
         if let Err(e) = next(&entries(root)[index(virt, 3)], Account::Kernel) {
