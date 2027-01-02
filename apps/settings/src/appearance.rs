@@ -109,6 +109,9 @@ enum Picking {
     Import,
 }
 
+/// Network, Security and Updates. `None` without the log worker.
+pub type SystemPages<G> = (Option<Network<G>>, Option<Security<G>>, Option<Updates<G>>);
+
 /// `look` reads the theme settings in use, all from one revision.
 pub struct Page<L, W, G> {
     look: L,
@@ -156,8 +159,7 @@ where
         display: Option<Display<W>>,
         time: Option<Time<G>>,
         locale: Option<Locale<G>>,
-        (network, security): (Option<Network<G>>, Option<Security<G>>),
-        updates: Option<Updates<G>>,
+        (network, security, updates): SystemPages<G>,
         logs: Option<G>,
     ) -> Self {
         let mut page = Self {

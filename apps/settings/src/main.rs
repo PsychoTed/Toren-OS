@@ -198,8 +198,7 @@ mod target {
             display,
             time,
             locale,
-            (network, security),
-            updates,
+            (network, security, updates),
             logs,
         );
         toren_app::run(start, "settings", page, &crate::TRANSLATIONS)

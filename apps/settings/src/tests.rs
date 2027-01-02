@@ -179,7 +179,7 @@ fn open_page<L: Fn() -> Option<Values>>(
     let now = Arc::new(Mutex::new(("en", Layout::Us)));
     let locale = logs.clone().map(|calls| locale(calls, now));
     Ui::new(
-        Page::new(look, worker, None, time, locale, (None, None), None, logs),
+        Page::new(look, worker, None, time, locale, (None, None, None), logs),
         environment,
         size,
     )
@@ -961,8 +961,7 @@ impl LocalePage {
             None,
             Some(time),
             Some(locale),
-            (None, None),
-            None,
+            (None, None, None),
             Some(other),
         );
         let mut ui = Ui::new(page, environment, THEMES).unwrap();
@@ -1109,8 +1108,7 @@ impl DisplayPage {
             Some(display),
             Some(time),
             Some(locale),
-            (Some(network), None),
-            None,
+            (Some(network), None, None),
             Some(logs),
         );
         let mut ui = Ui::new(page, environment, THEMES).unwrap();
@@ -1258,10 +1256,10 @@ impl ProtectionPage {
         let logs = Some(LogCalls::default());
         let look: ReadLook = || Some(look());
         let pages = match facts {
-            None => (Some(Network::new(wishes)), None),
-            Some(_) => (None, Some(Security::new(wishes))),
+            None => (Some(Network::new(wishes)), None, None),
+            Some(_) => (None, Some(Security::new(wishes)), None),
         };
-        let page = Page::new(look, None, None, None, None, pages, None, logs);
+        let page = Page::new(look, None, None, None, None, pages, logs);
         let mut ui = Ui::new(page, environment, THEMES).unwrap();
         go(&mut ui, 1);
         let time = std::time::Duration::ZERO;
@@ -1857,16 +1855,15 @@ fn the_protection_pages_fit_in_every_language() {
     }
 }
 
-/// The page Updates, just opened: what it asks for, and what the settings service says.
-fn updates_page(
-    language: &'static str,
-    has_key: bool,
-    saved: Option<bool>,
-) -> (
+/// The page Updates, what it asks for, and what the settings service says.
+type UpdatesPage = (
     Ui<Page<ReadLook, Calls, LogCalls>>,
     LogCalls,
     Arc<Mutex<Option<bool>>>,
-) {
+);
+
+/// The page Updates, just opened.
+fn updates_page(language: &'static str, has_key: bool, saved: Option<bool>) -> UpdatesPage {
     let environment = Environment {
         language,
         translations: &crate::TRANSLATIONS,
@@ -1885,8 +1882,7 @@ fn updates_page(
         None,
         None,
         None,
-        (None, None),
-        Some(updates),
+        (None, None, Some(updates)),
         logs,
     );
     let mut ui = Ui::new(page, environment, THEMES).unwrap();
