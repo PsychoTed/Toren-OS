@@ -52,6 +52,12 @@ def main():
     def wait_icons(*names):
         toren.wait(lambda _: icons() == list(names))
 
+    def has_folder(_):
+        seen = len(toren.transcript)
+        toren.shell("ls /user")
+        toren.wait_serial(b"dir(s)", 30, after=seen)
+        return b" Desktop/" in toren.transcript[seen:]
+
     def at(name, button="left", clicks=1):
         # Long enough after the last click that they are not two of one.
         time.sleep(1)
@@ -83,6 +89,8 @@ def main():
         with Toren(iso, disk=disk) as toren:
             start()
             wait_icons()
+            # No icons yet can also mean that Files has not made its folder: then there is nowhere to write to.
+            toren.wait(has_folder, 60)
             toren.shell("write /user/Desktop/hello.txt hello")
             wait_icons("hello.txt")
             picture("first")
