@@ -63,7 +63,7 @@ pub(super) fn set(value: &str) -> u8 {
         "usb_keyboard_shell" => USB_KEYBOARD_SHELL,
         "tfs" => TFS,
         "driver_vm_lend" | "driver_vm_lend_sound" => DRIVER_VM_LEND,
-        "driver_vm_refused" | "driver_vm_refused_sound" => DRIVER_VM_REFUSED,
+        "driver_vm_refused" | "driver_vm_refused_list" | "driver_vm_refused_sound" => DRIVER_VM_REFUSED,
         "driver_vm_cards" => DRIVER_VM_CARDS,
         "tfs_disk" => TFS_DISK,
         "swap" => SWAP,

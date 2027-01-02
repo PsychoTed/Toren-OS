@@ -245,6 +245,8 @@ driver-vm-pci-link-iommu-intel bios max,+svm,+npt 2 driver_vm_pci release
 driver-vm-lend-link-iommu-intel bios max,+svm,+npt 2 driver_vm_lend cases
 driver-vm-lend-reset-iommu-intel bios max,+svm,+npt 2 driver_vm_lend cases
 driver-vm-refused-no-iommu bios max,+svm,+npt 2 driver_vm_refused cases
+driver-vm-refused-list-no-iommu bios max,+svm,+npt 2 driver_vm_refused_list cases
+driver-vm-refused-unknown-no-iommu bios max,+svm,+npt 2 driver_vm_refused cases
 driver-vm-lend-beside-iommu-intel bios max,+svm,+npt 2 driver_vm_lend cases
 driver-vm-lend-iommu-intel-dma bios max,+svm,+npt 2 driver_vm_lend cases
 driver-vm-pci-no-iommu bios max,+svm,+npt 2 driver_vm_pci release
@@ -384,6 +386,8 @@ make_iso() {
         rm -f "$dir/boot/user/driver-vm-firmware"
         [ -z "${DRIVER_VM_FIRMWARE:-}" ] || cp "$DRIVER_VM_FIRMWARE" "$dir/boot/user/driver-vm-firmware" || exit 2
     fi
+    # A list that cannot be read: without it this card would be lent.
+    [ "$value" = driver_vm_refused_list ] && printf '\377\n' > "$dir/boot/user/driver-list"
     # An image has the guest for sound too, and a test kernel lends sound when it is there: that has cases of its own.
     [[ "$kernel" = cases && "$value" = driver_vm* && "$value" != driver_vm*_sound ]] && rm -f "$dir/boot/user"/driver-vm-sound-*
     # The installer with a system for large slots only.
@@ -813,11 +817,13 @@ run_case_once() {
         # (QEMU's e1000e has no reset of its own either, but its MSI fails Linux's test on plain QEMU too.)
         local card=igb
         [[ "$name" = *-@(link|reset)-* ]] && card+=,x-pcie-flr-init=off
+        # No guest has a driver for this one.
+        [[ "$name" = *-unknown-* ]] && card=e1000
         local web="guestfwd=tcp:10.0.2.100" answer="cmd:python3 -I tests/http_answer.py" bus=wired
         # QEMU 8.2's AMD unit looks for a device behind a port under the wrong number (docs/adr/0062).
         [[ "$name" = *-iommu-amd ]] && bus=pcie.0,addr=0x10
         # No port above it that could reset it.
-        [[ "$name" = *-reset-* ]] && bus=pcie.0,addr=0x10
+        [[ "$name" = *-@(reset|unknown)-* ]] && bus=pcie.0,addr=0x10
         devices=(-device pcie-root-port,id=wired,chassis=1
             -netdev "user,id=net0,restrict=on,$web:80-$answer,$web:443-$answer p256,$web:444-$answer rsa"
             -device "$card,netdev=net0,bus=$bus,multifunction=on")
@@ -1504,12 +1510,17 @@ sys.exit(0 if ok else 1)
     fi
     if [[ "$name" = driver-vm-refused-* && "$verdict" = OK ]]; then
         local why='Some((NoIommu, None))'
+        # No card was a candidate.
+        [[ "$name" = driver-vm-refused-@(list|unknown)-no-iommu ]] && why=None
         [ "$name" = driver-vm-refused-iommu-intel-dma ] && why='Some((InterruptsUnchecked, None))'
         [ "$name" = driver-vm-refused-iommu-intel ] && why='Some((Neighbour, Some((0, 1, 0, 1))))'
         if ! grep -aqF "TEST: driver_vm_refused none=true why=$why" "$OUT/$name.log" ||
             { [ "$name" = driver-vm-refused-iommu-intel ] &&
                 ! grep -aqF 'TEST: driver_vm_refused other_way=true back=true usb=true' "$OUT/$name.log"; }; then
             verdict="FAIL (the network card was not refused, or for another reason)"
+        fi
+        if [ "$name" = driver-vm-refused-list-no-iommu ] && ! grep -aqF 'PCI: driver-list is missing or damaged, so no virtual machine gets a card' "$OUT/$name.log"; then
+            verdict="FAIL (the log does not say that the list is damaged)"
         fi
     fi
     if [[ "$name" = attack-* && "$verdict" = OK ]]; then

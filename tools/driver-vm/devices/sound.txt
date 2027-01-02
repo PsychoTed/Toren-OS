@@ -1,4 +1,5 @@
 # The PCI devices of the sound guest. Made by tools/driver-vm/device-list.py, not by hand.
+guest sound
 driver snd_hda_intel
 1022:*@040300
 1022:1457

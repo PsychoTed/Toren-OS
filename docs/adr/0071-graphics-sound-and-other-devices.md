@@ -76,7 +76,8 @@ Owner's direction (2026-12-27): use Linux's drivers, and let them be loaded onli
   be fetched, or there is none.
 - **A list gives no rights.** What kind of device may be lent at all, and how it is reset and shielded, is still decided by the kernel (section 1, ADR-0067). A
   device of a kind that was never decided stays unused, whatever a list says.
-- Built so far: the lists. The kernel's own lists of makers and products go when it reads these.
+- Built so far: the lists, and the kernel lends by them instead of by lists of its own. It keeps the limits that are about safety: the kinds, the sound controllers that it can
+  stop, and the NVIDIA cards whose real configuration it knows where to hide.
 
 ### 4. The screen stays with Toren
 
