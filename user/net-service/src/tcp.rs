@@ -20,6 +20,12 @@ pub const SOCKETS: usize = 256;
 pub const PER_OWNER: usize = 192;
 /// What arrives in one round trip at most: 128 KiB in 20 ms are 50 Mbit/s.
 const RECEIVE_BYTES: usize = 128 * 1024;
+/// For the first ones of a program: a single download from far away is bounded by it. 512 KiB in 40 ms are 100 Mbit/s, the
+/// other 26 (DOS-384). smoltcp cannot give a connection more later.
+const LARGE_RECEIVE_BYTES: usize = 512 * 1024;
+/// So many connections have that at the same time, and so many of one program.
+const LARGE: usize = 8;
+const LARGE_OF_ONE: usize = 4;
 const SEND_BYTES: usize = 32 * 1024;
 const CONNECT_NS: u64 = 30_000_000_000;
 /// How long the other side may leave sent data unanswered.
@@ -65,6 +71,8 @@ struct Connection {
     /// `Listening`: the port, and how many may wait. `Held`: the other side's port.
     port: u16,
     backlog: usize,
+    /// It has [`LARGE_RECEIVE_BYTES`].
+    is_large: bool,
     /// Came in through that one, and is not accepted yet.
     listener: Option<usize>,
     /// The other side began, also once it is accepted.
@@ -109,7 +117,13 @@ impl Connections {
 
     pub fn open(&mut self, sockets: &mut SocketSet<'_>, owner: u64) -> Result<usize, u32> {
         let id = free_place(&mut self.0, SOCKETS).ok_or(ERR_BUSY)?;
-        self.0[id] = Some(Connection::new(sockets, owner)?);
+        let large = |owner: Option<u64>| {
+            let all = self.0.iter().flatten().filter(|c| c.is_large);
+            all.filter(|c| owner.is_none_or(|owner| c.owner == owner))
+                .count()
+        };
+        let may_be_large = large(None) < LARGE && large(Some(owner)) < LARGE_OF_ONE;
+        self.0[id] = Some(Connection::new(sockets, owner, may_be_large)?);
         Ok(id)
     }
 
@@ -533,6 +547,7 @@ impl Connections {
         let mut socket = Socket::new(none(), none());
         socket.set_nagle_enabled(old);
         connection.socket = sockets.add(socket);
+        connection.is_large = false;
         connection.phase = Phase::Listening;
         connection.port = port;
         connection.backlog = backlog.clamp(1, BACKLOG_MAX).into();
@@ -584,7 +599,7 @@ impl Connections {
             return None;
         }
         let place = free_place(&mut self.0, SOCKETS)?;
-        let mut connection = Connection::new(sockets, owner).ok()?;
+        let mut connection = Connection::new(sockets, owner, false).ok()?;
         let socket = sockets.get_mut::<Socket<'_>>(connection.socket);
         socket.set_nagle_enabled(nagle);
         // Does not fail: the socket is new, and the port is not 0.
@@ -636,9 +651,12 @@ impl Connections {
 }
 
 impl Connection {
-    fn new(sockets: &mut SocketSet<'_>, owner: u64) -> Result<Self, u32> {
-        let buffers = buffer(RECEIVE_BYTES).zip(buffer(SEND_BYTES));
-        let (receive, send) = buffers.ok_or(ERR_BUSY)?;
+    /// `may_be_large`: with [`LARGE_RECEIVE_BYTES`], if there is memory.
+    fn new(sockets: &mut SocketSet<'_>, owner: u64, may_be_large: bool) -> Result<Self, u32> {
+        let send = buffer(SEND_BYTES).ok_or(ERR_BUSY)?;
+        let large = may_be_large.then(|| buffer(LARGE_RECEIVE_BYTES)).flatten();
+        let is_large = large.is_some();
+        let receive = large.or_else(|| buffer(RECEIVE_BYTES)).ok_or(ERR_BUSY)?;
         let mut socket = Socket::new(receive, send);
         socket.set_congestion_control(CongestionControl::Reno);
         Ok(Self {
@@ -652,6 +670,7 @@ impl Connection {
             changes: [0; 2],
             port: 0,
             backlog: 0,
+            is_large,
             listener: None,
             incoming: false,
             since: 0,

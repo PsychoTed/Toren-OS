@@ -514,6 +514,55 @@ fn one_program_cannot_take_all_connections() {
     assert_eq!(w.open(0x301), Ok(first[0]));
 }
 
+impl World {
+    /// How much the other machine gets to send when the program does not read.
+    fn fills(&mut self, id: Socket, far: SocketHandle) -> u32 {
+        let mut before = None;
+        while before != Some(self.state(id).waiting) {
+            before = Some(self.state(id).waiting);
+            for _ in 0..50 {
+                let _ = self.far(far).send_slice(&[7; 64 * 1024]);
+                self.step();
+            }
+        }
+        self.state(id).waiting
+    }
+}
+
+#[test]
+fn the_first_connections_of_a_program_have_more_room() {
+    const LARGE: u32 = 512 * 1024;
+    const ORDINARY: u32 = 128 * 1024;
+    let mut w = World::new();
+    let pairs: Vec<_> = (0..5).map(|_| w.pair()).collect();
+    let sizes: Vec<_> = pairs.iter().map(|&(id, far)| w.fills(id, far)).collect();
+    assert_eq!(sizes, [LARGE, LARGE, LARGE, LARGE, ORDINARY]);
+    // The place is free again when one of them is gone.
+    w.stack.release(pairs[0].0, w.now);
+    w.run(100 * MS);
+    let (id, far) = w.pair();
+    assert_eq!(w.fills(id, far), LARGE);
+    // Eight in all: four are left for others.
+    let mut others = Vec::new();
+    for other in 1..=5 {
+        let far = w.listen();
+        let id = w.connect(APP | other << 16);
+        w.run(100 * MS);
+        others.push(w.fills(id, far));
+    }
+    assert_eq!(others, [LARGE, LARGE, LARGE, LARGE, ORDINARY]);
+}
+
+#[test]
+fn a_caller_gets_ordinary_room() {
+    let mut w = World::new();
+    let id = w.serve(rights::LISTEN | 0x100, 4);
+    let far = w.call(50_000);
+    w.run(100 * MS);
+    let accepted = w.accept(id).unwrap();
+    assert_eq!(w.fills(accepted, far), 128 * 1024);
+}
+
 #[test]
 fn only_what_the_owner_does_not_know_is_news() {
     let mut w = World::new();
