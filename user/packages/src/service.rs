@@ -495,7 +495,7 @@ fn packages_at<'a>(keys: &'a Keys, language: &'a str, now: u64) -> Result<Servic
     let handle = |raw: &AtomicU32| Handle::from_raw(raw.load(Ordering::Acquire)).map(Endpoint);
     Ok(Packages {
         server: Flathub::new(handle(&NET).ok())?,
-        disk: files::open(handle(&FILES).map_err(|_| Error::Disk(0))?)?,
+        disk: files::open(handle(&FILES).map_err(|_| Error::Disk(0))?, &[b"/apps"])?,
         keys,
         now,
         spare: SPARE,

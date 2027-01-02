@@ -71,6 +71,17 @@ pub fn icon<M>(section: Section) -> Canvas<M> {
                 LINE,
                 INK,
             ),
+        // A chip with its legs.
+        Section::Drivers => c
+            .stroke_rect(6.5, 6.5, 11.0, 11.0, LINE, INK)
+            .line(10.0, 3.0, 10.0, 6.5, LINE, INK)
+            .line(14.0, 3.0, 14.0, 6.5, LINE, INK)
+            .line(10.0, 17.5, 10.0, 21.0, LINE, INK)
+            .line(14.0, 17.5, 14.0, 21.0, LINE, INK)
+            .line(3.0, 10.0, 6.5, 10.0, LINE, INK)
+            .line(3.0, 14.0, 6.5, 14.0, LINE, INK)
+            .line(17.5, 10.0, 21.0, 10.0, LINE, INK)
+            .line(17.5, 14.0, 21.0, 14.0, LINE, INK),
         // Two switches, one on and one off.
         Section::Permissions => c
             .stroke_rect(3.0, 4.5, 18.0, 6.0, LINE, INK)

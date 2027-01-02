@@ -3,10 +3,12 @@
 //! take seconds and a save of the logs minutes, and the window must go on drawing meanwhile.
 
 use crate::appearance::{Answer, Job, Worker};
+use crate::drivers::{Asks, Told};
 use alloc::boxed::Box;
 use core::ptr::null_mut;
 use core::sync::atomic::{AtomicPtr, Ordering};
-use libtoren::{Deadline, Endpoint, Error, Handle, Notification, clock_get};
+use libtoren::{Deadline, Endpoint, Error, Handle, Message, Notification, clock_get};
+use toren_gui_proto::drivers::{MAX_ENCODED, Request, State};
 use toren_settings::import::{Importer, LIMIT_NS, Outcome, Trial};
 use toren_settings::logs::{self, Logs};
 
@@ -21,9 +23,12 @@ const NETWORK_STACK: u64 = 0x231a_1000;
 const SECURITY_STACK: u64 = 0x231c_1000;
 // 0x231e_1000 is the page Drivers'.
 const UPDATES_STACK: u64 = 0x2320_1000;
+const DRIVERS_STACK: u64 = 0x231e_1000;
 const STACK_BYTES: u64 = 32 * 1024;
 /// Another program's request may be running first.
 const WAIT_NS: u64 = 2 * LIMIT_NS;
+/// It may write the user's choice to a slow disk.
+const DRIVERS_NS: u64 = 30_000_000_000;
 
 /// The next job, or the last answer: a `Box`, taken with a swap.
 struct Slot<T>(AtomicPtr<T>);
@@ -109,6 +114,36 @@ pub fn updates(worker: Handle) -> Option<LogCalls> {
     unsafe { start(worker, UPDATES_STACK, settings_logs_entry, ask_log_worker) }
 }
 
+/// For the page about drivers. The service that fetches them answers at once.
+pub fn drivers(service: Handle) -> Option<Asks> {
+    // SAFETY: as above.
+    let calls: Calls<Request, Option<Told>> = unsafe {
+        start(
+            service,
+            DRIVERS_STACK,
+            settings_drivers_entry,
+            ask_driver_service,
+        )?
+    };
+    Some(Box::new(calls))
+}
+
+fn ask_driver_service(to: Endpoint, request: Request) -> Option<Told> {
+    let mut bytes = [0; MAX_ENCODED];
+    let len = request.encode(&mut bytes).ok()?;
+    let mut message = Message::new(&mut bytes).ok()?;
+    message.set_len(len).ok()?;
+    let deadline = Deadline::At(clock_get().ok()?.saturating_add(DRIVERS_NS));
+    to.call(&mut message, deadline).ok()?;
+    match request {
+        Request::State => {
+            let state = State::decode(message.bytes()).ok()?;
+            Some(Told::State(State { name: "", ..state }))
+        }
+        _ => request.decode_yes(message.bytes()).ok().map(Told::Yes),
+    }
+}
+
 fn ask_log_worker(to: Endpoint, request: logs::Request) -> Option<logs::Answer> {
     Logs(to).ask(request).ok()
 }
@@ -190,10 +225,12 @@ fn ask_importer(to: Endpoint, job: Job) -> Answer {
 
 libtoren::thread_entry!("settings_themes_entry", themes_main);
 libtoren::thread_entry!("settings_logs_entry", logs_main);
+libtoren::thread_entry!("settings_drivers_entry", drivers_main);
 
 unsafe extern "C" {
     fn settings_themes_entry();
     fn settings_logs_entry();
+    fn settings_drivers_entry();
 }
 
 extern "C" fn themes_main(shared: u64) -> ! {
@@ -204,6 +241,11 @@ extern "C" fn themes_main(shared: u64) -> ! {
 extern "C" fn logs_main(shared: u64) -> ! {
     // SAFETY: `logs`, `time`, `locale`, `network` or `security` started this thread with a `Shared` of these types.
     serve(unsafe { &*(shared as *const Shared<logs::Request, Option<logs::Answer>>) })
+}
+
+extern "C" fn drivers_main(shared: u64) -> ! {
+    // SAFETY: `drivers` started this thread with a `Shared` of these types.
+    serve(unsafe { &*(shared as *const Shared<Request, Option<Told>>) })
 }
 
 fn serve<J, A>(shared: &Shared<J, A>) -> ! {

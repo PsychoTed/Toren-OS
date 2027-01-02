@@ -61,6 +61,30 @@ impl<F: Files> Folder<F> {
     fn change(&mut self, op: u32, parts: &[&[u8]]) -> Result<()> {
         self.ask(op, parts, |_| Ok(()))
     }
+
+    /// Hands out what is in a file as it comes, until the end or the first error of `give`.
+    pub fn read_pieces(
+        &mut self,
+        file: Node,
+        give: &mut dyn FnMut(&[u8]) -> Result<()>,
+    ) -> Result<()> {
+        let (mut at, len) = (0u64, PIECE as u32);
+        loop {
+            let parts = [
+                &file.to_le_bytes()[..],
+                &at.to_le_bytes(),
+                &len.to_le_bytes(),
+            ];
+            let count = self.ask(TREE_READ, &parts, |bytes| {
+                give(bytes)?;
+                Ok(bytes.len())
+            })?;
+            if count == 0 {
+                return Ok(());
+            }
+            at = at.saturating_add(count as u64);
+        }
+    }
 }
 
 /// Writes a request's payload where [`Files::ask`] expects it, and returns its end.
@@ -174,25 +198,15 @@ impl<F: Files> Disk for Folder<F> {
 
     fn read(&mut self, file: Node, most: usize) -> Result<Vec<u8>> {
         let mut all = Vec::new();
-        loop {
-            let (at, len) = (all.len() as u64, PIECE as u32);
-            let parts = [
-                &file.to_le_bytes()[..],
-                &at.to_le_bytes(),
-                &len.to_le_bytes(),
-            ];
-            let count = self.ask(TREE_READ, &parts, |bytes| {
-                all.try_reserve(bytes.len()).map_err(|_| Error::NoMemory)?;
-                all.extend_from_slice(bytes);
-                Ok(bytes.len())
-            })?;
-            if count == 0 {
-                return Ok(all);
-            }
+        self.read_pieces(file, &mut |piece| {
+            all.try_reserve(piece.len()).map_err(|_| Error::NoMemory)?;
+            all.extend_from_slice(piece);
             if all.len() > most {
                 return Err(Error::Disk(ERR_TOO_LARGE));
             }
-        }
+            Ok(())
+        })?;
+        Ok(all)
     }
 
     fn make_program(&mut self, file: Node) -> Result<()> {

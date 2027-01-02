@@ -1,0 +1,1 @@
+The session launcher has grant bit 13 (`drivers`), and starts `driver-service`, which fetches driver packages (ADR-0071). `sys_info` kind 9: driver state 15, a package has the driver. No new system call.

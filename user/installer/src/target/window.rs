@@ -14,8 +14,8 @@ use crate::wifi;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use libtoren::{Deadline, Error, Message, Notification, PowerAction};
 use toren_setup::{
-    BROWSER, Card, Computer, Disk as Shown, GAMES, Order, Phase, Refusal, Request,
-    Secrets as NewSecrets, State,
+    BROWSER, Card, Computer, DRIVERS, Disk as Shown, GAMES, NO_DRIVERS, Order, Phase, Refusal,
+    Request, Secrets as NewSecrets, State,
 };
 use zeroize::Zeroizing;
 
@@ -246,7 +246,7 @@ fn begin(order: Order, code: &str) -> Result<Refusal, Refusal> {
             work: Work::Changes(alloc::boxed::Box::new(order)),
         });
     };
-    if order.programs & !(GAMES | BROWSER) != 0 {
+    if order.programs & !(GAMES | BROWSER | DRIVERS | NO_DRIVERS) != 0 {
         return Err(Refusal::Order);
     }
     let settings = Settings::new(&order.language, &order.keyboard);
@@ -480,6 +480,23 @@ pub fn save_choices(files: &mut Service<Pool>) {
             say!("installer: WARNING the Wi-Fi network was not saved\n");
             warn("the Wi-Fi network was not saved");
         }
+    }
+    let choice: &[u8] = match PROGRAMS.load(Ordering::Acquire) as u8 & (DRIVERS | NO_DRIVERS) {
+        0 => return,
+        NO_DRIVERS => b"0",
+        _ => b"1",
+    };
+    // `driver-service` reads it. Without the file the desktop tells the user before anything is fetched.
+    let folders = ["/system", "/system/drivers"];
+    if !save(
+        files,
+        Access::Drivers,
+        folders,
+        "/system/drivers/fetch",
+        &[choice],
+    ) {
+        say!("installer: WARNING whether drivers may be fetched was not saved\n");
+        warn("the choice about drivers was not saved. Settings has it, under Drivers");
     }
 }
 

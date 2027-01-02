@@ -4,6 +4,7 @@
 
 pub mod clip;
 pub mod control;
+pub mod drivers;
 pub mod installed;
 pub mod library;
 mod page;

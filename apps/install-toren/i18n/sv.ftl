@@ -55,6 +55,7 @@ device-has-driver = Toren har en drivrutin
 device-picture = Visar bilden, ingen 3D än
 device-needs-cable = En kabel visar om det fungerar
 device-not-now = Används inte under installationen
+device-to-fetch = Drivrutinen hämtas senare
 device-no-driver = Ingen drivrutin än
 disk = Disk
 disk-silent = Den svarar inte
@@ -141,6 +142,8 @@ program-games = Windows-spel
 program-games-hint = Proton, som många Windows-spel behöver. Ungefär 700 MB att hämta.
 program-browser = Webbläsare
 program-browser-hint = Firefox. Ungefär 300 MB att hämta.
+program-drivers = Drivrutiner för den här datorn
+program-drivers-hint = Från Torens egen sida på GitHub. Utan dem fungerar inte enheterna som väntar på en drivrutin.
 # On the same page, ticked from the start (ADR-0058).
 updates = Leta efter uppdateringar av sig själv
 updates-hint = Toren frågar GitHub en gång om dagen vilken version som är den senaste, och säger till när det finns en nyare. Inget installeras av sig självt. Du kan ändra det i Inställningar.

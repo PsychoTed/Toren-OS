@@ -4,6 +4,7 @@
 
 use crate::appearance::{Answer, Job, Page, Worker};
 use crate::display::Display;
+use crate::drivers::{Drivers, Told};
 use crate::export::{snapshot, theme_file};
 use crate::locale::Locale;
 use crate::network::Network;
@@ -15,6 +16,7 @@ use crate::updates::Updates;
 use std::sync::{Arc, Mutex};
 use toren_gui::Size;
 use toren_gui::app::*;
+use toren_gui_proto::drivers::{self as driver, Allowed, Kind, State, Work, why};
 use toren_settings::import::{Look, Outcome, Trial};
 use toren_settings::logs::{self, Trouble};
 use toren_settings::reader::Rejection;
@@ -179,7 +181,15 @@ fn open_page<L: Fn() -> Option<Values>>(
     let now = Arc::new(Mutex::new(("en", Layout::Us)));
     let locale = logs.clone().map(|calls| locale(calls, now));
     Ui::new(
-        Page::new(look, worker, None, time, locale, (None, None, None), logs),
+        Page::new(
+            look,
+            worker,
+            None,
+            time,
+            locale,
+            (None, None, None),
+            (logs, None),
+        ),
         environment,
         size,
     )
@@ -962,7 +972,7 @@ impl LocalePage {
             Some(time),
             Some(locale),
             (None, None, None),
-            Some(other),
+            (Some(other), None),
         );
         let mut ui = Ui::new(page, environment, THEMES).unwrap();
         ui.set_page("localisation");
@@ -1109,7 +1119,7 @@ impl DisplayPage {
             Some(time),
             Some(locale),
             (Some(network), None, None),
-            Some(logs),
+            (Some(logs), None),
         );
         let mut ui = Ui::new(page, environment, THEMES).unwrap();
         go(&mut ui, 1);
@@ -1259,7 +1269,7 @@ impl ProtectionPage {
             None => (Some(Network::new(wishes)), None, None),
             Some(_) => (None, Some(Security::new(wishes)), None),
         };
-        let page = Page::new(look, None, None, None, None, pages, logs);
+        let page = Page::new(look, None, None, None, None, pages, (logs, None));
         let mut ui = Ui::new(page, environment, THEMES).unwrap();
         go(&mut ui, 1);
         let time = std::time::Duration::ZERO;
@@ -1883,7 +1893,7 @@ fn updates_page(language: &'static str, has_key: bool, saved: Option<bool>) -> U
         None,
         None,
         (None, None, Some(updates)),
-        logs,
+        (logs, None),
     );
     let mut ui = Ui::new(page, environment, THEMES).unwrap();
     go(&mut ui, 1);
@@ -1955,5 +1965,195 @@ fn the_updates_page_fits_and_says_when_it_has_no_key_in_every_language() {
             labels.count()
         };
         assert_eq!(labels(false), labels(true) + 1, "{language}");
+    }
+}
+
+type DriverCalls = Calls<driver::Request, Option<Told>>;
+
+struct DriverPage {
+    ui: Ui<Page<ReadLook, Calls, LogCalls>>,
+    calls: DriverCalls,
+    now: std::time::Duration,
+}
+
+const FETCHES: State<'static> = State {
+    allowed: Allowed::Unasked,
+    kind: Kind::Graphics,
+    work: Work::Fetches,
+    trouble: 0,
+    done: 12_400_000,
+    of: 26_100_079,
+    name: "",
+};
+
+impl DriverPage {
+    fn new(language: &str) -> Self {
+        let environment = Environment {
+            language,
+            translations: &crate::TRANSLATIONS,
+            keyboard: Layout::Us,
+            palette: Palette::NIGHT,
+            fonts: Vec::new(),
+        };
+        let calls = DriverCalls::default();
+        let drivers = Some(Drivers::new(Box::new(calls.clone())));
+        let logs = Some(LogCalls::default());
+        let look: ReadLook = || Some(look());
+        let page = Page::new(
+            look,
+            None,
+            None,
+            None,
+            None,
+            (None, None, None),
+            (logs, drivers),
+        );
+        let mut ui = Ui::new(page, environment, THEMES).unwrap();
+        assert_eq!(
+            ui.next_timer(),
+            None,
+            "nothing is asked before the page is open"
+        );
+        go(&mut ui, 1);
+        let now = std::time::Duration::ZERO;
+        Self { ui, calls, now }
+    }
+
+    fn jobs(&self) -> Vec<driver::Request> {
+        std::mem::take(&mut self.calls.0.lock().unwrap().0)
+    }
+
+    /// Too short for the next question of the page itself.
+    fn answer(&mut self, answer: Option<Told>) -> String {
+        self.calls.0.lock().unwrap().1.push(answer);
+        self.ui.tick(self.now);
+        self.now += std::time::Duration::from_millis(150);
+        self.ui.tick(self.now);
+        assert!(self.calls.0.lock().unwrap().1.is_empty(), "not polled");
+        status(&self.ui)
+    }
+
+    fn says(&self, text: &str) -> bool {
+        self.ui.semantics().iter().any(|n| n.name.contains(text))
+    }
+
+    fn switch(&self) -> SemanticNode {
+        let mut nodes = self.ui.semantics().into_iter();
+        nodes.find(|n| n.checked.is_some()).unwrap()
+    }
+
+    fn press_switch(&mut self) {
+        let at = self.switch().bounds;
+        let (x, y) = ((at.x + at.width / 2) as i32, (at.y + at.height / 2) as i32);
+        self.ui.pointer(x, y, Pointer::Press(Button::Primary));
+        self.ui.pointer(x, y, Pointer::Release(Button::Primary));
+    }
+}
+
+#[test]
+fn the_drivers_page_turns_fetching_off_and_on() {
+    use driver::Request;
+    let mut page = DriverPage::new("en");
+    assert_eq!(page.jobs(), [Request::State]);
+    assert!(page.switch().disabled, "unknown");
+    assert_eq!(page.answer(Some(Told::State(FETCHES))), "");
+    assert!(page.says("Graphics card") && page.says("being fetched: 12 of 26 MB"));
+    // Nobody was asked, and it does.
+    assert_eq!(page.switch().checked, Some(true));
+    page.press_switch();
+    assert_eq!(page.jobs(), [Request::Fetch(false)]);
+    page.answer(Some(Told::Yes(true)));
+    assert_eq!(page.jobs(), [Request::State]);
+    let off = State {
+        allowed: Allowed::No,
+        work: Work::Off,
+        ..FETCHES
+    };
+    page.answer(Some(Told::State(off)));
+    assert_eq!(page.switch().checked, Some(false));
+    assert!(page.says("because you have turned that off"));
+
+    page.press_switch();
+    assert_eq!(page.jobs(), [Request::Fetch(true)]);
+    let status = page.answer(Some(Told::Yes(false)));
+    assert_eq!(status, "The choice could not be saved. Try again.");
+    assert_eq!(page.switch().checked, Some(false), "it shows what is");
+}
+
+#[test]
+fn a_press_on_the_drivers_page_is_never_lost() {
+    use driver::Request;
+    let mut page = DriverPage::new("en");
+    page.answer(Some(Told::State(FETCHES)));
+    page.jobs();
+    // The page asks by itself once a second.
+    page.now += std::time::Duration::from_secs(2);
+    page.ui.tick(page.now);
+    assert_eq!(page.jobs(), [Request::State]);
+    page.press_switch();
+    assert!(page.jobs().is_empty(), "one at a time");
+    page.answer(Some(Told::State(FETCHES)));
+    assert_eq!(page.jobs(), [Request::Fetch(false)]);
+}
+
+#[test]
+fn the_drivers_page_says_why_in_every_language_and_fits() {
+    let all = [
+        (Work::Waits, 0, false),
+        (Work::Waits, why::OFFLINE, true),
+        (Work::Waits, why::SERVER | 207, true),
+        (Work::Waits, why::DISK | 9, true),
+        (Work::Waits, why::CONTENT, true),
+        (Work::Waits, why::NO_SPACE | 91, true),
+        (Work::Waits, why::NO_MEMORY, true),
+        (Work::Off, 0, false),
+        (Work::Fetches, 0, false),
+        (Work::Starts, 0, false),
+        (Work::Runs, 0, false),
+        (Work::Failed, 0, true),
+        (Work::Failed, why::STOPPED, true),
+        (Work::Failed, why::DEVICE, true),
+    ];
+    for (language, again) in [
+        ("en", "Try again"),
+        ("sv", "Försök igen"),
+        ("de", "Wieder versuchen"),
+        ("fr", "Réessayer"),
+    ] {
+        let mut page = DriverPage::new(language);
+        let mut said = Vec::new();
+        for (work, trouble, can_try) in all {
+            let state = State {
+                work,
+                trouble,
+                ..FETCHES
+            };
+            page.answer(Some(Told::State(state)));
+            let nodes = page.ui.semantics();
+            for node in &nodes {
+                let b = node.bounds;
+                assert!(
+                    b.x + b.width <= THEMES.width as _ && b.y + b.height <= THEMES.height as _,
+                    "{language}: {node:?}"
+                );
+            }
+            // As on the page Logs.
+            let labels = nodes.iter().filter(|n| n.role == SemanticRole::Label);
+            for label in labels.clone() {
+                let lines = label.name.chars().count().div_ceil(59);
+                let height = label.bounds.height as usize;
+                assert!(lines * 22 <= height, "{language}: {}", label.name);
+            }
+            said.push(labels.map(|n| n.name.clone()).collect::<Vec<_>>());
+            let buttons = buttons(&page.ui);
+            let has = buttons.iter().any(|n| n.name == again);
+            assert_eq!(has, can_try, "{language} {work:?} {trouble:x}");
+            page.now += std::time::Duration::from_secs(2);
+            page.ui.tick(page.now);
+        }
+        let count = said.len();
+        said.sort();
+        said.dedup();
+        assert_eq!(said.len(), count, "{language}: each has words of its own");
     }
 }

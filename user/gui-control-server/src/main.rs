@@ -51,6 +51,8 @@ mod components;
 mod desk;
 #[cfg(any(target_os = "none", test))]
 mod dock;
+#[cfg(target_os = "none")]
+mod drivers_worker;
 #[cfg(any(target_os = "none", test))]
 mod placement;
 #[cfg(any(target_os = "none", test))]
@@ -193,9 +195,10 @@ const MOST_WINDOWS: usize = (libtoren::CAPABILITY_SLOTS_TRUSTED - 512) / 8;
 mod target {
     use super::compositor::{Client, Compositor, CopyResult, PixelTransport, ProgramKind, Wish};
     use super::connections::{
-        APP_ENDED, ConnectionStatus, INPUT_READY, INSTALLED_READY, LAUNCH_READY, POWERBOX_READY,
-        RESERVED, SessionError, THEME_READY, UNLOCK_READY, VOLUME_READY, WIFI_READY, WINDOWS_READY,
-        endpoint_bit, finish_disconnect, finish_reply, receive_error, serve_connections,
+        APP_ENDED, ConnectionStatus, DRIVERS_READY, INPUT_READY, INSTALLED_READY, LAUNCH_READY,
+        POWERBOX_READY, RESERVED, SessionError, THEME_READY, UNLOCK_READY, VOLUME_READY,
+        WIFI_READY, WINDOWS_READY, endpoint_bit, finish_disconnect, finish_reply, receive_error,
+        serve_connections,
     };
     use super::cursor::Shape;
     use super::desktop::Click;
@@ -431,12 +434,18 @@ mod target {
             .is_some()
             .then(|| start.capability("updates"))
             .flatten();
+        // What to tell the user about drivers that are fetched (docs/DRIVER_VM.md).
+        let drivers = pixels
+            .managed
+            .is_some()
+            .then(|| start.capability("drivers"))
+            .flatten();
         serve(
             connections,
             input,
             (launcher, installed),
             (power, files, layout),
-            [settings, wifi, sound, updates],
+            [settings, wifi, sound, updates, drivers],
             [powerbox, windows],
             &mut pixels,
         )
@@ -705,7 +714,7 @@ mod target {
         input: Option<Handle>,
         (launcher, installed): (Option<Endpoint>, Option<Handle>),
         (power, files, layout): (Option<Handle>, Option<UnlockWays>, Layout),
-        [settings, wifi, sound, updates]: [Option<Handle>; 4],
+        [settings, wifi, sound, updates, drivers]: [Option<Handle>; 5],
         [powerbox, windows]: [Option<OwnedHandle>; 2],
         pixels: &mut NativePixels<'_>,
     ) -> Result<(), SessionError> {
@@ -779,6 +788,11 @@ mod target {
             && super::update_note::start(service, notification).is_err()
         {
             let _ = debug_write("gui-control-server: no word about updates (worker)\n");
+        }
+        if let Some(service) = drivers
+            && super::drivers_worker::start(service, notification).is_err()
+        {
+            let _ = debug_write("gui-control-server: no news about drivers (worker)\n");
         }
         if wifi.is_none()
             && let Some(managed) = pixels.managed.as_deref_mut()
@@ -2517,6 +2531,10 @@ mod target {
                     let _ = debug_write("gui-desktop: the user's system files are left out\n");
                     let paint = !trusted.get();
                     pixels.show_notice(SKIPPED, "", SKIPPED_NS, paint)?;
+                }
+                if bits & DRIVERS_READY != 0 {
+                    let _ = debug_write("gui-desktop: says that a driver is fetched\n");
+                    pixels.show_notice(FETCHES, "", SKIPPED_NS, !trusted.get())?;
                 }
                 // The releases sent as the view opened end with the Super of
                 // Super+Esc, a bare tap to the Apps menu.
@@ -4309,7 +4327,9 @@ mod target {
 
     /// The notice that the user's own system files are left out (ADR-0064 section 5).
     const SKIPPED: &str = "system-files-skipped";
-    /// Longer than the notice of an app: it comes while the desktop starts.
+    /// A driver is about to be fetched, and nobody was asked (`drivers_worker`).
+    const FETCHES: &str = "driver-fetched";
+    /// Longer than the notice of an app: these come while the desktop starts.
     const SKIPPED_NS: u64 = 20_000_000_000;
 
     /// A notice, as "stopped unexpectedly" (DOS-202): top centre, below the
@@ -6369,6 +6389,8 @@ mod target {
             let width = managed.desktop.output().width;
             let top = super::placement::TOP_ROW;
             let until = clock_get()?.saturating_add(ns);
+            #[cfg(feature = "test-menu-trace")]
+            super::input::trace_line(format_args!("gui-notice: {message}"));
             let template = super::i18n::text(message);
             let old = managed
                 .notice

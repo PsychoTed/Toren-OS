@@ -317,6 +317,7 @@ libraries do the work, and other programs can use them: `toren-net` speaks `net-
 `toren-web` opens a connection to a web server, with `toren-tls` ([ADR-0059](../docs/adr/0059-tls-for-programs.md)) for `https`, and gets one whole answer with `get`, or many large files over one connection with `Server`.
 `toren-flatpak` reads Flatpak repositories such as Flathub, and checks the signature and every checksum ([ADR-0065](../docs/adr/0065-an-app-library-with-flathub.md)). It does not fetch or write anything itself.
 `toren-packages` installs, updates and removes apps with it, given a server and a disk, and `packages` is the program behind the shell command `apps`: it has the internet and the folder `/apps`, and nothing else.
+`driver-service` fetches the driver packages that this computer's devices need and hands them to the kernel ([DRIVER_VM.md](../docs/DRIVER_VM.md), "Driver packages"): it has the internet and the folder `/system/drivers`, and nothing else. Its feature `test-service` is for `make test-driver-package`.
 `toren-weather` is the weather in a town, for `apps/weather` and later for the desktop's panel, with a file for each weather service and
 the list of towns (`src/towns.txt`, made by `tools/towns.py`). The feature
 `test-authority` is only for the QEMU case `usb-net` (`make test-fetch`), and `test-repository` of `packages` and `shell` too (`make test-packages`): they install a small app from the repository in `toren-flatpak/tests`.

@@ -1165,6 +1165,9 @@ the controller without an IOMMU. `driver-vm-package-sound-iommu-intel` starts th
 memory, two starts at once, a caller that writes to the files meanwhile and one that is ended in the middle must be refused without losing a page, and the guest must come back three times and then count as failed.
 In `driver-vm-attack-sound-iommu-intel` the attacking guest has it instead.
 `make test-sound-panel` sets the volume on the desktop with the same guest (`tests/sound_panel.py`): slider, switch and keys, and what a terminal sets.
+`make test-driver-package` goes all the way with the same guest as a package that a server has (`tests/driver_package.py`): the desktop says that it fetches a driver, and it runs; the next start takes
+it from the disk; turned off in Settings nothing is fetched; a wrong file, on the disk or from the server, is not used; what stopped the computer is not started by itself; and who unticks the
+installer's box gets nothing. QEMU has no NVIDIA card, so only the kernel with `test-cases` takes a package for sound.
 
 The case `driver-vm-usb` runs the same script: there the adapter must reach Toren through Linux in the driver VM, on AMD
 virtualization that QEMU emulates. In `driver-vm-restart`, and in `driver-vm-restart-hub` with the adapter behind a hub, the kernel kills `vm-host` four times (`tests/driver_vm_restart.py`): three times Toren

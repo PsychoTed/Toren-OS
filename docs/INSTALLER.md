@@ -624,8 +624,10 @@ sections above describe. Both use the same installer, `user/installer`, with the
 * **A network card that the computer cannot shield fully** ([ADR-0067](adr/0067-lending-a-network-card-to-the-driver-vm.md)) is not used while installing, whatever is chosen: there is no saved answer yet, and the
   disks of the computer are in reach. The page says so. Whether the installed Toren may use it is asked on the last page.
 * **Devices:** graphics, sound, network, disks and USB controllers, with what the kernel says about their drivers in this start (`sys_info`, kind 9, the only kind that the window can ask for).
-  It tells before the installation that, for example, a RAID controller or a Wi-Fi card has no driver. Toren's drivers come with Toren: there is nothing to download yet. Driver packages that are
-  fetched for the computer's devices are decided ([ADR-0071](adr/0071-graphics-sound-and-other-devices.md), section 3) and not built. What is on USB, as Bluetooth and cameras, is not listed.
+  It tells before the installation that, for example, a RAID controller or a Wi-Fi card has no driver. One whose driver is too large to come with Toren says "Its driver is fetched later"
+  ([ADR-0071](adr/0071-graphics-sound-and-other-devices.md), section 3). What is on USB, as Bluetooth and cameras, is not listed.
+* **Drivers:** only if a device needs one that is fetched, the page with the programs has a box for that, which is ticked. The answer goes to `/system/drivers/fetch` on the new disk, where the installed Toren's
+  service for drivers reads it ([DRIVER_VM.md](DRIVER_VM.md), "Driver packages"). It can be changed in Settings. Nothing is fetched during the installation.
 * **Programs:** Proton for Windows games, and Firefox. They are not fetched during the installation, which would take many minutes longer and need a network. The installer
   notes them as files in `/apps/.wanted` on the new disk, with the chosen language in them, and the package service of the installed Toren fetches them when it reaches the server
   ([ADR-0065](adr/0065-an-app-library-with-flathub.md)): the first attempt 15 seconds after the desktop has started, every 15 seconds until there is a network, and with longer pauses, at most 10 minutes, if the server
@@ -636,7 +638,7 @@ sections above describe. Both use the same installer, `user/installer`, with the
   The installer writes it as `updates.check` with the other settings. An installation by commands does not ask, and leaves it off; Settings has the switch.
 * **A USB disk and the stick itself:** "Install Toren OS on a USB disk" and "Set up Toren OS on this stick" open the same window, with one disk to choose and no driver for
   the disks inside the computer (the two sections below). The same entries with "(text)" have the commands. On the stick only the whole of it can be chosen, and the window says that the installer on it is erased.
-* Left to do: an account with a name; driver packages; updating is still text.
+* Left to do: an account with a name; updating is still text.
 
 **A power cut** between two changes of the plan leaves the ones that were done. Toren's own place is taken last, as before, and what was cut off then can be finished
 in the window as well.

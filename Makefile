@@ -65,7 +65,7 @@ AAVMF      ?= /usr/share/qemu-efi-aarch64/QEMU_EFI.fd
 # flags for static PIE are given here: the kernel loads each program at a random
 # address (docs/ABI.md "Process startup").
 USER_PROGRAMS := elftest
-USER_WORKSPACE_PROGRAMS := ipc-demo-server ipc-demo-client gui-control-server gui-control-client gui-control-client-alt xhci-driver virtio-blk-driver ahci-driver nvme-driver sdhci-driver gem-driver part-server swap-service disk-manager updater update-check tfs-server tfs-client terminal fsread rhai-runner settings-server theme-reader theme-importer shell unlock hello ticker crash acpi-server i2c-hid-driver linux-runtime net-service sound-service fetch packages
+USER_WORKSPACE_PROGRAMS := ipc-demo-server ipc-demo-client gui-control-server gui-control-client gui-control-client-alt xhci-driver virtio-blk-driver ahci-driver nvme-driver sdhci-driver gem-driver part-server swap-service disk-manager updater update-check tfs-server tfs-client terminal fsread rhai-runner settings-server theme-reader theme-importer shell unlock hello ticker crash acpi-server i2c-hid-driver linux-runtime net-service sound-service fetch packages driver-service
 # The driver VM (docs/DRIVER_VM.md): its program, and the Linux that it runs, which is published apart from Toren and
 # fetched into this directory. `make DRIVER_VM=` leaves both out. Test images have it only where a case needs it.
 DRIVER_VM ?= vendor/driver-vm
@@ -173,7 +173,7 @@ QEMU_FLAGS := -M q35 -cpu max -m 512M -cdrom $(ISO) -no-reboot
 
 .PHONY: all driver-vm-guest linux-apps user user-sse test-fetch test-packages test-updater test-large-installer update-file installer esp-image kernel kernel-selftest kernel-cases iso iso-selftest iso-hwtest img-hwtest pack-iso test-secure-boot run run-selftest run-uefi run-serial check-arm user-arm test-arm run-arm kernel-lint app-docs test test-build-checks metrics metrics-add \
         changelog-check changelog-preview changelog-release release-prepare test-virtual-guest test-virtual-guest-extended test-virtual-guest-restrictions test-virtual-machine test-virtual-guest-panic \
-        test-virtual-guest-emulated test-driver-vm test-driver-vm-emulated test-driver-vm-wifi test-driver-vm-wifi-panel test-driver-vm-wifi-install test-driver-vm-attack test-driver-vm-sound test-sound-panel clean
+        test-virtual-guest-emulated test-driver-vm test-driver-vm-emulated test-driver-vm-wifi test-driver-vm-wifi-panel test-driver-vm-wifi-install test-driver-vm-attack test-driver-vm-sound test-sound-panel test-driver-package clean
 
 all: iso
 
@@ -504,6 +504,16 @@ test-sound-panel:
 	$(MAKE) iso ARCH=x86_64 DRIVER_VM= USER_FEATURES=gui-control-server/test-menu-trace
 	python3 -I tests/sound_panel.py build/iso_root "$(DRIVER_VM_LINUX)" "$(DRIVER_VM_RAMDISK)" \
 	    build/test-virtual-guest/sound-panel $(if $(SCREENSHOTS),--screenshots "$(SCREENSHOTS)")
+
+# A driver that is fetched after the start (docs/DRIVER_VM.md, "Driver packages"), with the same guest as `-sound`. SCREENSHOTS=<directory>
+# keeps pictures.
+test-driver-package: kernel-cases
+	@test -f "$(DRIVER_VM_LINUX)" && test -f "$(DRIVER_VM_RAMDISK)" || { echo "Set DRIVER_VM_LINUX and DRIVER_VM_RAMDISK (tools/driver-vm/README.md)." >&2; exit 2; }
+	$(MAKE) iso ARCH=x86_64 DRIVER_VM= LINUX_APPS= USER_FEATURES=gui-control-server/test-menu-trace,driver-service/test-service APP_FEATURES=settings/test-trace,install-toren/test-trace
+	python3 tests/driver_package.py build/iso_root "$(KERNEL_CASES)" "$(DRIVER_VM_LINUX)" "$(DRIVER_VM_RAMDISK)" \
+	    build/test-virtual-guest/driver-package $(if $(SCREENSHOTS),--screenshots "$(SCREENSHOTS)") --to 5 & first=$$!; \
+	python3 tests/driver_package.py build/iso_root "$(KERNEL_CASES)" "$(DRIVER_VM_LINUX)" "$(DRIVER_VM_RAMDISK)" \
+	    build/test-virtual-guest/driver-package-install $(if $(SCREENSHOTS),--screenshots "$(SCREENSHOTS)") --from 6 && wait $$first
 
 # The same tests with AMD virtualization emulated by QEMU: any machine and CI can run them.
 test-virtual-guest-emulated:

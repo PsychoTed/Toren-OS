@@ -440,7 +440,7 @@ mod apps {
     /// (docs/ABI.md, "Session launcher"). `window` is the reason an app is
     /// launched from the desktop at all, so it must be asked for.
     /// `home` is `picker::GRANT_HOME`, which the kernel never gets.
-    const GRANTS: [(&str, u32); 14] = [
+    const GRANTS: [(&str, u32); 15] = [
         ("window", 0),
         ("settings-read", 1 << 0),
         ("keymap", 1 << 1),
@@ -454,6 +454,7 @@ mod apps {
         ("packages", 1 << 9),
         ("sound", 1 << 10),
         ("setup", 1 << 12),
+        ("drivers", 1 << 13),
         ("home", 1 << 31),
     ];
     /// The one app that may ask the import worker (ADR-0043).
@@ -466,6 +467,8 @@ mod apps {
     const LOG_READ: &str = "event-viewer";
     /// The one app that may have programs installed and removed (ADR-0065).
     const PACKAGES: &str = "library";
+    /// The one app that may say whether driver packages are fetched (ADR-0071).
+    const DRIVERS: &str = "settings";
     /// The app that installs Toren (docs/INSTALLER.md), and the one that changes disks while Toren runs (ADR-0078). No other may
     /// ask the programs that write on disks.
     const SETUP: &str = "install-toren";
@@ -640,6 +643,10 @@ mod apps {
         assert!(
             bits & 1 << 9 == 0 || (id == PACKAGES && bits & 1 << 6 == 0),
             "{name}: `packages` is for `{PACKAGES}` only, and never with `network`"
+        );
+        assert!(
+            bits & 1 << 13 == 0 || (id == DRIVERS && bits & 1 << 6 == 0),
+            "{name}: `drivers` is for `{DRIVERS}` only, and never with `network`"
         );
         assert!(
             bits & 1 << 12 == 0 || ([SETUP, DISKS].contains(&id.as_str()) && bits & 1 << 6 == 0),

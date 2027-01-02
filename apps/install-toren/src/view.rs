@@ -17,7 +17,7 @@ use toren_gui::app::{
 };
 use toren_settings::{Keymap, Language};
 use toren_setup::plan::{Fate, Plan};
-use toren_setup::{BROWSER, Card, Format, GAMES, Phase, Use};
+use toren_setup::{BROWSER, Card, DRIVERS, Format, GAMES, NO_DRIVERS, Phase, Use};
 
 type View<'a> = Element<'a, Msg>;
 
@@ -471,14 +471,24 @@ impl<S: System> Setup<S> {
 
     fn programs_page<'a>(&'a self, page: &mut Vec<View<'a>>) {
         page.push(hint(ids::PROGRAMS_HINT));
-        for (which, name, about) in [
+        let drivers = (DRIVERS, ids::PROGRAM_DRIVERS, ids::PROGRAM_DRIVERS_HINT);
+        let all = [
             (GAMES, ids::PROGRAM_GAMES, ids::PROGRAM_GAMES_HINT),
             (BROWSER, ids::PROGRAM_BROWSER, ids::PROGRAM_BROWSER_HINT),
-        ] {
+        ];
+        let drivers = self.fetches_drivers().then_some(drivers);
+        for (which, name, about) in drivers.into_iter().chain(all) {
             let chosen = checkbox(Text::id(name), self.programs & which != 0);
-            let chosen = chosen.on_press(Msg::Program(which));
+            let change = if which == DRIVERS {
+                DRIVERS | NO_DRIVERS
+            } else {
+                which
+            };
+            let chosen = chosen.on_press(Msg::Program(change));
             page.push(chosen.length(Length::Fixed(FIELD)));
-            page.push(hint(about));
+            // These two say so little that one line is enough, and the page needs the room.
+            let lines = if which == DRIVERS { TWO_LINES } else { LINE };
+            page.push(hint(about).length(Length::Fixed(lines)));
         }
         let updates = checkbox(Text::id(ids::UPDATES), self.updates).on_press(Msg::Updates);
         page.push(updates.length(Length::Fixed(FIELD)));
