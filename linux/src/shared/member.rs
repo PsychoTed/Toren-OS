@@ -38,6 +38,13 @@ pub trait Channel {
     /// without its group cannot go on.
     fn call(&mut self, request: &[u8], answer: &mut Vec<u8>);
 
+    /// A question on its way, for a thread to ask while others use the [`Member`].
+    type Asking;
+    /// The same as [`Channel::call`] in two halves. Nothing else is asked before [`Channel::finish`].
+    fn start(&mut self, request: Vec<u8>, answer: Vec<u8>) -> Self::Asking;
+    /// Wait until it was asked. Returns the vectors, the second one with the answer.
+    fn finish(&mut self) -> (Vec<u8>, Vec<u8>);
+
     /// The memory of a pipe that the group has offered, from [`Group::join`](super::Group::join).
     type Direct: Direct;
     fn join(&mut self, pipe: Pipe) -> Option<Self::Direct>;
@@ -114,6 +121,20 @@ pub struct Member<C: Channel> {
     news: bool,
     request: Vec<u8>,
     answer: Vec<u8>,
+    /// From [`Member::start`]: a question whose answer was not used yet.
+    away: Option<Away>,
+    /// The number of the last one.
+    turn: u64,
+    /// [`Member::only_known`].
+    only_known: bool,
+}
+
+/// What was asked. Until the answer is here, nothing counts that the group said before.
+struct Away {
+    /// What [`Call::AreReady`] is about, if that is the last call.
+    sources: Vec<Source>,
+    /// [`Member::set_watched`] meanwhile, which the answer may not know of.
+    watched: bool,
 }
 
 impl<C: Channel> Member<C> {
@@ -147,6 +168,9 @@ impl<C: Channel> Member<C> {
             news: false,
             request: Vec::new(),
             answer: Vec::new(),
+            away: None,
+            turn: 0,
+            only_known: false,
         }
     }
 
@@ -164,7 +188,9 @@ impl<C: Channel> Member<C> {
         &self.channel
     }
 
+    /// After what is being asked now.
     pub fn channel_mut(&mut self) -> &mut C {
+        self.settle();
         &mut self.channel
     }
 
@@ -172,6 +198,9 @@ impl<C: Channel> Member<C> {
     pub fn set_watched(&mut self) {
         self.watched = UNKNOWN;
         self.wanted.clear();
+        if let Some(away) = &mut self.away {
+            away.watched = true;
+        }
     }
 
     /// The program that runs in this process now.
@@ -182,57 +211,150 @@ impl<C: Channel> Member<C> {
     /// Send what waits.
     pub fn flush(&mut self) {
         if !self.request.is_empty() {
+            self.settle();
             self.answer.clear();
             self.channel.call(&self.request, &mut self.answer);
             self.request.clear();
-            let end = AnswerEnd::take(&mut self.answer).expect("the end of the answer");
-            if self.watched != end.watched || self.wanted.len() > MAX_WANTED {
-                self.watched = end.watched;
-                self.wanted.clear();
-            }
-            self.wanted.extend(end.wanted);
             (self.does_something, self.woken) = (false, false);
-            if self.states.len() > MAX_OLD {
-                self.states.clear();
-                self.ahead.clear();
-            }
-            if self.flags.len() > MAX_OLD {
-                self.flags.clear();
-            }
-            if self.counters.len().saturating_add(self.listeners.len()) > MAX_OLD {
-                self.counters.clear();
-                self.listeners.clear();
-            }
-            let ahead = &self.ahead;
-            self.states.retain(|(pipe, end), state| {
-                *end == End::Write || state.next.is_none() || ahead.contains_key(pipe)
-            });
-            match end.changed {
-                Some(changed) => {
-                    self.listens = true;
-                    self.news |= !changed.is_empty();
-                    self.known.extend(changed);
-                    for ((pipe, end), state) in end.states {
-                        let source = Source::PipeChanged(pipe, end, state.changes(end));
-                        self.known.insert(source, false);
-                        self.states.insert((pipe, end), state);
-                        if end == End::Read {
-                            self.ahead.remove(&pipe);
-                        }
-                    }
-                    self.ahead.extend(end.ahead);
-                    for pipe in self.direct.keys() {
-                        forget_states(&mut self.states, *pipe);
-                        self.ahead.remove(pipe);
+            self.take_end();
+        }
+    }
+
+    /// What [`Member::look`] with `sources` and [`Member::flush_visible`] would ask, for a thread to ask while others go on. With
+    /// `all` also what can wait. Returns what to ask with, and the number for [`Member::settle_turn`]; `None`: there is nothing to
+    /// ask.
+    ///
+    /// Until [`Member::settle`] only what needs no answer goes without waiting for this one.
+    pub fn start(&mut self, sources: &[Source], all: bool) -> Option<(C::Asking, u64)> {
+        self.settle();
+        let missing = self.missing(sources);
+        if !missing.is_empty() {
+            self.listen();
+            let sources = missing.clone();
+            self.put(&Call::AreReady { sources });
+        } else if !self.has_to_tell() && !self.woken && (!all || self.request.is_empty()) {
+            return None;
+        } else if self.request.is_empty() {
+            self.put(&Call::News);
+        }
+        // What happens from now on is not in the answer.
+        (self.does_something, self.woken) = (false, false);
+        self.away = Some(Away {
+            sources: missing,
+            watched: false,
+        });
+        self.turn = self.turn.wrapping_add(1);
+        self.answer.clear();
+        let request = core::mem::take(&mut self.request);
+        let answer = core::mem::take(&mut self.answer);
+        Some((self.channel.start(request, answer), self.turn))
+    }
+
+    /// The answer of [`Member::start`], unless it was used before.
+    pub fn settle_turn(&mut self, turn: u64) {
+        if self.turn == turn {
+            self.settle();
+        }
+    }
+
+    /// Wait for what [`Member::start`] asked, and use the answer. Everything does so that asks, or that changes what the group
+    /// said before: in what the answer says that has not happened yet.
+    pub fn settle(&mut self) {
+        let Some(away) = self.away.take() else {
+            return;
+        };
+        let (mut request, answer) = self.channel.finish();
+        if self.request.is_empty() {
+            // Its memory is used again.
+            request.clear();
+            self.request = request;
+        }
+        self.answer = answer;
+        self.take_end();
+        if !away.sources.is_empty() {
+            let ready =
+                Vec::take(&mut self.answer.as_slice()).expect("the answer to this question");
+            self.known.extend(away.sources.into_iter().zip(ready));
+        }
+        if away.watched {
+            self.set_watched();
+        }
+    }
+
+    /// A question of [`Member::start`] is on its way.
+    pub fn is_away(&self) -> bool {
+        self.away.is_some()
+    }
+
+    /// Others can notice what waits here, or it is much.
+    pub fn has_to_tell(&self) -> bool {
+        self.does_something || self.request.len() > MAX_WAITING
+    }
+
+    /// From now on [`Member::are_ready`] asks nothing and waits for nothing. What it does not know is not ready. For a host that
+    /// looks again when the question that is on its way is answered.
+    pub fn only_known(&mut self, only: bool) {
+        self.only_known = only;
+    }
+
+    /// Whether what the group said last still counts.
+    fn counts(&self) -> bool {
+        self.listens && !self.woken && !self.does_something && self.away.is_none()
+    }
+
+    /// The group woke this process, and was not asked why.
+    pub fn has_news_to_ask(&self) -> bool {
+        self.woken
+    }
+
+    /// Use the end of an answer, which says what is new.
+    fn take_end(&mut self) {
+        let end = AnswerEnd::take(&mut self.answer).expect("the end of the answer");
+        if self.watched != end.watched || self.wanted.len() > MAX_WANTED {
+            self.watched = end.watched;
+            self.wanted.clear();
+        }
+        self.wanted.extend(end.wanted);
+        if self.states.len() > MAX_OLD {
+            self.states.clear();
+            self.ahead.clear();
+        }
+        if self.flags.len() > MAX_OLD {
+            self.flags.clear();
+        }
+        if self.counters.len().saturating_add(self.listeners.len()) > MAX_OLD {
+            self.counters.clear();
+            self.listeners.clear();
+        }
+        let ahead = &self.ahead;
+        self.states.retain(|(pipe, end), state| {
+            *end == End::Write || state.next.is_none() || ahead.contains_key(pipe)
+        });
+        match end.changed {
+            Some(changed) => {
+                self.listens = true;
+                self.news |= !changed.is_empty();
+                self.known.extend(changed);
+                for ((pipe, end), state) in end.states {
+                    let source = Source::PipeChanged(pipe, end, state.changes(end));
+                    self.known.insert(source, false);
+                    self.states.insert((pipe, end), state);
+                    if end == End::Read {
+                        self.ahead.remove(&pipe);
                     }
                 }
-                None => self.forget(),
-            }
-            for (pipe, writes) in end.direct {
-                self.leave(pipe);
-                if let Some(direct) = self.channel.join(pipe) {
-                    self.direct.insert(pipe, (direct, writes));
+                self.ahead.extend(end.ahead);
+                for pipe in self.direct.keys() {
+                    forget_states(&mut self.states, *pipe);
+                    self.ahead.remove(pipe);
                 }
+            }
+            None => self.forget(),
+        }
+        for (pipe, writes) in end.direct {
+            self.leave(pipe);
+            if let Some(direct) = self.channel.join(pipe) {
+                self.direct.insert(pipe, (direct, writes));
             }
         }
     }
@@ -245,6 +367,7 @@ impl<C: Channel> Member<C> {
             Phase::Closed => {}
         }
         // The group has it again.
+        self.settle();
         self.leave(pipe);
         None
     }
@@ -264,11 +387,13 @@ impl<C: Channel> Member<C> {
     /// that must not come before it.
     fn give_back(&mut self, pipe: Pipe) {
         if self.direct.contains_key(&pipe) {
+            self.settle();
             self.leave(pipe);
         }
     }
 
     fn give_back_all(&mut self) {
+        self.settle();
         while let Some((&pipe, _)) = self.direct.first_key_value() {
             self.leave(pipe);
         }
@@ -320,15 +445,12 @@ impl<C: Channel> Member<C> {
 
     /// Whether the group said that `source` has not changed yet, and that still counts.
     fn is_quiet(&self, source: Source) -> bool {
-        self.listens
-            && !self.woken
-            && !self.does_something
-            && self.known.get(&source) == Some(false)
+        self.counts() && self.known.get(&source) == Some(false)
     }
 
     /// The state of the pipe that the group said last, if it can still be so: a change would have woken this process.
     fn still(&self, pipe: Pipe, end: End) -> Option<PipeState> {
-        if !self.listens || self.woken {
+        if !self.listens || self.woken || self.away.is_some() {
             return None;
         }
         let state = self.states.get(&(pipe, end))?;
@@ -384,7 +506,7 @@ impl<C: Channel> Member<C> {
     /// Before the program goes on: send what others can notice. What this process has read already can wait for the
     /// next question, or for [`Member::flush`] before it sleeps.
     pub fn flush_visible(&mut self) {
-        if self.does_something || self.request.len() > MAX_WAITING {
+        if self.has_to_tell() {
             self.flush();
         }
     }
@@ -425,6 +547,7 @@ impl<C: Channel> Member<C> {
     }
 
     fn ask<'a, T: Wire<'a>>(&'a mut self, call: &Call<'_>) -> T {
+        self.settle();
         self.put(call);
         self.flush();
         T::take(&mut self.answer.as_slice()).expect("the answer to this question")
@@ -563,6 +686,15 @@ impl<C: Channel> Member<C> {
         if let Some(known) = self.known_now(sources) {
             return known;
         }
+        if self.only_known {
+            let counts = self.counts();
+            let mut ready = |source: &Source| {
+                let direct = self.is_direct_ready(*source);
+                let known = || self.known.get(source).filter(|_| counts);
+                direct.or_else(known).unwrap_or(false)
+            };
+            return sources.iter().map(&mut ready).collect();
+        }
         self.ask_about(sources);
         // One is not there only if everything changes all the time. Then there is news, and the host looks again.
         let mut known = |source: &Source| {
@@ -578,7 +710,7 @@ impl<C: Channel> Member<C> {
 
     /// If nothing has to be asked.
     fn known_now(&mut self, sources: &[Source]) -> Option<Vec<bool>> {
-        let counts = self.listens && !self.woken && !self.does_something;
+        let counts = self.counts();
         let known = sources.iter().map(|source| {
             let direct = self.is_direct_ready(*source);
             direct.or_else(|| self.known.get(source).filter(|_| counts))
@@ -590,6 +722,7 @@ impl<C: Channel> Member<C> {
     /// done, [`Member::has_news`] says whether it has to look again. If not, the group wakes this process at the next
     /// change.
     pub fn look(&mut self, sources: &[Source]) {
+        self.settle();
         self.looks = self.looks.saturating_add(1);
         let most = sources
             .len()
@@ -610,8 +743,7 @@ impl<C: Channel> Member<C> {
         }
         self.listen_directly(sources);
         self.news = false;
-        let counts = self.listens && !self.woken && !self.does_something;
-        if counts && self.looked == self.known.version() && self.looked_at == sources {
+        if self.counts() && self.looked == self.known.version() && self.looked_at == sources {
             return;
         }
         let done = self.ask_about(sources);
@@ -679,20 +811,9 @@ impl<C: Channel> Member<C> {
     fn ask_about(&mut self, sources: &[Source]) -> bool {
         // An answer can say that something has changed, and then the earlier ones do not count.
         for _ in 0..sources.len().div_ceil(MAX_SOURCES).saturating_add(2) {
-            // That is no news: the host would look again and again if its threads wait for nothing that the group has.
-            if !self.listens {
-                self.known.clear();
-            }
-            let mut missing = BTreeSet::new();
-            for source in sources {
-                if self.known.get(source).is_none() && self.is_direct_ready(*source).is_none() {
-                    missing.insert(*source);
-                    if missing.len() == MAX_SOURCES {
-                        break;
-                    }
-                }
-            }
-            if missing.is_empty() {
+            self.settle();
+            let sources = self.missing(sources);
+            if sources.is_empty() {
                 if !self.does_something && !self.woken {
                     return true;
                 }
@@ -703,7 +824,6 @@ impl<C: Channel> Member<C> {
                 continue;
             }
             self.listen();
-            let sources: Vec<Source> = missing.into_iter().collect();
             let call = Call::AreReady { sources };
             let ready: Vec<bool> = self.ask(&call);
             if let Call::AreReady { sources } = call {
@@ -711,6 +831,24 @@ impl<C: Channel> Member<C> {
             }
         }
         false
+    }
+
+    /// Those that nothing is known of, as many as fit in a question.
+    fn missing(&mut self, sources: &[Source]) -> Vec<Source> {
+        // That is no news: the host would look again and again if its threads wait for nothing that the group has.
+        if !self.listens {
+            self.known.clear();
+        }
+        let mut missing = BTreeSet::new();
+        for source in sources {
+            if self.known.get(source).is_none() && self.is_direct_ready(*source).is_none() {
+                missing.insert(*source);
+                if missing.len() == MAX_SOURCES {
+                    break;
+                }
+            }
+        }
+        missing.into_iter().collect()
     }
 
     pub fn terminal(&mut self) -> Terminal {
@@ -931,7 +1069,8 @@ impl<C: Channel> Files for Member<C> {
         // Whoever changes them makes this known.
         let known = self.flags.get(&open).copied().filter(|flags| {
             let changed = Source::FlagsChanged(open, *flags);
-            self.listens && !self.woken && self.known.get(&changed) == Some(false)
+            let counts = self.listens && !self.woken && self.away.is_none();
+            counts && self.known.get(&changed) == Some(false)
         });
         known.unwrap_or_else(|| {
             if !self.own.contains_key(&open) {
@@ -945,6 +1084,7 @@ impl<C: Channel> Files for Member<C> {
         match self.own.get_mut(&open) {
             Some((own, _)) => *own = state,
             None => {
+                self.settle();
                 self.flags.remove(&open);
                 self.tell(&Call::SetOpenState { open, state });
             }
@@ -964,6 +1104,9 @@ impl<C: Channel> Files for Member<C> {
             if *holds == 0 {
                 self.own.remove(&open);
             }
+        }
+        if self.flags.contains_key(&open) || self.watched != 0 {
+            self.settle();
         }
         self.flags.remove(&open);
         self.wanted.remove(&open);
@@ -1308,6 +1451,7 @@ impl<C: Channel> Pipes for Member<C> {
                 Moved::Closed => {}
             }
         }
+        self.settle();
         if let Some(bytes) = self.read_ahead(pipe, buf) {
             return Ok(Some(Received {
                 bytes,
@@ -1359,6 +1503,7 @@ impl<C: Channel> Pipes for Member<C> {
             }
             return Ok(Some(bytes));
         }
+        self.settle();
         for passed in passed.iter() {
             self.share(passed.0.shared);
             for hold in passed.0.holds() {
@@ -1386,6 +1531,7 @@ impl<C: Channel> Pipes for Member<C> {
     }
 
     fn name_writers(&mut self, pipe: Pipe, named: bool) {
+        self.settle();
         self.give_back(pipe);
         self.ahead.remove(&pipe);
         forget_states(&mut self.states, pipe);
@@ -1397,6 +1543,7 @@ impl<C: Channel> Pipes for Member<C> {
     }
 
     fn hold(&mut self, pipe: Pipe, end: End) {
+        self.settle();
         if end == End::Write {
             self.share_pipes();
         }
@@ -1405,6 +1552,7 @@ impl<C: Channel> Pipes for Member<C> {
     }
 
     fn release(&mut self, pipe: Pipe, end: End) {
+        self.settle();
         forget_states(&mut self.states, pipe);
         self.ahead.remove(&pipe);
         self.give_back(pipe);
@@ -1422,6 +1570,7 @@ impl<C: Channel> Pipes for Member<C> {
     }
 
     fn shut(&mut self, pipe: Pipe, end: End) {
+        self.settle();
         forget_states(&mut self.states, pipe);
         self.ahead.remove(&pipe);
         self.known.remove(&Source::PipeReadable(pipe));
@@ -1584,6 +1733,7 @@ impl<C: Channel> Processes for Member<C> {
     }
 
     fn give_back(&mut self, ended: Option<Status>) {
+        self.settle();
         // Without a status it has moved out.
         if let Some(status) = ended {
             self.tell(&Call::End { status });

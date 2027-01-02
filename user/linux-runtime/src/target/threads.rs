@@ -12,7 +12,7 @@
 use super::enter::{self, Area};
 use super::host::{Start, at_the_service};
 use super::later::Running;
-use super::link::{CHANGED, GO_ON};
+use super::link::{self, CHANGED, GO_ON};
 use super::lock::{self, Lock, new_notification};
 use super::{Runtime, STACK, STACK_SIZE, fail, heap};
 use alloc::boxed::Box;
@@ -142,6 +142,7 @@ impl Threads {
     /// In a copy of the process, where only the current thread went along, and no capabilities.
     pub fn become_copy(&mut self) -> Result<(), Error> {
         LOCK.renew()?;
+        link::renew()?;
         self.listener = None;
         for (i, known) in self.known.iter_mut().enumerate() {
             let Known { has_stack, .. } = *known;
@@ -430,7 +431,7 @@ type Guard = lock::Guard<'static, Runtime>;
 /// Start the program in this process's first thread, which runs on the stack of the first place.
 pub fn run(runtime: Runtime, registers: Registers) -> Error {
     // SAFETY: there is no other thread yet.
-    if let Err(e) = unsafe { LOCK.fill(runtime) } {
+    if let Err(e) = link::renew().and_then(|()| unsafe { LOCK.fill(runtime) }) {
         return e;
     }
     PLACES[0].state.store(TAKEN, Ordering::Relaxed);
@@ -565,6 +566,7 @@ pub fn answer(place: usize, registers: &mut Registers, mut event: Event) {
                     run_outside(runtime, place, job)
                 } else if core::mem::take(&mut runtime.host.jobs.is_busy) {
                     // For no longer than one question. The other thread needs the lock to go on.
+                    runtime.host.shared.flush();
                     drop(runtime);
                     let _ = libtoren::yield_now();
                     take(place)
@@ -596,11 +598,13 @@ pub fn answer(place: usize, registers: &mut Registers, mut event: Event) {
         }
     }
     runtime.host.jobs.forget(place);
+    let yields = core::mem::take(&mut runtime.host.yields);
     if core::mem::take(&mut runtime.host.must_wipe) {
         runtime = wipe_stacks(runtime, place);
+    } else {
+        runtime = arrive(ask_outside(runtime, false), place);
     }
     registers.rflags &= !SINGLE_STEP;
-    let yields = core::mem::take(&mut runtime.host.yields);
     runtime.go(place);
     drop(runtime);
     if yields {
@@ -639,12 +643,46 @@ fn wipe_own_stack(runtime: &mut Guard) {
 
 /// Let the others go on while `job` runs. What has changed until now they hear as soon as anybody gives the lock back at the
 /// end of a call: this thread soon does.
-fn run_outside(runtime: Guard, place: usize, mut job: Running) -> Guard {
+fn run_outside(mut runtime: Guard, place: usize, mut job: Running) -> Guard {
+    // What this thread did must not wait for what another one asks: nobody would know that it is not done yet.
+    runtime.host.shared.flush();
     drop(runtime);
     job.run();
     let mut runtime = LOCK.take();
     runtime.host.jobs.done(place, job);
     arrive(runtime, place)
+}
+
+/// What [`Runtime::wake_others`] would ask the service, asked while the others go on. It has to be called after this, or
+/// [`Runtime::look_for_all`]: until then whoever needs to know whether a thread can go on leaves that to this one. `all`: also
+/// tell the service what can wait.
+fn ask_outside(mut runtime: Guard, all: bool) -> Guard {
+    let host = &mut runtime.host;
+    if host.threads.has_one() || host.shared.is_alone() {
+        return runtime;
+    }
+    if host.shared.member.is_away() {
+        if !all && !host.shared.member.has_to_tell() {
+            // That one looks for all when it has its answer.
+            return runtime;
+        }
+        // It has, but maybe the lock only after this one's question. So the threads that it is about are woken here.
+        host.shared.member.settle();
+        runtime.wake_known();
+    }
+    let member = &runtime.host.shared.member;
+    if !all && !member.has_to_tell() && !member.has_news_to_ask() {
+        // Only a thread that goes to sleep waits for something new.
+        return runtime;
+    }
+    let Some((asking, turn)) = runtime.start_look(all) else {
+        return runtime;
+    };
+    drop(runtime);
+    asking.run();
+    runtime = LOCK.take();
+    runtime.host.shared.member.settle_turn(turn);
+    runtime
 }
 
 /// Sleep, without the lock, until the thread can go on. The library has just said that it cannot now.
@@ -659,6 +697,7 @@ fn wait(mut runtime: Guard, place: usize, key: u32) -> Guard {
             threads.listener = Some(place);
         }
         // Then it can take long until the next question. The answer can say what this thread waits for.
+        runtime = ask_outside(runtime, true);
         runtime.host.shared.member.flush();
         runtime.wake_others();
         let wake = if listens {
@@ -679,6 +718,12 @@ fn wait(mut runtime: Guard, place: usize, key: u32) -> Guard {
         if listens {
             runtime.host.shared.note(bits);
             runtime.host.net.note(bits);
+            let mut known = runtime.host.threads.known.iter().enumerate();
+            if bits & CHANGED != 0 && known.any(|(i, known)| i != place && known.sleeps) {
+                // It counts as one that sleeps and listens until this is over, so that no other one is woken to listen.
+                runtime.host.threads.current = place;
+                runtime = ask_outside(runtime, false);
+            }
         }
         runtime.process.set_sleeps(key, false);
         let threads = &mut runtime.host.threads;
@@ -772,6 +817,12 @@ impl Runtime {
     /// Wake every thread that has something to do now, and interrupt those that run the program and have to
     /// do something else. Before the lock is given back.
     fn wake_others(&mut self) {
+        let member = &self.host.shared.member;
+        if member.is_away() && !member.has_to_tell() {
+            // The thread that asks does this again when it has the answer.
+            self.wake_known();
+            return;
+        }
         loop {
             self.look_for_all(None);
             let some_sleep = self.wake_ready();
@@ -786,14 +837,34 @@ impl Runtime {
     /// Ask the service about everything that the threads that sleep wait for, and the thread `also`. It says when
     /// something changes, so usually there is nothing to ask.
     fn look_for_all(&mut self, also: Option<u32>) {
+        let sources = self.sources(also);
+        self.host.shared.member.look(&sources);
+        self.host.threads.sources = sources;
+    }
+
+    /// What the service knows of it. To be put back in `threads.sources`: it is made after every call, so its memory stays.
+    fn sources(&mut self, also: Option<u32>) -> Vec<Source> {
         let also = also.map_or(&[][..], |key| self.process.waits_for(key));
         let sources = self.process.sleepers_wait_for().chain(also).copied();
-        // It is made after every call, so its memory stays.
         let mut kept = core::mem::take(&mut self.host.threads.sources);
         kept.clear();
         kept.extend(sources.filter(at_the_service));
-        self.host.shared.member.look(&kept);
-        self.host.threads.sources = kept;
+        kept
+    }
+
+    /// The first question of [`Runtime::look_for_all`], for [`ask_outside`].
+    fn start_look(&mut self, all: bool) -> Option<(link::Asking, u64)> {
+        let sources = self.sources(None);
+        let asking = self.host.shared.member.start(&sources, all);
+        self.host.threads.sources = sources;
+        asking
+    }
+
+    /// As [`Runtime::wake_others`], without a question: what the service says only counts if it is here.
+    fn wake_known(&mut self) {
+        self.host.shared.member.only_known(true);
+        self.wake_ready();
+        self.host.shared.member.only_known(false);
     }
 
     /// Returns whether some still sleep.

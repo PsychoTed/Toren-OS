@@ -63,6 +63,16 @@ impl Channel for Shared {
         state.after_change(&self.world);
     }
 
+    type Asking = ();
+
+    fn start(&mut self, _: Vec<u8>, _: Vec<u8>) {
+        unreachable!("this host asks everything with its lock");
+    }
+
+    fn finish(&mut self) -> (Vec<u8>, Vec<u8>) {
+        unreachable!("this host asks everything with its lock");
+    }
+
     type Direct = SharedRing;
 
     fn join(&mut self, pipe: Pipe) -> Option<SharedRing> {

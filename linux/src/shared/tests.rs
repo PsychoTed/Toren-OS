@@ -12,7 +12,7 @@ use core::sync::atomic::AtomicU64;
 use linux_raw_sys::general as raw;
 use proptest::prelude::*;
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::rc::Rc;
 
 const PID: u32 = 7;
@@ -32,6 +32,19 @@ impl Channel for Near {
         *answer = self.0.borrow_mut().call(self.1, request).unwrap();
     }
 
+    type Asking = ();
+
+    /// The group hears it now, and the process hears the answer later.
+    fn start(&mut self, request: Vec<u8>, mut answer: Vec<u8>) {
+        self.call(&request, &mut answer);
+        let old = AWAY.with_borrow_mut(|away| away.insert(self.1, (request, answer)));
+        assert!(old.is_none(), "two questions at once");
+    }
+
+    fn finish(&mut self) -> (Vec<u8>, Vec<u8>) {
+        AWAY.with_borrow_mut(|away| away.remove(&self.1)).unwrap()
+    }
+
     type Direct = NearRing;
 
     fn join(&mut self, pipe: Pipe) -> Option<NearRing> {
@@ -41,9 +54,13 @@ impl Channel for Near {
     }
 }
 
+type Away = (Vec<u8>, Vec<u8>);
+
 thread_local! {
     /// The processes that others have woken without the group.
     static WOKEN: RefCell<BTreeSet<u32>> = const { RefCell::new(BTreeSet::new()) };
+    /// The questions of processes that go on meanwhile, with the answers.
+    static AWAY: RefCell<BTreeMap<u32, Away>> = const { RefCell::new(BTreeMap::new()) };
 }
 
 /// The memory of a pipe, and the process at the other end.
@@ -64,6 +81,7 @@ impl Direct for NearRing {
 }
 
 fn group() -> Near {
+    AWAY.with_borrow_mut(BTreeMap::clear);
     let group = Group::new(Tree::default(), PID, 1000);
     Near(Rc::new(RefCell::new(group)), 0)
 }
@@ -227,11 +245,62 @@ impl Channel for Counts {
         self.0.call(request, answer);
     }
 
+    type Asking = ();
+
+    fn start(&mut self, request: Vec<u8>, answer: Vec<u8>) {
+        self.1.set(self.1.get() + 1);
+        self.0.start(request, answer);
+    }
+
+    fn finish(&mut self) -> (Vec<u8>, Vec<u8>) {
+        self.0.finish()
+    }
+
     type Direct = NearRing;
 
     fn join(&mut self, pipe: Pipe) -> Option<NearRing> {
         self.0.join(pipe)
     }
+}
+
+/// While a question is on its way, its answer does not undo what the process does, and nothing waits that needs no answer.
+#[test]
+fn a_question_on_its_way() {
+    let near = group();
+    let mut program = Member::new(near.clone(), PID);
+    let [a, b] = [(); 2].map(|()| Pipes::create(&mut program, Flow::Bytes).unwrap());
+    let readable = [a, b].map(Source::PipeReadable);
+    program.look(&readable);
+    assert!(program.start(&readable, true).is_none(), "nothing is new");
+
+    near.0.borrow_mut().never_busy(a);
+    program.write(a, b"abcd", &mut Vec::new()).unwrap();
+    program.woken();
+    let (_, turn) = program.start(&readable, false).unwrap();
+    assert!(program.is_away());
+    // It does not know, and it does not wait for the answer.
+    program.only_known(true);
+    assert_eq!(program.are_ready(&readable), [false, false]);
+    assert!(program.is_away());
+    program.only_known(false);
+    // Woken meanwhile: the answer may not have that.
+    program.woken();
+    program.settle_turn(turn.wrapping_sub(1));
+    assert!(program.is_away());
+    program.settle_turn(turn);
+    assert!(!program.is_away());
+    assert!(program.start(&readable, false).is_some());
+
+    // The answer has bytes that are read after it, and not twice.
+    let mut buf = [0; 2];
+    program.read(a, &mut buf).unwrap();
+    assert_eq!(&buf, b"ab");
+    program.woken();
+    program.start(&readable, true).unwrap();
+    program.read(a, &mut buf).unwrap();
+    assert_eq!(&buf, b"cd");
+    assert!(!program.is_away());
+    assert_eq!(program.are_ready(&readable), [false, false]);
 }
 
 /// The group is asked about something to wait for again only when something has changed, and about all of it at once.
@@ -769,6 +838,10 @@ proptest! {
             let changed = Source::PipeChanged(pipe, End::Read, seen.reader_changes);
             let sources = [changed, Source::PipeReadable(pipe), Source::PipeWritable(pipe)];
             member.look(&sources);
+            if len % 3 == 0 {
+                // A thread asks what is new while this one goes on.
+                member.start(&sources, true);
+            }
             let mut wrote = false;
             match what {
                 0..5 => {
@@ -1099,7 +1172,8 @@ proptest! {
                 let Some(source) = asleep[who] else {
                     continue;
                 };
-                if is_woken || directly.contains(&(who as u32)) {
+                // Who asks without the lock looks when the answer is there.
+                if is_woken || directly.contains(&(who as u32)) || member.is_away() {
                     member.look(&[source]);
                     if member.is_ready(source) {
                         asleep[who] = None;
@@ -1112,6 +1186,11 @@ proptest! {
                         _ => wrote && who == 0,
                     };
                     prop_assert!(!ready, "{who} sleeps for {source:?}");
+                }
+            }
+            for (who, member) in [&mut reader, &mut writer].into_iter().enumerate() {
+                if len >> who & 1 == 0 {
+                    member.start(asleep[who].as_slice(), len % 3 == 0);
                 }
             }
         }
@@ -1244,6 +1323,10 @@ proptest! {
             if reads == [false; 3] {
                 break;
             }
+            if len % 2 == 0 {
+                let changes = then[who].map(|(quiet, _)| quiet);
+                members[who].start(changes.as_slice(), what % 2 == 0);
+            }
         }
     }
 }
@@ -1366,6 +1449,8 @@ proptest! {
                     prop_assert_eq!(known, now);
                 }
             }
+            members[len % 3].start(&[], len % 2 == 0);
+            members[len / 3 % 3].start(&[Source::PipeReadable(pipe)], false);
         }
     }
 }

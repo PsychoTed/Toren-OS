@@ -6,6 +6,7 @@
 //! capability. The service for the programs only knows what is open, held and locked.
 
 use super::host::{Direct, FileService, Folders};
+use super::lock::{self, Guard};
 use super::room::{self, Room};
 use super::{NOT_STARTED, direct};
 use crate::files::Disk;
@@ -13,6 +14,7 @@ use crate::files::told::Since;
 use crate::text::label;
 use alloc::boxed::Box;
 use alloc::vec::Vec;
+use core::ptr::NonNull;
 use libtoren::wire::{HEADER_SIZE, MAX_MESSAGE, Packet, header};
 use libtoren::{
     Deadline, Endpoint, Error, Handle, LABEL_MAX, Message, Notification, OwnedHandle, exit,
@@ -117,8 +119,46 @@ pub fn map_request(request: &[u8; MAP_REQUEST]) -> (Node, u64, u64, bool) {
     (file, at, len, request[MAP_REQUEST - 1] == 1)
 }
 
-/// Requests to the service. Without it nothing works any more, so every failure ends this process.
+/// The way to the service, for one thread at a time. While a thread asks without the library's lock, it has this.
 pub struct Link {
+    /// `None` while `away` has it.
+    asker: Option<Box<Asker>>,
+    /// From [`Channel::start`] to [`Channel::finish`].
+    away: Option<NonNull<Away>>,
+}
+
+/// A thread has it from [`Channel::start`], which it calls with the library's lock, until it has the answer. Whoever takes it
+/// with the library's lock too ([`Channel::finish`]) finds the answer.
+static ASKS: lock::Lock<()> = lock::Lock::empty();
+
+/// In a new process or a copy, as [`lock::Lock::renew`].
+pub fn renew() -> Result<(), Error> {
+    ASKS.renew()
+}
+
+struct Away {
+    asker: Box<Asker>,
+    request: Vec<u8>,
+    answer: Vec<u8>,
+}
+
+/// A question for a thread to ask without the library's lock.
+pub struct Asking {
+    away: NonNull<Away>,
+    _asks: Guard<'static, ()>,
+}
+
+impl Asking {
+    /// The process makes no copy of itself meanwhile, so this can use the heap.
+    pub fn run(self) {
+        // SAFETY: from `Box::leak` in `start`, and `finish` does not touch it before it gets `ASKS`, which is given back after this.
+        let away = unsafe { &mut *self.away.as_ptr() };
+        away.asker.call(&away.request, &mut away.answer);
+    }
+}
+
+/// Requests to the service. Without it nothing works any more, so every failure ends this process.
+pub struct Asker {
     service: Endpoint,
     /// This is the process of the first program, which the shell waits for.
     first: bool,
@@ -135,6 +175,29 @@ fn gone() -> ! {
 }
 
 impl Link {
+    fn new(service: Handle, first: bool) -> Link {
+        Link {
+            asker: Some(Box::new(Asker {
+                service: Endpoint(service),
+                first,
+                buffer: Box::new([0; MAX_MESSAGE]),
+                room: None,
+                asked: false,
+            })),
+            away: None,
+        }
+    }
+
+    fn asker(&mut self) -> &mut Asker {
+        match &mut self.asker {
+            Some(asker) => asker,
+            // `Member` finishes one before it begins the next.
+            None => super::fail("two questions to the service at once"),
+        }
+    }
+}
+
+impl Asker {
     /// Returns the answer's payload, and hands its capabilities to `take`.
     fn ask(
         &mut self,
@@ -253,7 +316,7 @@ impl Link {
     }
 }
 
-impl Channel for Link {
+impl Asker {
     fn call(&mut self, request: &[u8], answer: &mut Vec<u8>) {
         let mut len = 0;
         let mut first = |payload: &[u8], _: &mut dyn Iterator<Item = Handle>| {
@@ -295,14 +358,54 @@ impl Channel for Link {
             self.room();
         }
     }
+}
+
+impl Channel for Link {
+    fn call(&mut self, request: &[u8], answer: &mut Vec<u8>) {
+        self.asker().call(request, answer);
+    }
+
+    type Asking = Asking;
+
+    fn start(&mut self, request: Vec<u8>, answer: Vec<u8>) -> Asking {
+        let Some(asker) = self.asker.take() else {
+            super::fail("two questions to the service at once");
+        };
+        // Free: `finish` had it after the last one.
+        let asks = ASKS.take();
+        let away = NonNull::from(Box::leak(Box::new(Away {
+            asker,
+            request,
+            answer,
+        })));
+        self.away = Some(away);
+        Asking { away, _asks: asks }
+    }
+
+    fn finish(&mut self) -> (Vec<u8>, Vec<u8>) {
+        let Some(away) = self.away.take() else {
+            super::fail("no question to the service");
+        };
+        drop(ASKS.take());
+        // SAFETY: from `Box::leak` in `start`, and the thread that used it has given `ASKS` back.
+        let away = unsafe { Box::from_raw(away.as_ptr()) };
+        let Away {
+            asker,
+            request,
+            answer,
+        } = *away;
+        self.asker = Some(asker);
+        (request, answer)
+    }
 
     type Direct = direct::Shared;
 
     fn join(&mut self, pipe: Pipe) -> Option<direct::Shared> {
         let mut got = [None, None];
-        self.ask(DIRECT, &[&pipe.to_le_bytes()], None, |_, caps| {
-            got = [caps.next(), caps.next()].map(|cap| cap.map(OwnedHandle::from_received));
-        });
+        self.asker()
+            .ask(DIRECT, &[&pipe.to_le_bytes()], None, |_, caps| {
+                got = [caps.next(), caps.next()].map(|cap| cap.map(OwnedHandle::from_received));
+            });
         let [memory, other] = got;
         direct::Shared::new(memory?, other)
     }
@@ -324,15 +427,8 @@ pub struct Shared {
 
 impl Shared {
     pub fn new(service: Handle, wake: Handle, pid: u32, disk: Disk<FileService>) -> Shared {
-        let link = Link {
-            service: Endpoint(service),
-            first: true,
-            buffer: Box::new([0; MAX_MESSAGE]),
-            room: None,
-            asked: false,
-        };
         Shared {
-            member: Member::new(link, pid),
+            member: Member::new(Link::new(service, true), pid),
             disk,
             wake: Notification(wake),
             alone: true,
@@ -344,15 +440,8 @@ impl Shared {
     /// In a copy of the process, with what it got. If that is no way to the files, the process is confined from the
     /// start.
     pub fn became(&mut self, service: Handle, wake: Handle, pid: u32, files: Option<Folders>) {
-        let link = Link {
-            service: Endpoint(service),
-            first: false,
-            buffer: Box::new([0; MAX_MESSAGE]),
-            room: None,
-            asked: false,
-        };
         // What the last one shared with others is not here. Its handles mean something else now, and are not closed.
-        self.member = Member::new(link, pid);
+        self.member = Member::new(Link::new(service, false), pid);
         direct::forget_all();
         self.wake = Notification(wake);
         match files {
@@ -407,8 +496,8 @@ impl Shared {
         self.alone && !self.member.has_servers()
     }
 
-    pub fn link(&mut self) -> &mut Link {
-        self.member.channel_mut()
+    pub fn link(&mut self) -> &mut Asker {
+        self.member.channel_mut().asker()
     }
 
     /// There is no process for the program in `process`, which ends as if it was killed.

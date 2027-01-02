@@ -38,6 +38,17 @@ Everything else (names, `stat`, pipes, memory files, `sendfile`, `recvmmsg`, `O_
 | `execve`, or locks the program in | Whoever takes capabilities away from the process first waits until no question is under way. The thread's answer is dropped or, if the program goes on, used: the question was allowed when it was asked. |
 | `fork` | The copy has no such thread. It wipes the jobs, and does not close their capabilities, which are numbers in the other process. |
 
+### The service for Linux programs
+
+After every call a thread tells the service for Linux programs what it did, and asks what is new for the threads that sleep. These questions are asked without the lock too, one at a time:
+
+- **The order stays.** There is one question on its way at most. Whoever has to ask something else first waits for its answer and uses it, and only then asks.
+- **The caller still waits.** A thread goes on in the program only when the service has heard what it did.
+- **What was known does not count meanwhile.** As long as the question is on its way, the library knows nothing of what the service said before. So an answer never brings back what was read, closed or changed while it was on its way.
+- **Somebody always looks.** A thread that finds a question on its way wakes only those that can go on without the service's word, for example for a futex. The one that asked looks for all when it has the answer. If another one uses that answer first, it wakes those that it is about before it asks again.
+
+What a thread does through memory that it shares with the other end of a pipe, through a futex, or with files on the disk does not wait for such a question. Questions inside a call, such as a write to another program's socket, still hold the lock.
+
 ## Measured
 
 A film of 1080p from a server that sends at 1.25 times its bitrate, on the same ThinkPad, two starts each. The pictures that Firefox showed in the first 60 seconds:
@@ -60,4 +71,4 @@ gain: that machine is a virtual one inside another there, and takes the processo
 ## What not
 
 - No finer locks inside the library. Its state is one, and it is checked as one.
-- No question without the lock whose order with others matters to the service for the programs (holding, releasing, copies of processes).
+- No two questions at once to the service for the programs: their order matters there (holding, releasing, copies of processes).
