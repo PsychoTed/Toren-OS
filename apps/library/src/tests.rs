@@ -433,6 +433,28 @@ fn an_old_app_is_updated_alone_or_with_the_others() {
 }
 
 #[test]
+fn a_translation_that_is_missing_is_no_newer_version() {
+    let mut test = Test::with_list("en");
+    let old = format!("{MAILER}outdated 3000000\nonly-language\n");
+    test.world.0.borrow_mut().installed = old;
+    test.world.0.borrow_mut().now = Some(works(Work::Looks, ""));
+    test.click("Update the list");
+    test.goes_on(Now {
+        installed: 1,
+        ..ready()
+    });
+    test.click("Installed (1)");
+    assert_eq!(
+        test.rows("Apps"),
+        ["Mailer, Read and write letters, Translation to fetch"]
+    );
+    assert!(test.shows("Translations to fetch: 1"));
+    test.press(ENTER);
+    assert!(test.shows("The translation to your language is not here yet: 3 MB to fetch."));
+    assert!(test.shows("Update"));
+}
+
+#[test]
 fn what_happened_is_said_until_the_user_goes_on() {
     let mut test = Test::with_list("en");
     test.press(ENTER);

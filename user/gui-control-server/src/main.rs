@@ -545,6 +545,7 @@ mod target {
             }),
             launch_focus: LaunchFocus::default(),
             start_note: Default::default(),
+            told_coming: false,
             started: super::installed::Started::EMPTY,
             without_proton: None,
             start_ticket: 0,
@@ -770,6 +771,10 @@ mod target {
             }
             worker.ok()
         });
+        // Before the menu is opened: the user is to hear of programs that are still to be fetched.
+        if let Some(installed) = installed.as_mut() {
+            let _ = installed.look();
+        }
         let mut wifi = wifi.and_then(|service| {
             let worker = WifiWorker::start(service, notification);
             if worker.is_err() {
@@ -910,7 +915,7 @@ mod target {
                     None
                 } else {
                     let deadline = pixels.expire_notice()?;
-                    if pixels.say_update()? {
+                    if pixels.say_coming()? || pixels.say_update()? {
                         pixels.expire_notice()?
                     } else {
                         deadline
@@ -4329,6 +4334,8 @@ mod target {
     const SKIPPED: &str = "system-files-skipped";
     /// A driver is about to be fetched, and nobody was asked (`drivers_worker`).
     const FETCHES: &str = "driver-fetched";
+    /// What was chosen when Toren was installed is fetched now, or when there is a network.
+    const COMING: &str = "programs-coming";
     /// Longer than the notice of an app: these come while the desktop starts.
     const SKIPPED_NS: u64 = 20_000_000_000;
 
@@ -4686,6 +4693,8 @@ mod target {
         launch_focus: LaunchFocus,
         /// What the desktop says while an installed app starts.
         start_note: super::start_note::StartNote,
+        /// The user has heard that programs are still to be fetched.
+        told_coming: bool,
         /// Which windows are of installed apps.
         started: super::installed::Started,
         /// The program that the menu asks about Proton for, or asked last: its id and its name.
@@ -6554,16 +6563,37 @@ mod target {
             Ok(())
         }
 
-        /// Say what there is to say about updates, when nothing else is in the way: not over a film. Returns whether it did.
+        /// Whether the notice would be in nobody's way: not over another one, and not over a film.
+        fn is_free_for_notice(&self) -> bool {
+            self.managed.as_deref().is_some_and(|managed| {
+                managed.notice.is_none() && managed.layout.fullscreen_top().is_none()
+            })
+        }
+
+        /// Say once after each start that programs are still to be fetched, and where to follow them. Returns whether it did.
+        fn say_coming(&mut self) -> Result<bool, Error> {
+            let is_due = self.managed.as_deref().is_some_and(|managed| {
+                let menu = managed.menu.as_ref();
+                !managed.told_coming && menu.is_some_and(|menu| menu.apps.any_waits())
+            });
+            if !is_due || !self.is_free_for_notice() {
+                return Ok(false);
+            }
+            self.show_notice(COMING, "", SKIPPED_NS, true)?;
+            if let Some(managed) = self.managed.as_deref_mut() {
+                managed.told_coming = true;
+            }
+            let _ = debug_write("gui-desktop: says that programs are fetched\n");
+            Ok(true)
+        }
+
+        /// Say what there is to say about updates, when nothing else is in the way. Returns whether it did.
         fn say_update(&mut self) -> Result<bool, Error> {
             use super::update_note::{BLIND, NEWER, SHOW_NS, waiting};
             use core::fmt::Write;
             use toren_update::watch::Status;
             let status = waiting(false);
-            let is_free = |managed: &Managed| {
-                managed.notice.is_none() && managed.layout.fullscreen_top().is_none()
-            };
-            if status == Status::Quiet || !self.managed.as_deref().is_some_and(is_free) {
+            if status == Status::Quiet || !self.is_free_for_notice() {
                 return Ok(false);
             }
             let mut what = TextLine {

@@ -432,7 +432,8 @@ Compressing some of them would make free memory that nobody could be given.
   others and the system go on.
 - **`process_clone`** brings the program's pages back first, since both will have them.
 
-`mem` shows how much room there is, how much is used and how much programs have there. The QEMU cases `swap`, `swap-nvme` and `swap-fails` run programs
+`mem` shows how much room there is, how much is used and how much programs have there. With a disk to swap to, memory that programs have asked for and not
+touched yet is among what they have, and free all the same: `mem` says beside "Used" how much "more is promised". The QEMU cases `swap`, `swap-nvme` and `swap-fails` run programs
 that need 600 MiB in a computer with 512, and look on the disk for what the programs had in memory.
 
 ## Changing access (`mem_protect`, ABI 0.48)

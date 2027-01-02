@@ -503,29 +503,42 @@ impl Shell {
         self.label(Msg::MemFree, 26);
         out!(self, "{:>7} MiB\n", mib(free));
         self.label(Msg::MemUsed, 26);
-        out!(self, "{:>7} MiB\n", mib(total.saturating_sub(free)));
+        let used = total.saturating_sub(free);
+        out!(self, "{:>7} MiB", mib(used));
+        // With a disk to swap to, what programs have asked for and not touched yet is theirs below, and still free here.
+        let promised =
+            mib((sum(80).saturating_add(sum(88)).saturating_add(sum(104))).saturating_sub(used));
+        if promised > 0 {
+            out!(self, "  ({promised} MiB {})", self.t(Msg::MemPromised));
+        }
+        out!(self, "\n");
         self.label(Msg::MemPrograms, 26);
         out!(self, "{:>7} MiB\n", mib(sum(104)));
         self.label(Msg::MemSystem, 26);
         out!(
             self,
-            "{:>7} MiB  ({} {} MiB, {} {} MiB)\n",
+            "{:>7} MiB  ({} MiB {})\n",
             mib(sum(80).saturating_add(sum(88))),
-            self.t(Msg::MemOfWhichPrograms),
-            mib(sum(88)),
-            self.t(Msg::MemReserve),
-            mib(sum(112))
+            mib(sum(112)),
+            self.t(Msg::MemReserve)
         );
+        self.label(Msg::MemOfWhichPrograms, 26);
+        out!(self, "{:>7} MiB\n", mib(sum(88)));
         if let Some(swap) = records.clone().find(|r| r.tag == 5) {
             self.label(Msg::MemSwap, 26);
             out!(
                 self,
-                "{:>7} MiB  ({} MiB {}, {} MiB {})\n",
+                "{:>7} MiB  ({} MiB {})\n",
                 mib(swap.u64(0)),
                 mib(swap.u64(24)),
-                self.t(Msg::MemSwapUsed),
+                self.t(Msg::MemSwapUsed)
+            );
+            self.label(Msg::MemStowed, 26);
+            out!(
+                self,
+                "{:>7} MiB  ({})\n",
                 mib(swap.u64(8)),
-                self.t(Msg::MemStowed)
+                self.t(Msg::MemStowedWhere)
             );
         }
         self.label(Msg::MemHeap, 26);
