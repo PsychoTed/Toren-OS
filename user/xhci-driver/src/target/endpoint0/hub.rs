@@ -332,6 +332,8 @@ pub(in crate::target) fn service(
         .flatten()
         .filter_map(ActiveSlot::hub)
         .any(Hub::any_in_reset);
+    ports.turns.hub = resetting;
+    resetting |= !ports.turns.is_free();
     for index in 0..MAX_SLOTS {
         let Some(slot) = slots[index].as_mut() else {
             continue;
@@ -383,6 +385,7 @@ pub(in crate::target) fn service(
                 }
                 Step::Reset => {
                     resetting = true;
+                    ports.turns.hub = true;
                     state.attempts[entry] = 0;
                     match slot.hub_request(
                         io,
@@ -430,6 +433,7 @@ pub(in crate::target) fn service(
             continue;
         }
         if let Some((port, speed)) = ready {
+            ports.turns.hub = true;
             *wake = now;
             return enumerate_child(
                 io,

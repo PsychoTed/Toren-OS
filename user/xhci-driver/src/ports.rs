@@ -13,6 +13,8 @@ const WARM_RESET_CHANGE: u32 = 1 << 19;
 const DEBOUNCE_NS: u64 = 100_000_000;
 const RESET_TIMEOUT_NS: u64 = 200_000_000;
 const RESET_RECOVERY_NS: u64 = 10_000_000;
+/// How long a device waits before it asks again whether its port may be reset.
+const TURN_NS: u64 = 10_000_000;
 const PORT_RW_STATE: u32 = (0xf << 5) | PORT_POWER | (3 << 14) | (7 << 25);
 const SUPPORTED_PROTOCOL: u32 = 2;
 const USB_PROTOCOL_NAME: u32 = u32::from_le_bytes(*b"USB ");
@@ -34,6 +36,58 @@ pub fn power_write(hccparams1: u32, portsc: u32) -> Option<u32> {
 
 pub fn acknowledge(status: u32) -> Option<u32> {
     (status & CHANGE_FLAGS != 0).then_some(status & (PORT_RW_STATE | CHANGE_FLAGS))
+}
+
+/// Turns a USB 2 port off: its device hears nothing more, and answers nothing, until the port is reset.
+pub fn disable_write(status: u32) -> Option<u32> {
+    (status & ENABLED != 0).then_some((status & PORT_RW_STATE) | ENABLED)
+}
+
+/// Whose turn it is among the USB 2 devices on the root ports. After a reset a device answers at address 0 until it has
+/// got its own address, and a controller is not defined with two such devices at once (xHCI 1.2, 5.4.3.4; Linux'
+/// address0 lock). On an HP 17-ak0xx none of the two was found then (DOS-378).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Turns {
+    /// One bit for each port whose device has been reset and not been set up since.
+    unaddressed: u64,
+    /// During the scan at the start: the only port that may be reset, 0 for none.
+    scan: Option<usize>,
+    /// The same as `unaddressed` for a port of a hub.
+    pub hub: bool,
+}
+
+impl Turns {
+    /// `port` from 1.
+    pub fn may_reset(&self, port: usize) -> bool {
+        self.unaddressed == bit(port)
+            || !self.hub && self.unaddressed == 0 && self.scan.is_none_or(|turn| turn == port)
+    }
+
+    /// The device on `port` has been reset and not been set up since.
+    pub fn is_waiting(&self, port: usize) -> bool {
+        self.unaddressed & bit(port) != 0
+    }
+
+    pub fn is_free(&self) -> bool {
+        self.unaddressed == 0
+    }
+
+    pub fn scan(&mut self, port: Option<usize>) {
+        self.scan = port;
+    }
+
+    pub fn reset(&mut self, port: usize) {
+        self.unaddressed |= bit(port);
+    }
+
+    /// The device has its address, or is gone or turned off.
+    pub fn done(&mut self, port: usize) {
+        self.unaddressed &= !bit(port);
+    }
+}
+
+fn bit(port: usize) -> u64 {
+    1 << ((port - 1) % MAX_PORTS)
 }
 
 /// Read back after acknowledgement to collect changes raised meanwhile.
@@ -102,6 +156,15 @@ impl PortState {
 
     pub fn recovery_pending(self) -> bool {
         matches!(self, Self::Recover(_))
+    }
+
+    /// Not this port's turn to be reset: a device that would be reset now waits a little longer.
+    pub fn wait_for_turn(&mut self, now: u64) {
+        if let Self::Debounce(at) = self
+            && now >= *at
+        {
+            *at = now.saturating_add(TURN_NS);
+        }
     }
 
     /// Resets the port although its device is in order, so that the device forgets what it has been told. It then comes back like one
@@ -258,6 +321,46 @@ mod tests {
         );
         assert_eq!(power_write(0, state), None);
         assert_eq!(power_write(PORT_POWER_CONTROL, state | PORT_POWER), None);
+    }
+
+    #[test]
+    fn one_usb2_device_at_address_0() {
+        let attached = CONNECTED | PORT_POWER;
+        let mut turns = Turns::default();
+        // The scan lets nobody in before it has come to the port.
+        turns.scan(Some(0));
+        assert!(!turns.may_reset(7));
+        turns.scan(Some(7));
+        assert!(turns.may_reset(7) && !turns.may_reset(8));
+        turns.scan(None);
+        turns.reset(7);
+        // Its own port can be reset again, for another try.
+        assert!(turns.may_reset(7) && !turns.may_reset(8) && !turns.is_free());
+        let mut other = PortState::Debounce(5);
+        other.wait_for_turn(4);
+        assert!(matches!(other, PortState::Debounce(5)));
+        other.wait_for_turn(5);
+        assert_eq!(other.observe(2, attached, 5), Action::None);
+        turns.done(7);
+        assert!(turns.may_reset(8) && turns.is_free());
+        assert_eq!(
+            other.observe(2, attached, 5 + TURN_NS),
+            Action::Reset(PORT_POWER | RESET)
+        );
+        turns.hub = true;
+        assert!(!turns.may_reset(8));
+        // The last port has a bit of its own.
+        turns.reset(MAX_PORTS);
+        turns.done(1);
+        assert!(!turns.is_free());
+    }
+
+    #[test]
+    fn a_port_is_turned_off_and_nothing_else() {
+        let up = CONNECTED | ENABLED | PORT_POWER;
+        // The change flags are cleared by writing them, so they are not.
+        assert_eq!(disable_write(up | CHANGE_FLAGS), Some(PORT_POWER | ENABLED));
+        assert_eq!(disable_write(CONNECTED | PORT_POWER), None);
     }
 
     #[test]
