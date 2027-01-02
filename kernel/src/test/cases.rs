@@ -42,7 +42,7 @@ const DRIVER_VM_REFUSED: u8 = 179;
 /// The choice of network cards, while the driver VM runs.
 const DRIVER_VM_CARDS: u8 = 178;
 /// A driver package, with the sound guest as what it consists of.
-const DRIVER_VM_PACKAGE: u8 = 177;
+const DRIVER_VM_PACKAGE: u8 = 174;
 /// `test=install_*`: how to type the confirmation code, and the exit code
 /// the installer must give for it.
 #[derive(Clone, Copy, PartialEq, Eq)]
