@@ -29,6 +29,8 @@ LINUX = "https://github.com/gregkh/linux"
 UBUNTU = "https://archive.ubuntu.com/ubuntu"
 # The release whose packages the scripts unpack, later ones first.
 SUITES = ("resolute-updates", "resolute")
+# The maintainer of Linux's stable versions, Greg Kroah-Hartman. The fingerprint is on https://www.kernel.org/signature.html, and linux-key.asc is the key.
+MAINTAINER = "647F28654894E3BD457199BE38DBBDC86092693E"
 KEYS = "/usr/share/keyrings/ubuntu-archive-keyring.gpg"
 
 
@@ -53,6 +55,43 @@ def numbers(version):
     return [int(part) for part in version.split(".")]
 
 
+def signed_tag(tag, name):
+    """The commit that `tag`, a tag object of git, gives the name `name`, if Linux's maintainer has signed it."""
+    at = tag.find(b"-----BEGIN PGP SIGNATURE-----")
+    if at < 0:
+        fail(f"{name} is not signed")
+    with tempfile.TemporaryDirectory() as folder:
+        text, signature, key = (Path(folder) / part for part in ("text", "signature", "key"))
+        text.write_bytes(tag[:at])
+        signature.write_bytes(tag[at:])
+        subprocess.run(["gpg", "--homedir", folder, "--quiet", "--dearmor", "--output", key, HERE / "linux-key.asc"], check=True)
+        told = subprocess.run(["gpgv", "--status-fd", "1", "--keyring", key, signature, text], capture_output=True, text=True)
+    good = re.findall(r"^\[GNUPG:\] GOODSIG ", told.stdout, re.M)
+    signers = re.findall(r"^\[GNUPG:\] VALIDSIG .* ([0-9A-F]{40})$", told.stdout, re.M)
+    if told.returncode or len(good) != 1 or signers != [MAINTAINER]:
+        fail(f"{name} is not signed by {MAINTAINER}: {told.stderr}")
+    head = re.match(r"object ([0-9a-f]{40})\ntype commit\ntag (\S+)\n", tag.decode())
+    if not head or head[2] != name:
+        fail(f"{name}: the signature is for another tag")
+    return head[1]
+
+
+def archive_sum(version):
+    """The SHA-256 of the archive that fetch-source.sh gets, unpacked: made here from the signed tag, and GitHub's is the same, byte for byte."""
+    name = f"v{version}"
+    with tempfile.TemporaryDirectory() as folder:
+        def git(*command, **more):
+            return subprocess.run(["git", "-C", folder, *command], check=True, stdout=subprocess.PIPE, **more).stdout
+        git("init", "--quiet", "--bare")
+        git("fetch", "--quiet", "--depth", "1", LINUX, f"refs/tags/{name}:refs/tags/{name}")
+        commit = signed_tag(git("cat-file", "tag", name), name)
+        with subprocess.Popen(["git", "-C", folder, "archive", "--format=tar", f"--prefix=linux-{version}/", commit], stdout=subprocess.PIPE) as made:
+            digest = hashlib.file_digest(made.stdout, "sha256")
+        if made.returncode:
+            fail(f"no archive of {name}")
+    return digest.hexdigest()
+
+
 def linux():
     """A newer Linux of the same line -> its version."""
     text = SOURCE.read_text()
@@ -65,13 +104,8 @@ def linux():
     newest = max(found, key=numbers)
     if numbers(newest) <= numbers(ours):
         return None
-    digest = hashlib.sha256()
-    with urllib.request.urlopen(f"https://codeload.github.com/gregkh/linux/tar.gz/refs/tags/v{newest}", timeout=120) as answer:
-        with gzip.open(answer) as archive:
-            while block := archive.read(1 << 20):
-                digest.update(block)
     text = swap(text, rf"^version={re.escape(ours)}$", f"version={newest}")
-    SOURCE.write_text(swap(text, r"^sum=[0-9a-f]{64}$", f"sum={digest.hexdigest()}"))
+    SOURCE.write_text(swap(text, r"^sum=[0-9a-f]{64}$", f"sum={archive_sum(newest)}"))
     return newest
 
 
@@ -85,6 +119,9 @@ def packages():
             release = subprocess.run(["gpgv", "--quiet", "--keyring", KEYS, "--output", "-", signed.name], capture_output=True, text=True)
         if release.returncode:
             fail(f"{suite} is not signed by Ubuntu: {release.stderr}")
+        # An old list of another suite is signed too.
+        if not re.search(rf"^Suite: {re.escape(suite)}$", release.stdout, re.M):
+            fail(f"the list of {suite} is for another suite")
         name = "main/binary-amd64/Packages.gz"
         # The SHA-256 is the only one that long.
         listed = re.search(rf"^ ([0-9a-f]{{64}}) +\d+ {re.escape(name)}$", release.stdout, re.M)
@@ -98,6 +135,12 @@ def packages():
     return found
 
 
+def check_newer(maker, new, ours):
+    """Ubuntu's list must never bring an older version back, which could have known faults."""
+    if subprocess.run(["dpkg", "--compare-versions", new, "gt", ours]).returncode:
+        fail(f"linux-firmware-{maker}: Ubuntu has {new}, which is not newer than {ours}")
+
+
 def firmware():
     """Newer firmware -> what changed."""
     ubuntu = packages()
@@ -108,8 +151,8 @@ def firmware():
             fail(f"Ubuntu has no firmware of {maker}")
         version, sum_ = ubuntu[maker]
         parts = re.fullmatch(r"(\d{8}\.git[0-9a-f]+)-0ubuntu([0-9.]+)", version)
-        if not parts:
-            fail(f"linux-firmware-{maker} has the unknown version {version}")
+        if not parts or not re.fullmatch(r"[0-9a-f]{64}", sum_):
+            fail(f"linux-firmware-{maker} has the unknown version {version} or checksum {sum_}")
         return parts[1], parts[2], sum_
 
     text = FIRMWARE.read_text()
@@ -121,6 +164,7 @@ def firmware():
     for maker, revision, sum_ in makers:
         version, new, new_sum = newest(maker)
         if (version, new, new_sum) != (ours, revision, sum_):
+            check_newer(maker, f"{version}-0ubuntu{new}", f"{ours}-0ubuntu{revision}")
             text = swap(text, rf"^fetch {re.escape(maker)} \S+ [0-9a-f]{{64}}$", f"fetch {maker} {new} {new_sum}")
             changed.append(f"{maker} {version}-{new}")
     FIRMWARE.write_text(swap(text, r"^version=\S+$", f"version={versions.pop()}"))
@@ -129,6 +173,7 @@ def firmware():
     version, new, new_sum = newest("nvidia-graphics")
     old = re.search(r"^sum=([0-9a-f]{64})$", text, re.M)[1]
     if old != new_sum:
+        check_newer("nvidia-graphics", f"{version}-0ubuntu{new}", re.search(r"\$\{package\}_(\S+)_all\.deb", text)[1])
         text = swap(text, r"^sum=[0-9a-f]{64}$", f"sum={new_sum}")
         text = swap(text, r"\$\{package\}_\S+_all\.deb", f"${{package}}_{version}-0ubuntu{new}_all.deb")
         GRAPHICS_FIRMWARE.write_text(text.replace("# This one has run on an RTX 2060.\n", "# Not tried on a real card yet.\n"))
@@ -184,4 +229,5 @@ def main():
             sys.exit(__doc__)
 
 
-main()
+if __name__ == "__main__":
+    main()

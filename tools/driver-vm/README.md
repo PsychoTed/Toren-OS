@@ -121,6 +121,8 @@ Needs `gcc`, `make`, `flex`, `bison`, `bc`, `cpio`, the headers of libelf and Op
 | `packages/`, `build-graphics-release.sh`, `licenses-graphics.txt` | The driver package for NVIDIA's cards: what main publishes, and how it is built |
 | `try-package.sh` | Starts that package in plain QEMU, without a card |
 | `update.py` | Finds the newest Linux and firmware, and writes versions, checksums and release names, for `driver-update.yml` |
+| `linux-key.asc` | The key of Linux's stable maintainer: `update.py` takes only versions that are signed with it |
+| `apply-change.sh`, `test-update.py` | What that job may change in the repository, and the tests of it and of the signature |
 | `devices/`, `device-list.py` | Which PCI devices each guest has drivers for |
 | `build-release.sh`, `licenses.txt` | The whole guest, its source and its licenses |
 | `build-test-guest.sh` | After it: the same guest with the imitated access point, and the one that attacks |

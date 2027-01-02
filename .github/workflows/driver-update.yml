@@ -72,7 +72,8 @@ jobs:
         with:
           name: looked
           path: build/looked
-      - run: git apply build/looked/change.patch
+      # Into the index, so that what this job changes can be told apart from it.
+      - run: git apply --index build/looked/change.patch
       - uses: ./.github/actions/remove-microsoft-apt-source
       - name: Tools
         # The same as in driver-vm.yml and driver-package.yml: another compiler or library gives other checksums than those check for.
@@ -119,8 +120,13 @@ jobs:
       - uses: actions/checkout@v6
       - uses: actions/download-artifact@v7
         with:
-          name: ${{ needs.look.outputs.build == 'true' && 'built' || 'looked' }}
-          path: change
+          name: looked
+          path: change/looked
+      - uses: actions/download-artifact@v7
+        if: needs.look.outputs.build == 'true'
+        with:
+          name: built
+          path: change/built
       - name: Open the pull request, or renew the one that is open
         env:
           GH_TOKEN: ${{ github.token }}
@@ -129,16 +135,15 @@ jobs:
         run: |
           set -euo pipefail
           branch=automatic/driver-update
-          patch=$RUNNER_TEMP/change.patch
-          mv change/change.patch "$patch"
-          rmdir change
-          # Only versions, checksums and lists: a patch of anything else does not apply.
-          git apply --numstat "$patch" | cut -f 3 > files.txt
-          if grep -vE '^tools/driver-vm/(fetch-source\.sh|fetch-firmware\.sh|fetch-graphics-firmware\.sh|guest\.txt|image\.txt|packages/graphics-nvidia\.txt|devices/(network|sound|graphics)\.txt)$' files.txt; then
-            echo "::error::The change has other files than it should"; exit 1
+          mv change "$RUNNER_TEMP/change"
+          change() { tools/driver-vm/apply-change.sh "$RUNNER_TEMP/change/$1/change.patch" "${@:2}"; }
+          # What main runs after the merge comes from the job `look`, which runs nothing that it downloads. What was built brings only data.
+          if [ "$BUILT" = true ]; then
+            change looked tools/driver-vm/fetch-source.sh tools/driver-vm/fetch-firmware.sh tools/driver-vm/fetch-graphics-firmware.sh
+            change built tools/driver-vm/guest.txt tools/driver-vm/packages/graphics-nvidia.txt tools/driver-vm/devices/{network,sound,graphics}.txt
+          else
+            change looked tools/driver-vm/image.txt
           fi
-          rm files.txt
-          git apply "$patch"
           if [ "$BUILT" = true ]; then
             title="Driver VM: newer Linux and firmware"
             next="When this is merged, main publishes the new guest and the new driver package. The next run then lets the images have the guest."
@@ -155,8 +160,10 @@ jobs:
           git push -q --force origin "$branch"
           printf '%s\n\n%s\n\n%s\n' "Made by driver-update.yml, not by a person." "$(sed 's/^/- /' <<< "$WHAT")" \
             "$next Its tests start with \"Approve workflows to run\" below. Nothing here has run on a real computer." > "$RUNNER_TEMP/body.md"
-          if [ -n "$(gh pr list --head "$branch" --state open --json number --jq '.[].number')" ]; then
-            gh pr edit "$branch" --title "$title" --body-file "$RUNNER_TEMP/body.md"
+          # A fork can have a branch of this name.
+          open=$(gh pr list --head "$branch" --state open --json number,isCrossRepository --jq '.[] | select(.isCrossRepository | not) | .number')
+          if [ -n "$open" ]; then
+            gh pr edit "$open" --title "$title" --body-file "$RUNNER_TEMP/body.md"
           else
             gh pr create --head "$branch" --base main --title "$title" --body-file "$RUNNER_TEMP/body.md"
           fi
