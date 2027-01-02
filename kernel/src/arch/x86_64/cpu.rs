@@ -27,6 +27,12 @@ fn max_ext_leaf() -> u32 {
     cpuid(0x8000_0000, 0)[0]
 }
 
+/// The end of the physical addresses that the CPU can have. 36 bits for one that does not say.
+pub fn physical_limit() -> u64 {
+    let bits = if max_ext_leaf() >= 0x8000_0008 { cpuid(0x8000_0008, 0)[0] & 0xff } else { 36 };
+    1 << bits.clamp(32, 52)
+}
+
 pub(super) const IA32_SPEC_CTRL: u32 = 0x48;
 const IA32_PRED_CMD: u32 = 0x49;
 const IA32_ARCH_CAPABILITIES: u32 = 0x10a;

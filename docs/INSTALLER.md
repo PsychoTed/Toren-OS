@@ -632,6 +632,8 @@ sections above describe. Both use the same installer, `user/installer`, with the
   does not answer. The list of apps comes first, so that the app library has something to show meanwhile, and Proton, by far the largest, last. Until a program is here, the Apps menu has it with "(being fetched)"
   after its name, and a click opens the app library, which says how far it is. The last page of the installer tells about this. What the user installs or removes meanwhile goes first. One that the user stops, or that
   does not exist any more, is not tried again.
+* **Updates:** on the same page is a box that is ticked from the start: whether the installed Toren looks for a newer version by itself, once a day (John, 2027-01-01; [ADR-0058](adr/0058-updates-without-erasing-the-disk.md) section 8).
+  The installer writes it as `updates.check` with the other settings. An installation by commands does not ask, and leaves it off; Settings has the switch.
 * **A USB disk and the stick itself:** "Install Toren OS on a USB disk" and "Set up Toren OS on this stick" open the same window, with one disk to choose and no driver for
   the disks inside the computer (the two sections below). The same entries with "(text)" have the commands. On the stick only the whole of it can be chosen, and the window says that the installer on it is erased.
 * Left to do: an account with a name; driver packages; updating is still text.

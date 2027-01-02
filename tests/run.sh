@@ -431,7 +431,7 @@ with open(sys.argv[1], "r+b") as file:
     [[ "$value" = @(driver_vm_sound|driver_vm_attack_sound) ]] && cmdline+=" sound-tone=5:1024,512"
     # What Linux says is in the hardware log, which this shows on the screen.
     [[ "$value" = @(driver_vm_usb|driver_vm_pci|driver_vm_attack*|driver_vm_sound) ]] && cmdline+=" hwlog"
-    printf 'timeout: 0\n\n/Toren OS (test)\n    protocol: limine\n    path: boot():/boot/kernel\n    kaslr: yes\n    randomise_hhdm_base: no\n    cmdline: %s\n' \
+    printf 'timeout: 0\n\n/Toren OS (test)\n    protocol: limine\n    path: boot():/boot/kernel\n    kaslr: yes\n    cmdline: %s\n' \
         "$cmdline" > "$dir/boot/limine/limine.conf"
     # The install and update boots get exactly the programs of the real boot entry, so a disk
     # driver missing there fails its case (DOS-263).
@@ -1930,7 +1930,7 @@ sys.exit(0 if ok else 1)
         fi
         [[ -z "$wrong" ]] || boots_ok=0
         if [[ "$boots_ok" = 1 ]]; then
-            printf 'timeout: 0\n\n/Toren OS (test)\n    protocol: limine\n    path: boot():/boot/kernel\n    kaslr: yes\n    randomise_hhdm_base: no\n    cmdline: test=tfs_disk\n    module_path: boot(1):/toren/boot.conf\n' > "$conf"
+            printf 'timeout: 0\n\n/Toren OS (test)\n    protocol: limine\n    path: boot():/boot/kernel\n    kaslr: yes\n    cmdline: test=tfs_disk\n    module_path: boot(1):/toren/boot.conf\n' > "$conf"
             for m in $(mdir -b -i "$esp" ::/boot/user); do
                 printf '    module_path: boot():/boot/user/%s\n' "${m##*/}" >> "$conf"
             done

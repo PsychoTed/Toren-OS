@@ -1036,6 +1036,20 @@ fn serial_str(s: &str) {
     }
 }
 
+/// Keeps other text off the serial line until it is dropped. `None` if the console does not become free: its owner can be what
+/// failed, and then text that is mixed is better than none.
+pub fn hold() -> Option<impl Sized> {
+    const TRIES: u32 = 1 << 24;
+    for _ in 0..TRIES {
+        if let Some(console) = CONSOLE.try_lock() {
+            return Some(console);
+        }
+        arch::smp_poll();
+        core::hint::spin_loop();
+    }
+    None
+}
+
 /// The serial side of the console alone.
 struct Serial<'a>(&'a Console);
 

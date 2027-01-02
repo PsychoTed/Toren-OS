@@ -1116,6 +1116,8 @@ pub(crate) fn line(args: fmt::Arguments) {
         crate::println!("TEST: {}", args);
         return;
     }
+    // Else what a program says at the same time comes into the middle of it, and nobody finds the line (#1336).
+    let _whole = crate::console::hold();
     let _ = write!(Serial, "\r\nTEST: {}\r\n", args);
 }
 
