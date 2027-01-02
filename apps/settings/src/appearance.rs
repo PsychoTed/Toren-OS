@@ -5,7 +5,7 @@ use crate::card;
 use crate::icons::icon;
 use crate::{display, display::Display, export, ids};
 use crate::{locale, locale::Locale, logs::Logs, network, network::Network, time, time::Time};
-use crate::{protections, security, security::Security};
+use crate::{protections, security, security::Security, updates, updates::Updates};
 use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::vec;
@@ -47,6 +47,7 @@ pub enum Msg {
     Locale(locale::Msg),
     Network(network::Msg),
     Security(security::Msg),
+    Updates(updates::Msg),
     /// Open the list of what every app may do, and whether it opened.
     ShowRights,
     RightsShown(Result<(), PickError>),
@@ -61,6 +62,7 @@ pub enum Section {
     Locale,
     Network,
     Security,
+    Updates,
     Permissions,
     Logs,
 }
@@ -107,6 +109,9 @@ enum Picking {
     Import,
 }
 
+/// Network, Security and Updates. `None` without the log worker.
+pub type SystemPages<G> = (Option<Network<G>>, Option<Security<G>>, Option<Updates<G>>);
+
 /// `look` reads the theme settings in use, all from one revision.
 pub struct Page<L, W, G> {
     look: L,
@@ -123,6 +128,8 @@ pub struct Page<L, W, G> {
     network: Option<Network<G>>,
     /// Also from the log worker.
     security: Option<Security<G>>,
+    /// Also from the log worker.
+    updates: Option<Updates<G>>,
     /// `None` without the import worker: then the page only exports.
     worker: Option<W>,
     /// A job is running. The buttons stay on, so that they keep the focus.
@@ -152,7 +159,7 @@ where
         display: Option<Display<W>>,
         time: Option<Time<G>>,
         locale: Option<Locale<G>>,
-        (network, security): (Option<Network<G>>, Option<Security<G>>),
+        (network, security, updates): SystemPages<G>,
         logs: Option<G>,
     ) -> Self {
         let mut page = Self {
@@ -164,6 +171,7 @@ where
             locale,
             network,
             security,
+            updates,
             worker,
             busy: false,
             listing: false,
@@ -266,6 +274,9 @@ where
         }
         if self.security.is_some() {
             pages.push((Section::Security, ids::SECURITY));
+        }
+        if self.updates.is_some() {
+            pages.push((Section::Updates, ids::UPDATES));
         }
         if self.has_pages() {
             pages.push((Section::Permissions, ids::PERMISSIONS));
@@ -400,7 +411,8 @@ where
             || self.time.as_ref().is_some_and(Time::busy)
             || self.locale.as_ref().is_some_and(Locale::busy)
             || self.network.as_ref().is_some_and(|n| n.wishes.busy())
-            || self.security.as_ref().is_some_and(|s| s.wishes.busy());
+            || self.security.as_ref().is_some_and(|s| s.wishes.busy())
+            || self.updates.as_ref().is_some_and(Updates::busy);
         let mut timers = Vec::new();
         if asked {
             timers.push(every("worker", POLL, Msg::Poll));
@@ -460,6 +472,11 @@ where
                 {
                     security.update(security::Msg::Open);
                 }
+                if section == Section::Updates
+                    && let Some(updates) = &mut self.updates
+                {
+                    updates.update(updates::Msg::Open);
+                }
             }
             Msg::Enter => {
                 if self.section == Section::Time {
@@ -497,6 +514,11 @@ where
                     security.update(message);
                 }
             }
+            Msg::Updates(message) => {
+                if let Some(updates) = &mut self.updates {
+                    updates.update(message);
+                }
+            }
             Msg::ShowRights => {
                 self.rights = Status::None;
                 return Task::ShowRights;
@@ -519,6 +541,9 @@ where
                 }
                 if let Some(security) = &mut self.security {
                     security.poll();
+                }
+                if let Some(updates) = &mut self.updates {
+                    updates.poll();
                 }
                 if let Some(time) = &mut self.time {
                     time.poll();
@@ -649,6 +674,10 @@ where
             (Section::Security, ..) if let Some(security) = &self.security => {
                 page.extend(security.view());
                 security.status()
+            }
+            (Section::Updates, ..) if let Some(updates) = &self.updates => {
+                page.extend(updates.view());
+                &updates.status
             }
             (Section::Permissions, ..) => {
                 let show = line(ids::SHOW_RIGHTS, ids::SHOW_RIGHTS_HINT, Msg::ShowRights);

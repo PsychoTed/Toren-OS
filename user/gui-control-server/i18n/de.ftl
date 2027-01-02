@@ -149,6 +149,10 @@ linux-file-no-libraries = { $app } braucht Bibliotheken, die hier fehlen. Sie ko
 # Die eigenen Systemdateien werden weggelassen: Der Desktop hielt damit zweimal keine Minute (ADR-0064).
 system-files-skipped = Ihre eigenen Systemdateien sind außer Gebrauch: Der Desktop endete zweimal. Siehe System in Dateien.
 
+# Toren looks for updates by itself (ADR-0058). { $app } is the version, and then a number of days over 30.
+update-found = Toren OS { $app } ist verfügbar. Siehe Updates in Einstellungen.
+update-blind = Toren konnte seit { $app } Tagen nicht nach Updates suchen. Siehe Updates in Einstellungen.
+
 # The Wi-Fi panel under the tray's network icon. The name of the network comes after wifi-joined and wifi-joining, and under wifi-password.
 wifi-no-service = WLAN gibt es auf diesem Computer nicht
 wifi-broken = Der WLAN-Dienst antwortet nicht

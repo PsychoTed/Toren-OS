@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Protocol 12: ask the log worker (`user/shell`, without a console) about the hardware log and to
 //! save the logs on a USB stick (ADR-0046), and to save the settings of the clock (ADR-0057), the
-//! language and the keyboard layout. It asks for other protections likewise, and says what the kernel
+//! language, the keyboard layout and the look for updates (ADR-0058). It asks for other protections likewise, and says what the kernel
 //! says about them. No answer ever has a line of a log in it.
 use crate::{
     Barrier, Branches, HardwareClock, Key, Keymap, Language, NetworkCards, Threads, Value, Zone,
@@ -22,6 +22,7 @@ const LANGUAGE: u32 = 6;
 const KEYMAP: u32 = 7;
 const PROTECTION: u32 = 8;
 const SECURITY: u32 = 9;
+const UPDATES: u32 = 10;
 /// The longest file name.
 const NAME: usize = 160;
 /// Room for every request and reply.
@@ -49,6 +50,8 @@ pub enum Request {
     Protection(Threads, Barrier, Branches, NetworkCards),
     /// What the kernel says about its protections.
     Security,
+    /// Save whether Toren looks for updates by itself (ADR-0058 section 8).
+    Updates(bool),
 }
 
 impl Request {
@@ -88,6 +91,7 @@ impl Request {
                 }
             }
             (SECURITY, []) => Some(Self::Security),
+            (UPDATES, [on @ (0 | 1)]) => Some(Self::Updates(*on == 1)),
             _ => None,
         }
     }
@@ -107,6 +111,7 @@ impl Request {
                 &[threads as u8, barrier as u8, branches as u8, cards as u8],
             ),
             Self::Security => finish(buf, SECURITY, &[]),
+            Self::Updates(on) => finish(buf, UPDATES, &[on.into()]),
         }
     }
 }
@@ -187,7 +192,7 @@ pub enum Answer {
         kept: bool,
     },
     Save(Result<Name, Trouble>),
-    /// Whether a setting of the clock, the language or the keyboard was saved.
+    /// Whether a setting of the clock, the language, the keyboard or the updates was saved.
     Setting(bool),
     Protection(Protected),
     /// `sys_info`'s bits (docs/ABI.md, `SECURITY`); `None`: the kernel did not say.
@@ -335,6 +340,8 @@ mod tests {
                 NetworkCards::All,
             ),
             Request::Security,
+            Request::Updates(false),
+            Request::Updates(true),
         ] {
             let len = request.write(&mut buf).unwrap();
             assert_eq!(Request::decode(&buf[..len]), Some(request));

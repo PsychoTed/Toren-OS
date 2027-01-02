@@ -185,3 +185,13 @@ permissions-hint = Varje program kan få använda internet, ditt hemnätverk, lj
 show-rights = Visa alla appar
 show-rights-hint = Vad varje program får göra, i ett eget fönster
 error-permissions = Fönstret kunde inte öppnas. Försök igen.
+
+# The page about updates (ADR-0058). It is also the button that opens it.
+updates = Uppdateringar
+updates-hint = Toren kan fråga GitHub en gång om dagen vilken version som är den senaste. Det säger inget om dig, men GitHub ser din adress på internet, som alla webbplatser gör.
+updates-check = Leta efter uppdateringar av sig själv
+updates-quiet = Du hör ingenting så länge du har den senaste versionen. När det finns en nyare står det på en rad överst på skrivbordet. Har Toren inte kunnat leta på 30 dagar står det också där.
+# "update get" is what the user types, in every language.
+updates-install = Inget hämtas eller installeras av sig självt. Öppna terminalen och skriv "update get" för att installera en ny version. Du godkänner den innan något ändras.
+updates-no-key = Den här versionen av Toren har ingen nyckel att kontrollera svaren med, så den frågar ingen än. Ditt val sparas till de versioner som kan.
+updates-not-saved = Valet kunde inte sparas. Försök igen.

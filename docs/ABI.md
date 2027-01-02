@@ -850,10 +850,14 @@ three times; a call in progress then fails with `PEER_DEAD`.
 of the boot module `shell` without a console. It gets exactly `logs` (RECEIVE), `settings` (SEND),
 `system-info` (READ) and a `launcher` that allows operation 10 only. It answers whether the hardware log is
 on, turns it on or off and saves that choice, does what `log save` does, and saves the time zone and whether the
-computer's own clock has local time (ADR-0057; `toren_settings::logs`, protocol 12), and the language and the keyboard layout. It passes on
+computer's own clock has local time (ADR-0057; `toren_settings::logs`, protocol 12), the language and the keyboard layout, and whether Toren looks for updates (ADR-0058). It passes on
 wishes for other protections, of which less protection waits for the user (ADR-0028 section 8), and gives the first word of `SECURITY`. It never sends a line of a log. It ends with the app, after a save that is going on. A
 crashed worker is started again as the import worker is. The first desktop of a boot also starts one that
 nobody can ask, to apply the saved choice.
+
+**News of updates (ABI `desktop-updates`).** The managed compositor gets `updates`: SEND to the program `update-check` beside it, not transferable. An empty call is
+answered with 20 bytes, five little-endian `u32`: 0 nothing, 1 a newer version or 2 no check for so many days; the days; and the version's three numbers
+(`toren_update::watch::Status`). The program may be waiting for the network, so the compositor asks from a thread of its own. Without a key for notices it has ended, and the call fails.
 
 **Wi-Fi from the desktop (ABI `desktop-wifi`).** When the boot medium has a driver VM, the compositor gets `wifi`: SEND to
 `vm-host`, not transferable, the same as the shell's (docs/DRIVER_VM.md "Wi-Fi"). No app gets it. Without it the panel under the

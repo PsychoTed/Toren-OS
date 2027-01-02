@@ -57,6 +57,20 @@ pub fn icon<M>(section: Section) -> Canvas<M> {
             LINE,
             INK,
         ),
+        // An arrow down to a tray.
+        Section::Updates => c
+            .line(12.0, 3.5, 12.0, 14.5, LINE, INK)
+            .line(7.5, 10.0, 12.0, 14.5, LINE, INK)
+            .line(16.5, 10.0, 12.0, 14.5, LINE, INK)
+            .stroke_path(
+                path()
+                    .move_to(4.0, 15.0)
+                    .line_to(4.0, 20.0)
+                    .line_to(20.0, 20.0)
+                    .line_to(20.0, 15.0),
+                LINE,
+                INK,
+            ),
         // Two switches, one on and one off.
         Section::Permissions => c
             .stroke_rect(3.0, 4.5, 18.0, 6.0, LINE, INK)

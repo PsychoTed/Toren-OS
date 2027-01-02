@@ -185,7 +185,8 @@ pub(super) fn start(module: &'static Module) -> Result<Arc<Process>, StartError>
     // Without memory for it the desktop runs, and Linux programs get no windows.
     let windows = Windows::create();
     let installed = installed_apps::start();
-    let compositor = launch_compositor(module, claim, object, windows.as_ref(), installed.as_ref())?;
+    let updates = update_watch::start();
+    let compositor = launch_compositor(module, claim, object, windows.as_ref(), [installed.as_ref(), updates.as_ref()])?;
     let importer = theme_import::start();
     log_worker::apply_saved_choice();
     let started = arch::monotonic_ns();
@@ -194,17 +195,16 @@ pub(super) fn start(module: &'static Module) -> Result<Arc<Process>, StartError>
         let mut admission = Admission::default();
         let mut budget = RestartBudget::default();
         let (mut current, mut receiver, mut started) = (original, receiver, started);
-        let (mut importer, mut windows, mut installed) = (importer, windows, installed);
+        let (mut importer, mut windows, mut installed, mut updates) = (importer, windows, installed, updates);
         loop {
             // It fetches what was chosen when Toren was installed, whether or not anybody opens its window.
             let mut library = app_library::start();
-            let updates = update_watch::start();
             serve(&table, receiver, &mut admission, importer.as_ref(), &mut library, windows.as_ref(), &|| {
                 current.status().is_some()
             });
             current.wait_for_exit();
             // Its workers end with it; a new desktop gets new ones.
-            drop((importer.take(), installed.take(), library.take(), updates));
+            drop((importer.take(), installed.take(), library.take(), updates.take()));
             let reservation = display::take_restart_at(current.id);
             drop(current);
             let Some((claim, exited_at)) = reservation else {
@@ -219,7 +219,8 @@ pub(super) fn start(module: &'static Module) -> Result<Arc<Process>, StartError>
             };
             windows = Windows::create();
             installed = installed_apps::start();
-            match launch_compositor(module, claim, object, windows.as_ref(), installed.as_ref()) {
+            updates = update_watch::start();
+            match launch_compositor(module, claim, object, windows.as_ref(), [installed.as_ref(), updates.as_ref()]) {
                 Ok(replacement) => {
                     started = arch::monotonic_ns();
                     current = replacement;
@@ -246,7 +247,7 @@ fn launch_compositor(
     claim: display::Claimed,
     object: Object,
     windows: Option<&Windows>,
-    installed: Option<&Worker>,
+    [installed, updates]: [Option<&Worker>; 2],
 ) -> Result<Arc<Process>, StartError> {
     // The desktop alone may power off or restart (its Apps menu and SAK
     // view): SEND only, so it can never hand the right to an app.
@@ -259,7 +260,7 @@ fn launch_compositor(
     // and `settings-desktop`, the only way to write the desktop layout. The
     // managed compositor alone gets the latter, again at every restart.
     let mut grants = alloc::vec::Vec::new();
-    if grants.try_reserve_exact(12).is_err() {
+    if grants.try_reserve_exact(13).is_err() {
         display::abandon();
         return Err(StartError::NoMemory);
     }
@@ -269,6 +270,8 @@ fn launch_compositor(
     grants.extend(totals_grant());
     grants.extend(windows.map(Windows::compositor_grant));
     grants.extend(installed.map(Worker::app_grant));
+    // Where it asks what there is to tell the user about updates (ADR-0058 section 8).
+    grants.extend(updates.map(Worker::app_grant));
     grants.extend(crate::settings::client_grant());
     grants.extend(crate::settings::client_grant().and(crate::settings::desktop_grant()));
     // The file dialog service (ADR-0037), when the ISO has it and the file

@@ -227,6 +227,11 @@ the same switch is in Settings. Without an answer, as on a disk from before the 
 what there is to say, the internet as an app has it, the settings to read, and a sender to the file service that keeps 16 bytes for it beside the disk's keys and
 gives it no file. The first check is one to five minutes after the start, the next 18 to 30 hours later. After a failure it tries again in ten minutes, and then
 twice as long each time, up to six hours. A Toren without a notice key ends the program at once.
+The desktop asks it every five minutes, from a thread of its own (`user/gui-control-server/src/update_note.rs`), and shows the line for 20 seconds: a newer version at
+most once a day, a failed look at most once a week, and never over a full-screen window. The switch is on the page Updates in Settings.
+
+*Not solved:* somebody who only uses the computer for less than about 50 minutes at a time never hears that Toren could not check, since the three failures are counted from each
+start. With an empty clock battery and no time from the network it never asks, and says nothing of it.
 
 **If the notice key is stolen,** or somebody takes over the GitHub account. To use the key the thief must also be able to answer in GitHub's place.
 
