@@ -5,11 +5,11 @@
 //! and saves the logs on a USB stick (ADR-0046). The page Date and time chooses the time zone
 //! (ADR-0057), Language and keyboard the language and the layout, and Network
 //! whether a card that the computer cannot shield is used (ADR-0067). Security has that choice and the others
-//! between protection and speed (ADR-0028). The app only reads settings
+//! between protection and speed (ADR-0028). Updates turns the daily look for a newer version on or off (ADR-0058). The app only reads settings
 //! (`settings-read`); the rest goes through the import worker
 //! (`theme-import`), which cannot keep a look or a scale either, and the log worker
-//! (`logs`), which never tells what is in a log and also saves the time zone, the language, the layout
-//! and the protections. Less protection waits for the user behind Ctrl+Alt+Del.
+//! (`logs`), which never tells what is in a log and also saves the time zone, the language, the layout,
+//! the protections and the choice about updates. Less protection waits for the user behind Ctrl+Alt+Del.
 #![cfg_attr(target_os = "none", no_std)]
 #![cfg_attr(target_os = "none", no_main)]
 
@@ -43,6 +43,8 @@ mod security;
 mod tests;
 #[cfg(any(target_os = "none", test))]
 mod time;
+#[cfg(any(target_os = "none", test))]
+mod updates;
 #[cfg(target_os = "none")]
 mod worker;
 
@@ -61,6 +63,10 @@ mod theme;
 mod ids {
     include!(concat!(env!("OUT_DIR"), "/ids.rs"));
 }
+
+/// Whether `update-check` of this Toren has a key for the notices of new versions. Without one it asks nobody.
+#[cfg(target_os = "none")]
+const HAS_NOTICE_KEY: bool = include!(concat!(env!("OUT_DIR"), "/notice-key.rs"));
 
 /// The program's translations; English is the source and the fallback.
 #[cfg(any(target_os = "none", test))]
@@ -83,6 +89,7 @@ mod target {
     use crate::protections::{Protections, Wishes};
     use crate::security::Security;
     use crate::time::{Reading, Time};
+    use crate::updates::Updates;
     use crate::{export, worker};
     use libtoren::{Deadline, Endpoint, clock_get, startup::Startup};
     use toren_settings::{Client, HardwareClock, Key, Value, Values};
@@ -176,13 +183,22 @@ mod target {
         let security = log_worker
             .and_then(worker::security)
             .map(|worker| Security::new(Wishes::new(worker, protections)));
+        let updates = log_worker.and_then(worker::updates).map(|worker| {
+            Updates::new(worker, crate::HAS_NOTICE_KEY, move || {
+                let deadline = Deadline::At(clock_get().ok()?.saturating_add(READ_NS));
+                match client?.get(Key::UpdatesCheck, deadline).ok()?.0 {
+                    Value::UpdatesCheck(on) => Some(on),
+                    _ => None,
+                }
+            })
+        });
         let page = Page::new(
             look,
             themes,
             display,
             time,
             locale,
-            (network, security),
+            (network, security, updates),
             logs,
         );
         toren_app::run(start, "settings", page, &crate::TRANSLATIONS)

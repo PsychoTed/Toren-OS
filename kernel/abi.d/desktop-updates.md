@@ -1,0 +1,1 @@
+The managed compositor gets `updates`, SEND to `update-check` beside it, not transferable. An empty call is answered with the 20 bytes of `toren_update::watch::Status`: what there is to tell the user about updates (ADR-0058 section 8).

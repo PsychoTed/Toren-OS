@@ -186,3 +186,13 @@ permissions-hint = Chaque programme peut être autorisé ou non à utiliser Inte
 show-rights = Afficher toutes les apps
 show-rights-hint = Ce que chaque programme peut faire, dans une fenêtre à part
 error-permissions = La fenêtre n’a pas pu s’ouvrir. Réessayez.
+
+# The page about updates (ADR-0058). It is also the button that opens it.
+updates = Mises à jour
+updates-hint = Toren peut demander à GitHub une fois par jour quelle est la dernière version. Rien n'est dit sur vous, mais GitHub voit votre adresse internet, comme tout site web.
+updates-check = Chercher les mises à jour tout seul
+updates-quiet = Vous n'entendez rien tant que vous avez la dernière version. S'il y en a une plus récente, une ligne en haut du bureau le dit. De même si Toren n'a pas pu chercher pendant 30 jours.
+# "update get" is what the user types, in every language.
+updates-install = Rien n'est téléchargé ni installé tout seul. Pour installer une nouvelle version, tapez "update get" dans le terminal. Vous l'approuvez avant tout changement.
+updates-no-key = Cette version de Toren n'a pas de clé pour vérifier les réponses et ne demande encore rien. Votre choix est gardé pour les versions qui le peuvent.
+updates-not-saved = Le choix n'a pas pu être enregistré. Réessayez.

@@ -19,6 +19,8 @@ const LOCALE_STACK: u64 = 0x2316_1000;
 const DISPLAY_STACK: u64 = 0x2318_1000;
 const NETWORK_STACK: u64 = 0x231a_1000;
 const SECURITY_STACK: u64 = 0x231c_1000;
+// 0x231e_1000 is the page Drivers'.
+const UPDATES_STACK: u64 = 0x2320_1000;
 const STACK_BYTES: u64 = 32 * 1024;
 /// Another program's request may be running first.
 const WAIT_NS: u64 = 2 * LIMIT_NS;
@@ -99,6 +101,12 @@ pub fn network(worker: Handle) -> Option<LogCalls> {
 pub fn security(worker: Handle) -> Option<LogCalls> {
     // SAFETY: as above.
     unsafe { start(worker, SECURITY_STACK, settings_logs_entry, ask_log_worker) }
+}
+
+/// For the page about updates, likewise.
+pub fn updates(worker: Handle) -> Option<LogCalls> {
+    // SAFETY: as above.
+    unsafe { start(worker, UPDATES_STACK, settings_logs_entry, ask_log_worker) }
 }
 
 fn ask_log_worker(to: Endpoint, request: logs::Request) -> Option<logs::Answer> {

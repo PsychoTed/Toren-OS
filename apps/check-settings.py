@@ -34,6 +34,7 @@ And the page Language and keyboard, on a disk:
     shell, and one on Svenska the language. Both are there after a restart, also in the text console. The page
     Network then says that its choice needs an installed disk, and so does the page Security.
     (tests/install_by_hand.py has one, and allows less protection behind Ctrl+Alt+Del.)
+    On the page Updates a press turns on the daily look for a newer version.
 
 And the page Display:
 
@@ -212,6 +213,17 @@ def check_language(iso, folder):
         toren.wait(lambda nodes: any(n.name.startswith("Toren startades inte fr\u00e5n en disk") for n in nodes))
         toren.wait(lambda nodes: any("disabled" in n.flags and n.name == "L\u00e5st" for n in nodes))
         print("Settings: nor can a level of protection")
+        go(toren, "Uppdateringar", "Sidor")
+        look = "Leta efter uppdateringar av sig sj\u00e4lv"
+        focus(toren, look)
+        toren.key("spc")
+        toren.wait(lambda nodes: any(n.name == look and "checked" in n.flags for n in nodes))
+        if pictures := os.environ.get("UPDATE_PICTURES"):  # for a human
+            toren.qmp("screendump", {"filename": f"{pictures}/settings.png", "format": "png"})
+        mark = len(toren.transcript)
+        command(toren, "settings get updates.check")
+        wait_text(toren, mark, b"\ntrue\r")
+        print("Settings: a press turns on the daily look for updates")
 
 
 def wait_usb_input(toren, mark=0):

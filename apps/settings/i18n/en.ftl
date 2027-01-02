@@ -227,3 +227,13 @@ permissions-hint = Each program can be allowed to use the internet, your home ne
 show-rights = Show all apps
 show-rights-hint = What each program may do, in a window of its own
 error-permissions = The window could not be opened. Try again.
+
+# The page about updates (ADR-0058). It is also the button that opens it.
+updates = Updates
+updates-hint = Toren can ask GitHub once a day which version is the latest. It says nothing about you, but GitHub sees your address on the internet, as every website does.
+updates-check = Look for updates by itself
+updates-quiet = You hear nothing while you have the latest version. When there is a newer one, a line at the top of the desktop says so. If Toren could not look for 30 days, it says that too.
+# "update get" is what the user types, in every language.
+updates-install = Nothing is downloaded or installed by itself. To install a new version, open the terminal and type "update get". You approve it before anything is changed.
+updates-no-key = This version of Toren has no key to check the answers with, so it asks nobody yet. Your choice is saved for the versions that can.
+updates-not-saved = The choice could not be saved. Try again.
