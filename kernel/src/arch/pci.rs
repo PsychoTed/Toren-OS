@@ -893,6 +893,14 @@ fn probe_config_halfword(offset: usize, write: Option<u16>) -> u16 {
     }
 }
 
+#[cfg(target_arch = "x86_64")]
+fn probe_config_byte(offset: usize, value: u8) {
+    debug_assert!(offset < PAGE_SIZE as usize);
+    let register = core::ptr::without_provenance_mut::<u8>(PROBE_VA as usize + offset);
+    // SAFETY: as in `probe_config_dword`.
+    unsafe { register.write_volatile(value) };
+}
+
 fn probe_config_dword(offset: usize, value: u32) {
     debug_assert!(offset.is_multiple_of(4) && offset < PAGE_SIZE as usize);
     let register = core::ptr::without_provenance_mut::<u32>(PROBE_VA as usize + offset);
@@ -1493,8 +1501,9 @@ fn prepare_coherent_dma(config: u64) -> Result<(), ClaimError> {
     Ok(())
 }
 
+const EHCI_CLASS: u32 = 0x0c0320;
+
 fn route_shared_xhci_ports(function: &Function, to_xhci: bool, access: AliasAccess) -> Result<(), ClaimError> {
-    const EHCI_CLASS: u32 = 0x0c0320;
     let config = function.config;
     if !super::pci_xhci::intel_shared_ports(function.vendor, function.product, read_ecam(config, 0x2c))
         || !FUNCTIONS.lock().iter().any(|companion| {
@@ -1523,7 +1532,51 @@ fn route_shared_xhci_ports(function: &Function, to_xhci: bool, access: AliasAcce
     Ok(())
 }
 
-fn prepare_xhci(function: &Function) -> Result<(), ClaimError> {
+/// Take a USB controller from the firmware before the IOMMU closes its memory. The firmware runs it with
+/// code that no kernel sees (SMM), and that code can wait for an answer which then never comes: the HP
+/// laptop stood still for 5.5 seconds (DOS-382).
+#[cfg(target_arch = "x86_64")]
+pub(super) fn take_from_firmware(address: super::pci_dma::Address) {
+    // A lock is not held while the firmware lets go, which can take a second.
+    let Some(function) = FUNCTIONS.lock().iter().find(|function| function.address() == address).copied() else { return };
+    let started = super::monotonic_ns();
+    let place = format_args!("{:04x}:{:02x}:{:02x}.{}", function.segment, function.bus, function.device, function.function);
+    let ms = || (super::monotonic_ns() - started) / 1_000_000;
+    if function.class != EHCI_CLASS {
+        // `prepare_xhci` does this again, and the rest, when a driver is to have it.
+        let result = take_xhci(&function);
+        match result {
+            Ok(()) => crate::println!("USB: {place} xHCI taken from the firmware in {} ms", ms()),
+            Err(error) => crate::println!("USB: {place} xHCI not taken from the firmware after {} ms: {error:?}", ms()),
+        }
+        return;
+    }
+    let mut left = None;
+    let config = function.config;
+    let result = bar_registers(&function, 0, AliasAccess::START, XhciWrite::ReadBack, |size, access| {
+        let configure = |offset: u64, write| {
+            if let Some(write) = write {
+                let _ = with_pci_alias(config, AliasAccess::START, || match write {
+                    super::pci_ehci::Write::Byte(value) => probe_config_byte(offset as usize, value),
+                    super::pci_ehci::Write::Dword(value) => probe_config_dword(offset as usize, value),
+                });
+            }
+            read_ecam(config, offset & !3)
+        };
+        super::pci_ehci::take(size, access, configure, super::monotonic_ns, || crate::sched::sleep_ms(1))
+            .map(|found| left = Some(found))
+    });
+    // Also when it did not stop: then it reaches nothing.
+    match (disable_bus_master(config, AliasAccess::START).and(result), left) {
+        (Ok(()), Some(super::pci_ehci::Left { owned, forced, running })) => crate::println!(
+            "USB: {place} EHCI taken from the firmware in {} ms, owned={owned} forced={forced} running={running}", ms()
+        ),
+        (result, _) => crate::println!("USB: {place} EHCI not taken from the firmware after {} ms: {result:?}", ms()),
+    }
+}
+
+/// Let the firmware hand over an xHCI controller, and stop it.
+fn take_xhci(function: &Function) -> Result<(), ClaimError> {
     xhci_registers(function, AliasAccess::START, XhciWrite::ReadBack, |size, access| {
         super::pci_xhci::handoff(
             size,
@@ -1535,7 +1588,11 @@ fn prepare_xhci(function: &Function) -> Result<(), ClaimError> {
                 function.segment, function.bus, function.device, function.function
             ),
         )
-    })?;
+    })
+}
+
+fn prepare_xhci(function: &Function) -> Result<(), ClaimError> {
+    take_xhci(function)?;
     disable_bus_master(function.config, AliasAccess::START)?;
     // Give the driver a clean controller before it programs any rings.
     if let Some(offset) = pcie_device_control(|reg| read_ecam(function.config, reg as u64))
@@ -6153,9 +6210,11 @@ pub fn test_scan() -> bool {
         })
     }, |_, _, _, _| refused += 1);
     // A log from a real computer is to say which one failed.
-    let parts: [(&str, fn() -> bool); 27] = [
+    let parts: &[(&str, fn() -> bool)] = &[
         ("pci_xhci", super::pci_xhci::test),
         ("pci_ahci", super::pci_ahci::test),
+        #[cfg(target_arch = "x86_64")]
+        ("pci_ehci", super::pci_ehci::test),
         ("pci_nvme", super::pci_nvme::test),
         ("pci_sdhci", super::pci_sdhci::test),
         ("pci_gem", super::pci_gem::test),

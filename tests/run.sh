@@ -1202,6 +1202,8 @@ run_case_once() {
         else
             devices+=(-device "intel-iommu,intremap=$intremap")
         fi
+        # SeaBIOS leaves this one running. Not with a keyboard: what the test types would go there.
+        [ "$name" = driver-vm-pci-two-iommu-intel ] && devices+=(-device usb-ehci,id=ehci,addr=0x11 -device usb-mouse,bus=ehci.0)
         # Virtual devices go past the IOMMU unless told not to: `-past` checks that Toren sees it.
         [[ "$name" = *-past ]] || devices+=(-global virtio-device.iommu_platform=on)
         if [ "$name" = tfs-disk-iommu-intel ]; then
@@ -1562,6 +1564,14 @@ sys.exit(0 if ok else 1)
         if [ "$name" = driver-vm-refused-list-no-iommu ] && ! grep -aqF 'PCI: driver-list is missing or damaged, so no virtual machine gets a card' "$OUT/$name.log"; then
             verdict="FAIL (the log does not say that the list is damaged)"
         fi
+    fi
+    if [ "$name" = driver-vm-pci-two-iommu-intel ] && [ "$verdict" = OK ] &&
+        ! sed 's/\r$//' "$OUT/$name.log" | awk '
+            /^USB: 0000:00:11\.0 EHCI taken from the firmware in [0-9]+ ms, owned=(true|false) forced=false running=true$/ { taken = 1 }
+            /^IOMMU: 1 of 1 unit\(s\) on/ { in_time = taken }
+            /^IOMMU: stopped 0000:00:11\.0 / { stopped = 1 }
+            END { exit !in_time || stopped }'; then
+        verdict="FAIL (the USB 2 controller was not taken from the firmware before the IOMMU was on)"
     fi
     if [[ "$name" = attack-* && "$verdict" = OK ]]; then
         # The same attack does its harm without an IOMMU: so the test would see it.

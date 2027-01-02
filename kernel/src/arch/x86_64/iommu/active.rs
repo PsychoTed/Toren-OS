@@ -23,6 +23,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 const USB: u32 = 0x0c_0330;
+const USB_2: u32 = 0x0c_0320;
 /// How often stopped accesses are looked for.
 const LOOK_MS: u64 = 500;
 /// Lines about stopped accesses in the log, for all devices together.
@@ -226,6 +227,14 @@ pub fn start(asked_off: bool) {
         return;
     }
     let answers = frame::alloc().map(|page| page.into_raw());
+    if why.is_none() && let Some(places) = &places {
+        for place in places.iter().filter(|place| matches!(place.class, USB | USB_2)) {
+            // Waits for the firmware, so nothing is locked then.
+            if super::with(|found| closes(&found.units, places, &found.ranges, place.address)) == Some(true) {
+                crate::arch::pci::take_from_firmware(place.address);
+            }
+        }
+    }
     // Nothing else changes what was found, and nobody waits for it at this point of the start.
     let found = FOUND.lock();
     let Some(found) = found.as_ref() else { return };
@@ -602,6 +611,15 @@ fn firmware_memory(range: &Range) -> bool {
             || range.end <= entry.base
             || entry.base.saturating_add(entry.length) <= range.base
     })
+}
+
+/// Is a device about to lose its memory? The firmware may still run a USB controller, for a keyboard in its
+/// menus. One that keeps a range of the firmware's goes on working until a driver takes it.
+fn closes(units: &[(Unit, Option<super::Registers>)], places: &[Place], ranges: &[Range], address: Address) -> bool {
+    units.iter().any(|(unit, registers)| {
+        registers.is_some() && !routes::only_graphics(unit, places)
+            && routes::unit(core::slice::from_ref(unit), places, address).is_some()
+    }) && !ranges.iter().any(|range| firmware_memory(range) && routes::keeps(range, places, address))
 }
 
 impl Active {
