@@ -66,7 +66,7 @@ Owner's direction (2026-12-27): use Linux's drivers, and let them be loaded onli
   version would lose its graphics.
 - **Without network:** the same files from a USB stick, fetched on another computer. Everything works without them, but slower and silent.
 - **Licences:** each package is published with Linux's source, as the network guest is. Firmware is passed on unmodified with its
-  terms. **NVIDIA's and AMD's terms have not been read yet:** that comes before the first package with their files.
+  terms. NVIDIA's, AMD's and Intel's terms allow that (read 2027-01-01). NVIDIA's is published; AMD's and Intel's come when Toren can use those cards.
 
 **How a device finds its package (2027-01-01).** The owner's objection: if every device has to be programmed in by hand, the design is a dead end. So:
 
@@ -78,7 +78,8 @@ Owner's direction (2026-12-27): use Linux's drivers, and let them be loaded onli
   device of a kind that was never decided stays unused, whatever a list says.
 - Built so far: the lists, and the kernel lends by them instead of by lists of its own. It keeps the limits that are about safety: the kinds, the sound controllers that it can
   stop, and the NVIDIA cards whose real configuration it knows where to hide. It can also start a package whose files a
-  program hands in, after it has checked a copy of its own (`driver_package`, [ABI.md](../ABI.md)). What fetches them comes next.
+  program hands in, after it has checked a copy of its own (`driver_package`, [ABI.md](../ABI.md)). `driver-service` fetches them from Toren's releases on GitHub, with
+  a box in the installer and a switch in Settings ([DRIVER_VM.md](../DRIVER_VM.md), "Driver packages").
 
 ### 4. The screen stays with Toren
 

@@ -354,6 +354,51 @@ pub fn swap(swap: Handle, what: Swap) -> Result<(u64, u64), Error> {
     Ok((work & 0xffff_ffff, work >> 32))
 }
 
+/// What the kernel says about a driver package.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PackageState {
+    /// No device here needs it.
+    NotNeeded,
+    CanStart,
+    Starts,
+    Runs,
+    /// Its guest has ended too often. Only the user starts it again.
+    Failed,
+}
+
+/// What the system lists about the driver package `index` is written to `text`, and how long that is (ABI `driver-packages`).
+/// `packages` is the capability `driver-packages`. `None`: there is no such package, but there can be a later one.
+/// `InvalidArgument`: `text` is too short.
+pub fn driver_package(
+    packages: Handle,
+    index: u64,
+    text: &mut [u8],
+) -> Result<Option<(PackageState, usize)>, Error> {
+    let to = [text.as_mut_ptr() as u64, text.len() as u64];
+    let answer = match sys::invoke_explained(67, [packages.0.into(), 1, index, to[0], to[1], 0]) {
+        Ok(answer) => answer,
+        Err((Error::InvalidArgument, 0)) => return Ok(None),
+        Err((error, _)) => return Err(error),
+    };
+    let state = match answer & 0xffff_ffff {
+        1 => PackageState::NotNeeded,
+        2 => PackageState::CanStart,
+        3 => PackageState::Starts,
+        4 => PackageState::Runs,
+        5 => PackageState::Failed,
+        _ => return Err(Error::NotSupported),
+    };
+    Ok(Some((state, (answer >> 32) as usize)))
+}
+
+/// Starts the driver package `index` from `files`, which the kernel copies and checks. `InvalidArgument`: they are not what the
+/// system lists. `NotSupported`: the device cannot be lent now. `WouldBlock`: another one starts, or runs for the same kind of device.
+pub fn driver_package_start(packages: Handle, index: u64, files: [Handle; 2]) -> Result<(), Error> {
+    let raw = files.map(Handle::raw);
+    let from = [raw.as_ptr() as u64, raw.len() as u64];
+    call(67, [packages.0.into(), 2, index, from[0], from[1], 0]).map(|_| ())
+}
+
 /// The time to stamp on files: [`unix_time_ns`], tried a few times while the RTC is busy, or 0
 /// (1970-01-01, "unknown") without one. Never the time since boot (DOS-214).
 pub fn file_time_ns() -> u64 {

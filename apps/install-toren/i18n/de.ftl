@@ -55,6 +55,7 @@ device-has-driver = Toren hat einen Treiber
 device-picture = Zeigt das Bild, noch kein 3D
 device-needs-cable = Ein Kabel zeigt, ob es geht
 device-not-now = Bei der Installation nicht benutzt
+device-to-fetch = Der Treiber wird später geholt
 device-no-driver = Noch kein Treiber
 disk = Datenträger
 disk-silent = Er antwortet nicht
@@ -141,6 +142,8 @@ program-games = Windows-Spiele
 program-games-hint = Proton, das viele Windows-Spiele brauchen. Etwa 700 MB zu holen.
 program-browser = Webbrowser
 program-browser-hint = Firefox. Etwa 300 MB zu holen.
+program-drivers = Treiber für diesen Computer
+program-drivers-hint = Von der eigenen Seite von Toren bei GitHub. Ohne sie funktionieren die Geräte nicht, die auf einen Treiber warten.
 # On the same page, ticked from the start (ADR-0058).
 updates = Selbst nach Updates suchen
 updates-hint = Toren fragt GitHub einmal am Tag, welche Version die neueste ist, und sagt es, wenn es eine neuere gibt. Nichts wird von selbst installiert. Sie können das in den Einstellungen ändern.

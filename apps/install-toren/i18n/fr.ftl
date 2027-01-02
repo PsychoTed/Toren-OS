@@ -55,6 +55,7 @@ device-has-driver = Toren a un pilote
 device-picture = Affiche l’image, pas encore de 3D
 device-needs-cable = Un câble montrera si cela marche
 device-not-now = Non utilisé pendant l’installation
+device-to-fetch = Son pilote sera récupéré plus tard
 device-no-driver = Pas encore de pilote
 disk = Disque
 disk-silent = Il ne répond pas
@@ -141,6 +142,8 @@ program-games = Jeux Windows
 program-games-hint = Proton, dont beaucoup de jeux Windows ont besoin. Environ 700 Mo à récupérer.
 program-browser = Navigateur web
 program-browser-hint = Firefox. Environ 300 Mo à récupérer.
+program-drivers = Pilotes pour cet ordinateur
+program-drivers-hint = Depuis la page de Toren sur GitHub. Sans eux, les appareils qui attendent un pilote ne fonctionnent pas.
 # On the same page, ticked from the start (ADR-0058).
 updates = Chercher les mises à jour tout seul
 updates-hint = Toren demande à GitHub une fois par jour quelle est la dernière version, et le dit s’il y en a une plus récente. Rien n’est installé tout seul. Vous pouvez changer cela dans les Paramètres.

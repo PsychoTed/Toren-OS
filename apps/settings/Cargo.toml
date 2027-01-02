@@ -12,6 +12,7 @@ test-trace = ["toren-app/test-trace"]
 
 [dependencies]
 toren-gui = { path = "../../gui", default-features = false, features = ["app"] }
+toren-gui-proto = { path = "../../gui/proto" }
 toren-i18n = { path = "../../gui/i18n" }
 toren-settings = { path = "../../user/toren-settings" }
 toren-time = { path = "../../user/toren-time" }

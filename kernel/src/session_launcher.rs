@@ -10,6 +10,8 @@ use crate::ipc::{self, Deadline, Pending, Received};
 use crate::process::{Process, SpawnError};
 use crate::programs::session_worker::Worker;
 use crate::programs::spawn::ChildRecordRef;
+#[cfg(all(target_arch = "x86_64", feature = "hypervisor"))]
+use crate::programs::driver_service;
 use crate::programs::{app_library, installed_apps, log_worker, theme_import, update_watch};
 use crate::mm::tryarc::TryArc;
 use crate::sync::Mutex;
@@ -55,6 +57,9 @@ pub(super) const GRANT_SOUND: u32 = 1 << 10;
 /// `setup`: the app may ask the installer, in the boot that installs (docs/INSTALLER.md, "The window"), or else the engine
 /// that changes the disks' partitions (ADR-0078). The desktop's build gives it to the apps for that only.
 pub(super) const GRANT_SETUP: u32 = 1 << 12;
+/// `drivers` (ABI `driver-service`, ADR-0071): the app may ask the service that fetches driver packages how far it is, and say whether it
+/// may fetch. The desktop's build gives it to the Settings app only.
+pub(super) const GRANT_DRIVERS: u32 = 1 << 13;
 /// Not a grant, but how `network` begins: without the internet, until the user allows it (ABI `app-switches`).
 pub(super) const NETWORK_OFF: u32 = 1 << 11;
 pub(super) const GRANTS: u32 = GRANT_SETTINGS_READ
@@ -69,6 +74,7 @@ pub(super) const GRANTS: u32 = GRANT_SETTINGS_READ
     | GRANT_PACKAGES
     | GRANT_SOUND
     | GRANT_SETUP
+    | GRANT_DRIVERS
     | NETWORK_OFF;
 /// The longest module name a request may carry (a startup block name).
 const NAME_MAX: usize = 24;
@@ -178,6 +184,8 @@ fn endpoint(table: &Table) -> Result<(Object, u32), StartError> {
     Ok((object, receiver))
 }
 
+/// Not inlined: `start_session` needs the room on the stack when it starts other programs.
+#[inline(never)]
 pub(super) fn start(module: &'static Module) -> Result<Arc<Process>, StartError> {
     let table = Table::with_owner(0).map_err(|_| StartError::NoMemory)?;
     let (object, receiver) = endpoint(&table)?;
@@ -186,7 +194,8 @@ pub(super) fn start(module: &'static Module) -> Result<Arc<Process>, StartError>
     let windows = Windows::create();
     let installed = installed_apps::start();
     let updates = update_watch::start();
-    let compositor = launch_compositor(module, claim, object, windows.as_ref(), [installed.as_ref(), updates.as_ref()])?;
+    let drivers = start_drivers();
+    let compositor = launch_compositor(module, claim, object, windows.as_ref(), [installed.as_ref(), updates.as_ref(), drivers.as_ref()])?;
     let importer = theme_import::start();
     log_worker::apply_saved_choice();
     let started = arch::monotonic_ns();
@@ -195,16 +204,17 @@ pub(super) fn start(module: &'static Module) -> Result<Arc<Process>, StartError>
         let mut admission = Admission::default();
         let mut budget = RestartBudget::default();
         let (mut current, mut receiver, mut started) = (original, receiver, started);
-        let (mut importer, mut windows, mut installed, mut updates) = (importer, windows, installed, updates);
+        let (mut importer, mut windows, mut installed, mut updates, mut drivers) = (importer, windows, installed, updates, drivers);
         loop {
             // It fetches what was chosen when Toren was installed, whether or not anybody opens its window.
             let mut library = app_library::start();
-            serve(&table, receiver, &mut admission, importer.as_ref(), &mut library, windows.as_ref(), &|| {
+            let workers = Workers { importer: importer.as_ref(), library: None, drivers: drivers.as_ref() };
+            serve(&table, receiver, &mut admission, workers, &mut library, windows.as_ref(), &|| {
                 current.status().is_some()
             });
             current.wait_for_exit();
             // Its workers end with it; a new desktop gets new ones.
-            drop((importer.take(), installed.take(), library.take(), updates.take()));
+            drop((importer.take(), installed.take(), library.take(), updates.take(), drivers.take()));
             let reservation = display::take_restart_at(current.id);
             drop(current);
             let Some((claim, exited_at)) = reservation else {
@@ -220,7 +230,8 @@ pub(super) fn start(module: &'static Module) -> Result<Arc<Process>, StartError>
             windows = Windows::create();
             installed = installed_apps::start();
             updates = update_watch::start();
-            match launch_compositor(module, claim, object, windows.as_ref(), [installed.as_ref(), updates.as_ref()]) {
+            drivers = start_drivers();
+            match launch_compositor(module, claim, object, windows.as_ref(), [installed.as_ref(), updates.as_ref(), drivers.as_ref()]) {
                 Ok(replacement) => {
                     started = arch::monotonic_ns();
                     current = replacement;
@@ -242,12 +253,28 @@ pub(super) fn start(module: &'static Module) -> Result<Arc<Process>, StartError>
     Ok(compositor)
 }
 
+/// The service that fetches driver packages, where there are guests.
+fn start_drivers() -> Option<Worker> {
+    #[cfg(all(target_arch = "x86_64", feature = "hypervisor"))]
+    return driver_service::start();
+    #[cfg(not(all(target_arch = "x86_64", feature = "hypervisor")))]
+    None
+}
+
+/// The services of the desktop that an app can have a way to. Each is `None` when it does not run.
+#[derive(Clone, Copy, Default)]
+pub(super) struct Workers<'a> {
+    importer: Option<&'a Worker>,
+    library: Option<&'a Worker>,
+    drivers: Option<&'a Worker>,
+}
+
 fn launch_compositor(
     module: &'static Module,
     claim: display::Claimed,
     object: Object,
     windows: Option<&Windows>,
-    [installed, updates]: [Option<&Worker>; 2],
+    [installed, updates, drivers]: [Option<&Worker>; 3],
 ) -> Result<Arc<Process>, StartError> {
     // The desktop alone may power off or restart (its Apps menu and SAK
     // view): SEND only, so it can never hand the right to an app.
@@ -260,7 +287,7 @@ fn launch_compositor(
     // and `settings-desktop`, the only way to write the desktop layout. The
     // managed compositor alone gets the latter, again at every restart.
     let mut grants = alloc::vec::Vec::new();
-    if grants.try_reserve_exact(13).is_err() {
+    if grants.try_reserve_exact(14).is_err() {
         display::abandon();
         return Err(StartError::NoMemory);
     }
@@ -272,6 +299,7 @@ fn launch_compositor(
     grants.extend(installed.map(Worker::app_grant));
     // Where it asks what there is to tell the user about updates (ADR-0058 section 8).
     grants.extend(updates.map(Worker::app_grant));
+    grants.extend(drivers.map(Worker::app_grant));
     grants.extend(crate::settings::client_grant());
     grants.extend(crate::settings::client_grant().and(crate::settings::desktop_grant()));
     // The file dialog service (ADR-0037), when the ISO has it and the file
@@ -398,7 +426,7 @@ fn serve(
     table: &Table,
     receiver: u32,
     admission: &mut Admission,
-    importer: Option<&Worker>,
+    workers: Workers<'_>,
     library: &mut Option<Worker>,
     windows: Option<&Windows>,
     stopping: &dyn Fn() -> bool,
@@ -410,7 +438,7 @@ fn serve(
             ipc::abort(&pending, request.token);
             break;
         }
-        if let Err(error) = launch(table, &pending, admission, importer, library, windows, &request) {
+        if let Err(error) = launch(table, &pending, admission, workers, library, windows, &request) {
             ipc::reject(&pending, request.token, error);
             sched::yield_now();
         }
@@ -422,7 +450,7 @@ fn launch(
     table: &Table,
     pending: &Pending,
     admission: &mut Admission,
-    importer: Option<&Worker>,
+    workers: Workers<'_>,
     library: &mut Option<Worker>,
     windows: Option<&Windows>,
     request: &Received,
@@ -458,7 +486,7 @@ fn launch(
             start_terminal(module, arch::keymap().code(), &[gui], windows.map(Windows::shell_grant), Some(&record))
                 .map(|app| (app, [0; 2]))
         } else {
-            start_app(module, grants, &[gui], importer, library.as_ref(), Some(&record))
+            start_app(module, grants, &[gui], Workers { library: library.as_ref(), ..workers }, Some(&record))
         }
         .map_err(start_status)?;
         Ok((app.0, app.1, record))
@@ -526,18 +554,18 @@ fn start_recorded(module: &'static Module, args: &str, grants: &[Grant], record:
 }
 
 /// Start an app with its window capabilities, the system's fonts and the grants its manifest
-/// asks for (`GRANT_*`, ADR-0036): settings read access, the keyboard
-/// layout as its argument, the theme import worker, when `importer` runs, a log worker of its
-/// own, the package service, when `library` runs, the internet, when the network service runs, sound, when that service
+/// asks for (`GRANT_*`, ADR-0036), from `workers` what runs of it: settings read access, the keyboard
+/// layout as its argument, the theme import worker, a log worker of its
+/// own, the package service, the service that fetches driver packages, the internet, when the network service runs, sound, when that service
 /// runs, what the programs use, and the logs.
 /// Nothing else, whatever the manifest says.
 /// With the app come its badges for the network and for sound, 0 for what it has not got.
 pub(super) fn start_app(
-    module: &'static Module, requested: u32, gui: &[Grant], importer: Option<&Worker>, library: Option<&Worker>,
+    module: &'static Module, requested: u32, gui: &[Grant], workers: Workers<'_>,
     record: Option<&ChildRecordRef>,
 ) -> Result<(Arc<Process>, [u64; 2]), StartError> {
     let mut grants = alloc::vec::Vec::new();
-    grants.try_reserve_exact(gui.len() + 13).map_err(|_| StartError::NoMemory)?;
+    grants.try_reserve_exact(gui.len() + 14).map_err(|_| StartError::NoMemory)?;
     grants.extend(gui.iter().map(|g| Grant { name: g.name, object: g.object.clone(), rights: g.rights, under: g.under, flags: g.flags }));
     grants.extend(font_grants());
     if requested & GRANT_SETTINGS_READ != 0 {
@@ -545,9 +573,10 @@ pub(super) fn start_app(
         grants.extend(crate::settings::read_grant());
     }
     if requested & GRANT_THEME_IMPORT != 0 {
-        grants.extend(importer.map(Worker::app_grant));
+        grants.extend(workers.importer.map(Worker::app_grant));
     }
-    grants.extend(packages_grant(requested, library));
+    grants.extend(packages_grant(requested, workers.library));
+    grants.extend(drivers_grant(requested, workers.drivers));
     // It ends with the app: from here on the app has the only sender.
     let logs = if requested & GRANT_LOGS != 0 { log_worker::start() } else { None };
     grants.extend(logs.as_ref().map(Worker::app_grant));
@@ -615,6 +644,11 @@ fn start_setup() -> Option<Worker> {
 /// The way to the package service, for an app that asked for it and no other.
 pub(super) fn packages_grant(requested: u32, library: Option<&Worker>) -> Option<Grant<'_>> {
     library.filter(|_| requested & GRANT_PACKAGES != 0).map(Worker::app_grant)
+}
+
+/// The same for the service that fetches driver packages.
+pub(super) fn drivers_grant(requested: u32, drivers: Option<&Worker>) -> Option<Grant<'_>> {
+    drivers.filter(|_| requested & GRANT_DRIVERS != 0).map(Worker::app_grant)
 }
 
 /// A `system-info` that answers only what [`SystemInfoCap::usage`] allows. The app cannot pass it on.
@@ -937,7 +971,7 @@ pub(crate) fn test() -> bool {
         .ok()?;
 
         let mut admission = Admission::default();
-        serve(&table, receiver, &mut admission, None, &mut None, None, &|| {
+        serve(&table, receiver, &mut admission, Workers::default(), &mut None, None, &|| {
             stopping.load(Ordering::Acquire)
         });
         let dead = matches!(
@@ -1027,5 +1061,13 @@ pub(crate) fn test() -> bool {
             sched::SpawnError::TooManyThreads,
         ))) == syscall::WOULD_BLOCK;
     errors && test_restart_budget() && run() == Some(true) && theme_import::test() && log_worker::test()
-        && installed_apps::test() && app_library::test()
+        && installed_apps::test() && app_library::test() && test_drivers()
+}
+
+#[cfg(feature = "selftest")]
+fn test_drivers() -> bool {
+    #[cfg(all(target_arch = "x86_64", feature = "hypervisor"))]
+    return driver_service::test();
+    #[cfg(not(all(target_arch = "x86_64", feature = "hypervisor")))]
+    true
 }

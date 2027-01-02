@@ -246,9 +246,8 @@ pub enum Object {
     Swap,
     #[cfg(all(feature = "hypervisor", target_arch = "x86_64"))]
     VmCreator,
-    /// `driver-packages`: nobody has it yet but the tests. It is for the service that fetches them.
+    /// `driver-packages`: only the service that fetches them has it (`crate::programs::driver_service`).
     #[cfg(all(feature = "hypervisor", target_arch = "x86_64"))]
-    #[cfg_attr(not(feature = "test-cases"), expect(dead_code, reason = "the service that fetches packages comes after the kernel's part"))]
     DriverPackages,
     #[cfg(all(feature = "hypervisor", target_arch = "x86_64"))]
     Vm(TryArc<crate::virtual_guest::vm::Vm>),

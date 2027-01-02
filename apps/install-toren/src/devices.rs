@@ -19,6 +19,7 @@ const NONE: u8 = 0;
 const NOT_STARTED: u8 = 1;
 const DENIED: u8 = 5;
 const NOT_LENT: u8 = 14;
+const TO_FETCH: u8 = 15;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
 pub enum Kind {
@@ -37,6 +38,8 @@ pub enum Works {
     HasDriver,
     /// Toren draws on the screen that the firmware set up.
     Picture,
+    /// The installed Toren fetches its driver.
+    ToFetch,
     /// Nothing is connected that could show it.
     NeedsCable,
     /// The computer cannot shield it, so it waits until the person has decided.
@@ -71,6 +74,7 @@ impl Works {
             Self::Yes => ids::DEVICE_WORKS,
             Self::HasDriver => ids::DEVICE_HAS_DRIVER,
             Self::Picture => ids::DEVICE_PICTURE,
+            Self::ToFetch => ids::DEVICE_TO_FETCH,
             Self::NeedsCable => ids::DEVICE_NEEDS_CABLE,
             Self::NotNow => ids::DEVICE_NOT_NOW,
             Self::No => ids::DEVICE_NO_DRIVER,
@@ -99,6 +103,7 @@ pub fn devices(answer: &[u8], network: &Network) -> Vec<Device> {
                 _ => return None,
             };
             let works = match (kind, function.u8(7)) {
+                (_, TO_FETCH) => Works::ToFetch,
                 (Kind::Graphics, driver) if class(&function) >> 8 != 0x0302 || driver != NONE => {
                     Works::Picture
                 }
@@ -136,6 +141,7 @@ mod tests {
             function(0x8086, 0x1c26, 0x0c_0320, NONE),
             function(0x8086, 0xa082, 0x06_0100, NONE),
             function(0x10de, 0x1f08, 0x03_0000, 2),
+            function(0x10de, 0x1f11, 0x03_0000, TO_FETCH),
             function(0x10de, 0x10f9, 0x04_0300, NONE),
             function(0x1022, 0x1487, 0x04_0300, NOT_STARTED),
             function(0x8086, 0x2723, 0x02_8000, 3),
@@ -153,6 +159,7 @@ mod tests {
             all(&network),
             [
                 (Kind::Graphics, "NVIDIA".into(), Works::Picture),
+                (Kind::Graphics, "NVIDIA".into(), Works::ToFetch),
                 (Kind::Sound, "AMD".into(), Works::HasDriver),
                 (Kind::Sound, "NVIDIA".into(), Works::No),
                 (Kind::Wifi, "Intel Wi-Fi 6 AX200".into(), Works::Yes),
@@ -167,7 +174,7 @@ mod tests {
             ]
         );
         network.status = Some(NO_CARD);
-        assert_eq!(all(&network)[3].2, Works::No, "Linux has no driver for it");
+        assert_eq!(all(&network)[4].2, Works::No, "Linux has no driver for it");
         // An answer that was cut or is something else.
         assert!(devices(&answer[..20], &network).is_empty());
         assert!(devices(b"", &network).is_empty());

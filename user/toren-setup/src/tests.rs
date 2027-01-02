@@ -77,7 +77,7 @@ fn order() -> Order {
         keyboard: "se".into(),
         zone: "Europe/Stockholm".into(),
         network: Zeroizing::new(b"\x04home\x08password".to_vec()),
-        programs: GAMES | BROWSER,
+        programs: GAMES | BROWSER | NO_DRIVERS,
         updates: true,
         code: "K7PQ".into(),
     }

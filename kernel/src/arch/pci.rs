@@ -5159,6 +5159,8 @@ pub fn snapshot(visit: &mut dyn FnMut(&FunctionInfo)) -> (usize, bool) {
                 s::DRIVER_NOT_LENT
             }
             (None, Some(DriverNote::Started | DriverNote::Serving)) => s::DRIVER_ENDED,
+            #[cfg(all(feature = "hypervisor", target_arch = "x86_64"))]
+            (None, None) if f.package.is_some() && is_lent(f) && crate::virtual_guest::vm::supported().is_some() => s::DRIVER_TO_FETCH,
             // Without a guest or virtualization nobody has asked for it.
             #[cfg(target_arch = "x86_64")]
             (None, None) if is_lent(f) => s::DRIVER_NONE,

@@ -60,6 +60,8 @@ const APPS_CAP: &str = "tfs-apps";
 const PACKAGES_BADGE: u64 = 1;
 /// `updater`'s there: it gets the lowest security version that may be installed, and nothing else.
 const UPDATES_BADGE: u64 = 2;
+/// `driver-service`'s there: it gets the folder where it keeps the driver packages.
+const DRIVERS_BADGE: u64 = 3;
 /// That of the program that looks for updates: it keeps its notes there, and gets nothing else.
 const NOTES_BADGE: u64 = 4;
 /// Its name for that sender.
@@ -487,6 +489,9 @@ struct Service {
     updates_send: u32,
     /// ... and with [`NOTES_BADGE`].
     notes_send: u32,
+    /// The same with [`DRIVERS_BADGE`].
+    #[cfg_attr(not(all(target_arch = "x86_64", feature = "hypervisor")), expect(dead_code, reason = "there are no guests to fetch"))]
+    drivers_send: u32,
     /// The unlock endpoint and the kernel's sender on it ([`unlock_grant`]).
     unlock: TryArc<Endpoint>,
     unlock_send: u32,
@@ -615,6 +620,7 @@ fn create(disk: Option<(TryArc<Endpoint>, Table)>) -> Result<Service, Error> {
     let packages_send = holder.mint_badge(apps_root, rights::SEND, 0, PACKAGES_BADGE).map_err(|_| Error::NoMemory)?;
     let updates_send = holder.mint_badge(apps_root, rights::SEND, 0, UPDATES_BADGE).map_err(|_| Error::NoMemory)?;
     let notes_send = holder.mint_badge(apps_root, rights::SEND, 0, NOTES_BADGE).map_err(|_| Error::NoMemory)?;
+    let drivers_send = holder.mint_badge(apps_root, rights::SEND, 0, DRIVERS_BADGE).map_err(|_| Error::NoMemory)?;
     holder.close(apps_root).map_err(|_| Error::NoMemory)?;
     let apps_grant = Grant { name: APPS_CAP, object: Object::Endpoint(apps.clone()), rights: rights::RECEIVE, under: None, flags: 0 };
     let works = Notification::create().ok_or(Error::NoMemory)?;
@@ -657,7 +663,7 @@ fn create(disk: Option<(TryArc<Endpoint>, Table)>) -> Result<Service, Error> {
     }
     // Lives as long as the kernel: the service is never torn down.
     let holder = Box::leak(Box::new(holder));
-    Ok(Service { endpoint, holder, send, settings, settings_send, secrets, secrets_send, apps, apps_send, packages_send, updates_send, notes_send, unlock, unlock_send, powerbox, powerbox_send, server })
+    Ok(Service { endpoint, holder, send, settings, settings_send, secrets, secrets_send, apps, apps_send, packages_send, updates_send, drivers_send, notes_send, unlock, unlock_send, powerbox, powerbox_send, server })
 }
 
 /// What the heap of `tfs-server` maps at a time (user/tfs-server/src/heap.rs).
@@ -1172,6 +1178,16 @@ pub fn notes_grant() -> Result<Grant<'static>, Error> {
     let guard = SERVICE.lock();
     let service = guard.as_ref().ok_or(Error::NoMemory)?;
     Ok(Grant { name: NOTES_CAP, under: Some((service.holder, service.notes_send)), ..grant })
+}
+
+/// The same for the service that fetches driver packages (`crate::programs::driver_service`) and nobody else: the file service gives it
+/// `/system/drivers`.
+#[cfg(all(target_arch = "x86_64", feature = "hypervisor"))]
+pub fn drivers_grant() -> Result<Grant<'static>, Error> {
+    let grant = apps_grant()?;
+    let guard = SERVICE.lock();
+    let service = guard.as_ref().ok_or(Error::NoMemory)?;
+    Ok(Grant { under: Some((service.holder, service.drivers_send)), ..grant })
 }
 
 /// A send-only grant on the unlock endpoint: for the boot module `unlock`

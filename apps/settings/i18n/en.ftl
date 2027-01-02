@@ -237,3 +237,33 @@ updates-quiet = You hear nothing while you have the latest version. When there i
 updates-install = Nothing is downloaded or installed by itself. To install a new version, open the terminal and type "update get". You approve it before anything is changed.
 updates-no-key = This version of Toren has no key to check the answers with, so it asks nobody yet. Your choice is saved for the versions that can.
 updates-not-saved = The choice could not be saved. Try again.
+
+# The page about the driver that a device of this computer needs and that is not part of Toren. It is only there on such a computer.
+drivers = Drivers
+drivers-hint = A device in this computer needs a driver that is too large to come with Toren. Toren fetches it from Toren's own page on GitHub, and uses it only if it is exactly the one that this version of Toren knows.
+# Headings: which device.
+driver-graphics = Graphics card
+driver-sound = Sound
+driver-network = Network card
+driver-other = Device
+# How far it is.
+driver-waits = The driver is about to be fetched.
+driver-fetches = The driver is being fetched: { $done } of { $of } MB.
+driver-starts = The driver is being started.
+driver-runs = The driver is in use.
+driver-off = The driver is not fetched, because you have turned that off. The device does not work without it.
+driver-offline = The driver is fetched when the computer has a network.
+driver-no-server = The driver could not be fetched from GitHub (code { $code }). Toren tries again by itself.
+driver-wrong = What came from GitHub is not the driver that this version of Toren knows, so it is not used. Toren tries again later.
+driver-no-space = The driver needs { $size } MB more free space on the disk where Toren has its files.
+driver-no-memory = There is not enough free memory to start the driver. Toren tries again by itself.
+driver-no-folder = Toren could not read or write its folder for drivers (code { $code }). Toren tries again by itself.
+driver-failed = The driver has stopped too many times, so Toren does not start it again by itself.
+driver-stopped-computer = The computer stopped or was turned off right after this driver was started, so Toren does not start it by itself. If you try again, save your work first.
+driver-no-device = The computer cannot hand over the device to its driver safely. The command hwinfo in the terminal says why.
+# A check box.
+drivers-fetch = Fetch drivers from GitHub
+drivers-fetch-hint = When you turn this off, nothing more is fetched. A driver that is already here is still used.
+drivers-again = Try again
+drivers-not-kept = The choice could not be saved. Try again.
+drivers-no-answer = The service that fetches drivers does not answer.

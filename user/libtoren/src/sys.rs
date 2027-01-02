@@ -6,7 +6,7 @@ use crate::{
 };
 
 #[cfg(all(any(target_os = "none", toren), target_arch = "x86_64"))]
-pub(crate) fn invoke(number: u64, [a, b, mut c, d, e, f]: [u64; 6]) -> Result<u64, Error> {
+fn kernel(number: u64, [a, b, mut c, d, e, f]: [u64; 6]) -> (u64, u64) {
     let mut status = number;
     // SAFETY: this is Toren's documented kernel entry instruction. The kernel
     // validates syscall arguments. Calls may access the supplied user buffers.
@@ -20,11 +20,11 @@ pub(crate) fn invoke(number: u64, [a, b, mut c, d, e, f]: [u64; 6]) -> Result<u6
             options(nostack)
         );
     }
-    Error::from_status(status, c)
+    (status, c)
 }
 
 #[cfg(all(any(target_os = "none", toren), target_arch = "aarch64"))]
-pub(crate) fn invoke(number: u64, [a, b, c, d, e, f]: [u64; 6]) -> Result<u64, Error> {
+fn kernel(number: u64, [a, b, c, d, e, f]: [u64; 6]) -> (u64, u64) {
     let (status, value);
     // SAFETY: as on x86-64. The kernel changes no other registers (docs/ABI.md).
     unsafe {
@@ -36,12 +36,23 @@ pub(crate) fn invoke(number: u64, [a, b, c, d, e, f]: [u64; 6]) -> Result<u64, E
             options(nostack)
         );
     }
-    Error::from_status(status, value)
+    (status, value)
 }
 
 #[cfg(not(any(target_os = "none", toren)))]
-pub(crate) fn invoke(_: u64, _: [u64; 6]) -> Result<u64, Error> {
-    Error::from_status(9, 0)
+fn kernel(_: u64, _: [u64; 6]) -> (u64, u64) {
+    (9, 0)
+}
+
+pub(crate) fn invoke(number: u64, args: [u64; 6]) -> Result<u64, Error> {
+    let (status, value) = kernel(number, args);
+    Error::from_status(status, value)
+}
+
+/// For a call whose value says more about the error.
+pub(crate) fn invoke_explained(number: u64, args: [u64; 6]) -> Result<u64, (Error, u64)> {
+    let (status, value) = kernel(number, args);
+    Error::from_status(status, value).map_err(|error| (error, value))
 }
 
 /// Starts a Toren process using the block provided by its trusted loader.

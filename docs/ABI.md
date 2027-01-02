@@ -661,7 +661,8 @@ failed: 1 stopping the card, 2 it waits for answers before the reset, 3 it does 
 written, 5 nothing would show the reset, 6 the port is damaged, 7 the port's registers cannot be written, and after the
 reset: 8 no link, 9 no answer, 10 it waits for answers, 11 it may reach memory, 12 its command register or 13 its
 addresses were not cleared, 14 it is damaged, 15 it does not take its addresses back, 16 MSI-X stays on, 17 No Snoop
-stays on, 18 its registers do not turn on, 19 a Realtek card obeys neither its port nor its own command). Event ids, severities and field
+stays on, 18 its registers do not turn on, 19 a Realtek card obeys neither its port nor its own command),
+15 (ABI `driver-service`) a driver package has its driver (ADR-0071), which is not here or not started yet. Event ids, severities and field
 keys are those of "Structured events from the kernel".
 
 ### Launcher (ABI 0.29; op 8 since 0.30, its console since 0.31, its language since 0.32; op 9 since 0.35; op 10 since 0.59)
@@ -808,6 +809,7 @@ worker for installed apps, which has those (ADR-0065, "What an app may do").
 | 10 | `sound` (ABI `app-sound`) | `sound`: SEND and GRANT to the sound service, not transferable, when it runs. Its badge has a number of the app's own and the one right `PLAY` (docs/SOUND.md): it can play, and not set the volume |
 | 11 | — (ABI `app-switches`) | no grant: with it the badge of `net` has no right, so the app begins without the internet, as the user chose, until the service is told otherwise. Needs bit 6 |
 | 12 | `setup` (ABI `app-setup`) | `setup`: SEND to an installer of its own, not transferable, in the boot that installs and while no other installer runs (docs/INSTALLER.md, "The window"). It can erase disks, once the person has typed the code, so the desktop's build allows it for the app that installs only, and never with `network` |
+| 13 | `drivers` (ABI `driver-service`) | `drivers`: SEND to the service that fetches driver packages, not transferable, when it runs ("Driver service"). It says whether drivers may be fetched, so the desktop's build allows it for the Settings app only, and never with `network` |
 
 Any other bit, bit 3 without bit 2, or bit 11 without bit 6, gives `INVALID_ARGUMENT`: the set is closed, and a new grant kind
 is a kernel change. The name `terminal` takes no bits and gets its own grants: the
@@ -881,6 +883,11 @@ apps end with the compositor. After a crash the worker is started again as the i
 (RECEIVE), `net` as an app with `network` does, and `tfs`, which is a sender of its own, with badge 1, on the endpoint `tfs-apps` in the file service: through that it makes and
 opens the folder `/apps`, and nothing else. It fetches the list of apps, installs and removes, one thing at a time (GUI repository `gui/proto`, protocol 15). It goes on when the window closes and ends with the compositor. After a crash it is started again as
 the import worker is.
+
+**Driver service (ABI `driver-service`, ADR-0071).** The boot module `driver-service` is started before the compositor, if a device here needs a package that the system lists, and
+not in the boots that install. It gets `drivers` (RECEIVE), `driver-packages` (SEND, system call 67), `net` as an app with `network` does, and `tfs`, which is a sender of its own, with badge 3, on the endpoint
+`tfs-apps` in the file service: through that it makes and opens the folder `/system/drivers`, and nothing else. The compositor gets `drivers` (SEND) too, to hear when it has to tell the
+user something (GUI repository `gui/proto`, protocol 21). It ends with the compositor, and after a crash it is started again as the import worker is. A guest that it has started goes on.
 
 **Windows for Linux programs (ABI 0.64, ADR-0055).** Every start of an empty managed session's compositor makes an
 endpoint `windows`. The compositor gets its RECEIVE side. The shell of each terminal window that is started from then

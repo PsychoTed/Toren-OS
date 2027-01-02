@@ -47,6 +47,7 @@ members = [
     "demos",
     "fetch",
     "packages",
+    "driver-service",
     "foreign-fs",
     "fat-format",
     "fsread",

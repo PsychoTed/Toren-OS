@@ -128,6 +128,13 @@ fn has_card(index: usize, purpose: Purpose) -> bool {
     super::vm::supported().is_some() && u8::try_from(index).is_ok_and(|index| !pci::cards_for_guests(purpose, Some(index)).is_empty())
 }
 
+/// Is there a device here for one of the packages?
+pub(crate) fn is_needed() -> bool {
+    list().is_some_and(|list| {
+        toren_drivers::packages(list).enumerate().any(|(index, package)| purpose(package.guest).is_some_and(|purpose| has_card(index, purpose)))
+    })
+}
+
 /// May programs want to call a graphics guest that is started later?
 pub(super) fn may_draw() -> bool {
     list().is_some_and(|list| {

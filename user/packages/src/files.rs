@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! The file service, asked for the folder `/apps`.
+//! The file service, asked for a folder: `/apps`. `driver-service` has this file too.
 
 use crate::disk::{BROKEN, Files, Folder, put};
 use crate::protocol::{self, FAILURE, SHARED_BYTES, TREE_WRITE_SHARED};
@@ -102,35 +102,42 @@ impl Service {
     }
 }
 
-/// The folder from the file service, as the package service has it.
-pub fn open(files: Endpoint) -> Result<Folder<Service>> {
-    const APPS: &[u8] = b"/apps";
-    let mut buffer = [0; MAX_MESSAGE];
-    let end = put(&mut buffer, &[APPS])?;
-    match ask(files, protocol::MKDIR, &mut buffer, end) {
-        Ok(_) | Err(Error::Disk(protocol::ERR_EXISTS)) => {}
-        Err(error) => return Err(error),
-    }
-    // The file service hears on a thread of its own that this program's last endpoint is gone, so the folder can still be
-    // taken by that one.
-    let until = now()?.saturating_add(TAKEN);
-    let (root, own) = loop {
-        let end = put(&mut buffer, &[APPS])?;
-        match ask(files, protocol::TREE, &mut buffer, end) {
-            Ok((answer, own)) => {
-                let root = u64::from_le_bytes(*answer.first_chunk().ok_or(BROKEN)?);
-                break (root, own.ok_or(BROKEN)?);
-            }
-            Err(Error::Disk(protocol::ERR_BUSY)) if now()? < until => pause(AGAIN)?,
-            Err(error) => return Err(error),
-        }
-    };
+/// The last of `folders` from the file service, as a service has it. Each is made if it is not there.
+pub fn open(files: Endpoint, folders: &[&[u8]]) -> Result<Folder<Service>> {
+    let (own, root) = take(files, folders)?;
     let service = Service {
         endpoint: Endpoint(own.handle()),
         _own: Some(own),
         shared: Way::NotYet,
     };
     Ok(Folder::new(service, root))
+}
+
+/// The same: the way to it, which nobody else gets meanwhile, and its number.
+pub fn take(files: Endpoint, folders: &[&[u8]]) -> Result<(OwnedHandle, Node)> {
+    let mut buffer = [0; MAX_MESSAGE];
+    for path in folders {
+        let end = put(&mut buffer, &[path])?;
+        match ask(files, protocol::MKDIR, &mut buffer, end) {
+            Ok(_) | Err(Error::Disk(protocol::ERR_EXISTS)) => {}
+            Err(error) => return Err(error),
+        }
+    }
+    let path = folders.last().ok_or(BROKEN)?;
+    // The file service hears on a thread of its own that this program's last endpoint is gone, so the folder can still be
+    // taken by that one.
+    let until = now()?.saturating_add(TAKEN);
+    loop {
+        let end = put(&mut buffer, &[path])?;
+        match ask(files, protocol::TREE, &mut buffer, end) {
+            Ok((answer, own)) => {
+                let root = u64::from_le_bytes(*answer.first_chunk().ok_or(BROKEN)?);
+                return Ok((own.ok_or(BROKEN)?, root));
+            }
+            Err(Error::Disk(protocol::ERR_BUSY)) if now()? < until => pause(AGAIN)?,
+            Err(error) => return Err(error),
+        }
+    }
 }
 
 fn now() -> Result<u64> {
