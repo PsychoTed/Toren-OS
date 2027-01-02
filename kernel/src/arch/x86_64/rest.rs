@@ -101,7 +101,7 @@ pub fn report() {
         crate::test::line(format_args!("rest: no energy counter here"));
         return;
     };
-    crate::println!("Power at rest: measuring for about 15 seconds, please do not touch the computer...");
+    crate::println!("Power at rest: measuring for up to 25 seconds, please do not touch the computer...");
     let first = measure("hlt", meter);
     let deep = match why_not() {
         Some(why) => {
@@ -117,6 +117,15 @@ pub fn report() {
         }
     };
     let last = measure("hlt-again", meter);
+    // What a faster processor would use meanwhile (#1384).
+    if let Some(before) = super::clock_speed::preference() {
+        for (name, what) in [("hlt-prefer-0x40", 0x40), ("hlt-prefer-0", 0)] {
+            if super::clock_speed::prefer(what) {
+                measure(name, meter);
+            }
+        }
+        super::clock_speed::prefer(before);
+    }
     let watts = |milliwatts: Option<u64>| milliwatts.map_or(alloc::string::String::from("not measured"), |mw| alloc::format!("{}.{:02} W", mw / 1000, mw % 1000 / 10));
     crate::println!("Power at rest: {} and {} as today, {} in deeper sleep", watts(first), watts(last), watts(deep));
 }

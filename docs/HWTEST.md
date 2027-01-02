@@ -73,6 +73,8 @@ The self-test kernel with `test=hwtest` on the boot line (`kernel/src/test.rs`):
    event, kernel stack and IPC round-trip checks.
 2. The stress test (3 s on every CPU), then what the processor uses at rest: with `hlt`, as Toren rests, and on Intel's Core
    processors from Sandy Bridge to Comet Lake also in the deeper sleep C6 (`TEST: rest ...`, about 15 s; DOS-363). Only where the processor has an energy counter.
+   Where the processor chooses its speed by itself (HWP), the IPC round trip and the rest are also measured with two preferences that want more
+   speed than the firmware's (`TEST: speed_choice ...`, `rest hlt-prefer-...`, another 10 s). `TEST: cpu_speed_mhz` says how fast it ran.
 3. The machine's identity from SMBIOS (`kernel/src/smbios.rs`).
 4. Each AHCI and NVMe controller's driver once in `list` mode (every disk's model and size,
    no sector read), then the disk drivers as a normal boot starts them, then the shell's `hwinfo`, `lsblk`,

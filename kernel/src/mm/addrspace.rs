@@ -1354,7 +1354,7 @@ impl AddressSpace {
     ///
     /// An untouched page reads as zeroes without getting a page. A write
     /// gives it one, so at most 17 pages are zeroed with the lock held.
-    fn copy_user(&self, addr: u64, len: usize, write: bool, mut f: impl FnMut(usize, *mut u8, usize)) -> Result<(), UserCopyError> {
+    fn copy_user(&self, addr: u64, len: usize, write: bool, f: impl FnMut(usize, *mut u8, usize)) -> Result<(), UserCopyError> {
         if len == 0 {
             return Ok(());
         }
@@ -1362,8 +1362,18 @@ impl AddressSpace {
             return Err(UserCopyError::TooLong);
         }
         let end = user_range_end(addr, len as u64).ok_or(UserCopyError::BadRange)?;
+        // Most are small and lie in one page: no room for 17 is made and cleared for those.
+        if (addr ^ (end - 1)) < PAGE_SIZE {
+            self.copy_pages(addr, end, write, &mut [UserPage::Untouched], f)
+        } else {
+            self.copy_pages(addr, end, write, &mut [UserPage::Untouched; MAX_USER_COPY / PAGE_SIZE as usize + 1], f)
+        }
+    }
+
+    /// `copy_user` for a range that has been checked, with room in `pages` for each page that it touches.
+    fn copy_pages(&self, addr: u64, end: u64, write: bool, pages: &mut [UserPage], mut f: impl FnMut(usize, *mut u8, usize)) -> Result<(), UserCopyError> {
+        let len = (end - addr) as usize;
         // Page by page, so that each is looked up once.
-        let mut pages = [UserPage::Untouched; MAX_USER_COPY / PAGE_SIZE as usize + 1];
         let first = addr & !(PAGE_SIZE - 1);
         let mut t = loop {
             let mut t = self.tables.lock();
@@ -1394,7 +1404,7 @@ impl AddressSpace {
             }
         };
         let mut off = 0usize;
-        for state in pages {
+        for &mut state in pages {
             if off == len {
                 break;
             }

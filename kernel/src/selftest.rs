@@ -50,6 +50,7 @@ pub const TESTS: &[Test] = &[
     Test { id: "memory_steps", run: crate::mm::account_test::test_steps },
     Test { id: "program_ends", run: crate::programs::test_ends },
     Test { id: "sleep_contract", run: test_sleep },
+    Test { id: "late_ticks", run: crate::alarm::test_groups },
     Test { id: "cpu_index", run: test_cpu_index },
     Test { id: "cpu_info", run: test_cpu_info },
     Test { id: "map_phys", run: test_map_phys },

@@ -581,6 +581,10 @@ pub fn run() -> ! {
     #[cfg(feature = "selftest")]
     if case == CASE_SELFTEST || case == CASE_HWTEST {
         #[cfg(target_arch = "x86_64")]
+        if case == CASE_HWTEST {
+            speed("before");
+        }
+        #[cfg(target_arch = "x86_64")]
         {
             let same = crate::usertest::ipc_roundtrip_tsc(0, 0);
             let cross = if arch::smp::online_count() > 1 {
@@ -642,6 +646,11 @@ pub fn run() -> ! {
         }
         let same = crate::usertest::ipc_roundtrip_us(0, 0);
         let cross = if arch::smp::online_count() > 1 { crate::usertest::ipc_roundtrip_us(0, 1).map(Some) } else { Some(None) };
+        #[cfg(target_arch = "x86_64")]
+        if case == CASE_HWTEST {
+            speed("after");
+            arch::compare_speeds();
+        }
         crate::sched::sleep_ms(20);
         match (same, cross) {
             (Some((sm, sb)), Some(c)) => match c {
@@ -723,6 +732,12 @@ pub fn run() -> ! {
     line(format_args!("event_check {} warnings_or_errors={}", if bad_events == 0 { "pass" } else { "fail" }, bad_events));
     // Only information: the times are noisy in QEMU without KVM (TESTING.md).
     let (avg, max, n) = crate::alarm::latency_us();
+    #[cfg(feature = "selftest")]
+    {
+        let [half, most] = crate::alarm::most_below_us();
+        line(format_args!("irq_latency_us avg={avg} max={max} samples={n} half_below={half} most_below={most}"));
+    }
+    #[cfg(not(feature = "selftest"))]
     line(format_args!("irq_latency_us avg={} max={} samples={}", avg, max, n));
     let mut ok = passed == total && leak_free && bad_events == 0 && stacks_ok && ipc_ok;
     if case == CASE_AP_ALLOC {
@@ -1135,6 +1150,13 @@ fn selftest_json() {
         j.end_arr().field_u64("passed", passed as u64).field_u64("total", total as u64);
         j.field_bool("built_in", crate::selftest::BUILT_IN).end_obj();
     });
+}
+
+/// How fast the first processor ran in its last 20 ms of work, before and after the measurements: a slow one looks like a slow kernel (#1384).
+#[cfg(all(feature = "selftest", target_arch = "x86_64"))]
+fn speed(when: &str) {
+    let [now, start, asked] = arch::speeds(0);
+    line(format_args!("cpu_speed_mhz {when} now={now} firmware={start} asked={asked} tsc={}", arch::apic_tsc_per_ms() / 1000));
 }
 
 fn exit(pass: bool) -> ! {
