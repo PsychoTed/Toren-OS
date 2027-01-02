@@ -5,6 +5,7 @@
 //! ledig, så stora sammanhängande områden finns kvar (behövs för DMA och
 //! stora sidor). Lediga block bildar dubbellänkade listor som lagras i själva
 //! de lediga sidorna, så allokatorn kostar bara en byte metadata per sida.
+//! Large holes between the banks of memory have no bytes ([`Banks`], DOS-118).
 //!
 //! **Ägarskap (DOS-008).** `alloc_block` ger ett `PhysicalBlock` som inte går
 //! att kopiera, och `free_block` tar det som värde, med rätt storlek. Där
@@ -162,8 +163,101 @@ struct Node {
     prev: u64,
 }
 
+/// The size of the largest block. A bank begins and ends at a multiple of it, so a block and its buddy are in the same one.
+const BLOCK: u64 = 1 << MAX_ORDER;
+/// The most banks. With more stretches of memory than that, those with the smallest holes between them share one.
+const MAX_BANKS: usize = 16;
+/// A smaller hole than this gets bytes too (64 MiB, which costs 16 KiB at most), so that firmware's many small ones do not take
+/// the banks.
+const SMALL_HOLE: u64 = (64 << 20) / PAGE_SIZE;
+
+/// A stretch of page numbers with a byte for each page. What is between two banks has none (DOS-118).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct Bank {
+    start: u64,
+    end: u64,
+    /// The bytes of all banks before this one.
+    at: u64,
+}
+
+/// The banks, lowest first.
+#[derive(Clone, Copy)]
+struct Banks {
+    list: [Bank; MAX_BANKS],
+    count: usize,
+}
+
+impl Banks {
+    const fn empty() -> Banks {
+        Banks { list: [Bank { start: 0, end: 0, at: 0 }; MAX_BANKS], count: 0 }
+    }
+
+    fn all(&self) -> &[Bank] {
+        &self.list[..self.count]
+    }
+
+    /// Make room for the pages `start..end`, in any order and also if some are there already.
+    fn add(&mut self, start: u64, end: u64) {
+        if start >= end {
+            return;
+        }
+        let mut new = Bank { start: start / BLOCK * BLOCK, end: end.next_multiple_of(BLOCK), at: 0 };
+        // One more than there is room for, and then the two with the smallest hole between them become one.
+        let mut list = [new; MAX_BANKS + 1];
+        let mut count = 0;
+        let mut placed = false;
+        for bank in self.all() {
+            if bank.end + SMALL_HOLE <= new.start {
+                list[count] = *bank;
+                count += 1;
+            } else if new.end + SMALL_HOLE <= bank.start {
+                if !placed {
+                    list[count] = new;
+                    count += 1;
+                    placed = true;
+                }
+                list[count] = *bank;
+                count += 1;
+            } else {
+                new.start = new.start.min(bank.start);
+                new.end = new.end.max(bank.end);
+            }
+        }
+        if !placed {
+            list[count] = new;
+            count += 1;
+        }
+        if count > MAX_BANKS {
+            let first = (0..count - 1).min_by_key(|&i| list[i + 1].start - list[i].end).unwrap_or(0);
+            list[first].end = list[first + 1].end;
+            list.copy_within(first + 2..count, first + 1);
+            count -= 1;
+        }
+        let mut at = 0;
+        for bank in &mut list[..count] {
+            bank.at = at;
+            at += bank.end - bank.start;
+        }
+        self.list.copy_from_slice(&list[..MAX_BANKS]);
+        self.count = count;
+    }
+
+    /// Bytes for all of them.
+    fn bytes(&self) -> u64 {
+        self.all().last().map_or(0, |bank| bank.at + bank.end - bank.start)
+    }
+
+    /// Where the byte of a page is, or `None` between the banks.
+    fn index(&self, pfn: u64) -> Option<u64> {
+        let bank = self.all().iter().find(|bank| pfn < bank.end)?;
+        Some(bank.at + pfn.checked_sub(bank.start)?)
+    }
+}
+
 struct Buddy {
     meta: *mut u8,
+    banks: Banks,
+    /// The first page number after all memory that the allocator has.
     frames: u64,
     heads: [[u64; MAX_ORDER + 1]; 2],
     total: u64,
@@ -237,6 +331,7 @@ impl Buddy {
     const fn empty() -> Buddy {
         Buddy {
             meta: core::ptr::null_mut(),
+            banks: Banks::empty(),
             frames: 0,
             heads: [[NONE; MAX_ORDER + 1]; 2],
             total: 0,
@@ -261,11 +356,30 @@ impl Buddy {
     }
 
     fn meta(&self, pfn: u64) -> u8 {
-        unsafe { *self.meta.add(pfn as usize) }
+        match self.banks.index(pfn) {
+            // SAFETY: `meta` has `banks.bytes()` bytes, and `index` is below that.
+            Some(index) => unsafe { *self.meta.add(index as usize) },
+            None => UNMANAGED,
+        }
     }
 
     fn set_meta(&mut self, pfn: u64, v: u8) {
-        unsafe { *self.meta.add(pfn as usize) = v };
+        let index = self.banks.index(pfn).expect("frame: a page outside the memory banks");
+        // SAFETY: as in `meta`.
+        unsafe { *self.meta.add(index as usize) = v };
+    }
+
+    /// The first run of pages from `from` on whose byte is `value`. There is always a hole between two
+    /// banks, so a run ends where its bank does.
+    fn next_run(&self, from: u64, value: u8) -> Option<(u64, u64)> {
+        for bank in self.banks.all() {
+            let first = from.max(bank.start);
+            if let Some(start) = (first..bank.end).find(|&pfn| self.meta(pfn) == value) {
+                let end = (start..bank.end).find(|&pfn| self.meta(pfn) != value).unwrap_or(bank.end);
+                return Some((start, end));
+            }
+        }
+        None
     }
 
     fn push(&mut self, order: usize, pfn: u64) {
@@ -469,20 +583,21 @@ impl Buddy {
 
     /// `count` free blocks of the largest size in a row, wholly below page `end`. The first one's page.
     fn alloc_run(&mut self, count: u64, end: u64, account: Account) -> Option<u64> {
-        const BLOCK: u64 = 1 << MAX_ORDER;
         if !self.can_spare(count * BLOCK, account) {
             return None;
         }
-        let end = self.frames.min(end) / BLOCK;
-        let mut run = 0;
-        for block in 0..end {
-            run = if self.meta(block * BLOCK) == MAX_ORDER as u8 { run + 1 } else { 0 };
-            if run == count {
-                let first = block + 1 - count;
-                for block in first..=block {
-                    self.take_block(block * BLOCK, MAX_ORDER, MAX_ORDER, account);
+        let banks = self.banks;
+        for bank in banks.all() {
+            let mut run = 0;
+            for block in bank.start / BLOCK..bank.end.min(end) / BLOCK {
+                run = if self.meta(block * BLOCK) == MAX_ORDER as u8 { run + 1 } else { 0 };
+                if run == count {
+                    let first = block + 1 - count;
+                    for block in first..=block {
+                        self.take_block(block * BLOCK, MAX_ORDER, MAX_ORDER, account);
+                    }
+                    return Some(first * BLOCK);
                 }
-                return Some(first * BLOCK);
             }
         }
         None
@@ -615,9 +730,11 @@ pub fn init() {
     let managed = || entries().filter(|e| matches!(e.kind,
         MEMMAP_USABLE | MEMMAP_BOOTLOADER_RECLAIMABLE | MEMMAP_ACPI_RECLAIMABLE));
     let (mut frames, mut used, mut conflicts) = (0, 0, 0);
+    let mut banks = Banks::empty();
     for entry in managed() {
         eligible_ranges(&entry, entries(), |start, end| {
             frames = frames.max(end);
+            banks.add(start, end);
             used += end - start;
         }, |start, end| {
             crate::println!("Memory map conflict: skipping physical pages {start:#x}..{end:#x}");
@@ -625,10 +742,13 @@ pub fn init() {
         });
     }
     crate::skipped::note("memory map pages", used + conflicts, used, "firmware ranges overlap");
-    let meta_pages = frames.div_ceil(PAGE_SIZE);
+    let meta_pages = banks.bytes().div_ceil(PAGE_SIZE);
     #[cfg(feature = "selftest")]
     if crate::test::active() {
-        crate::test::line(format_args!("boot_memory buddy_metadata_bytes={}", meta_pages * PAGE_SIZE));
+        crate::test::line(format_args!(
+            "boot_memory buddy_metadata_bytes={} banks={} with_holes={}",
+            meta_pages * PAGE_SIZE, banks.count, frames.next_multiple_of(PAGE_SIZE),
+        ));
     }
 
     let mut backing = None;
@@ -649,8 +769,9 @@ pub fn init() {
 
     let mut b = BUDDY.lock();
     b.meta = phys_to_virt(meta_start * PAGE_SIZE);
+    b.banks = banks;
     b.frames = frames;
-    unsafe { core::ptr::write_bytes(b.meta, UNMANAGED, frames as usize) };
+    unsafe { core::ptr::write_bytes(b.meta, UNMANAGED, banks.bytes() as usize) };
 
     for entry in managed() {
         eligible_ranges(&entry, entries(), |mut p, end| {
@@ -704,17 +825,10 @@ pub fn init() {
 #[cfg(target_arch = "x86_64")]
 pub(super) fn admit_high_memory() {
     let mut b = BUDDY.lock();
-    let mut p = BOOTSTRAP_END_PFN;
-    while p < b.frames {
-        if b.meta(p) != HIGH_PENDING {
-            p += 1;
-            continue;
-        }
-        let start = p;
-        while p < b.frames && b.meta(p) == HIGH_PENDING {
-            p += 1;
-        }
-        b.add_range(start, p);
+    let mut from = BOOTSTRAP_END_PFN;
+    while let Some((start, end)) = b.next_run(from, HIGH_PENDING) {
+        b.add_range(start, end);
+        from = end;
     }
 }
 
@@ -760,16 +874,9 @@ pub(super) unsafe fn reclaim_acpi() -> u64 {
 fn reclaim(pending: u8) -> u64 {
     let mut b = BUDDY.lock();
     let mut pages = 0;
-    let mut p = 0;
-    while p < b.frames {
-        if b.meta(p) != pending {
-            p += 1;
-            continue;
-        }
-        let start = p;
-        while p < b.frames && b.meta(p) == pending {
-            p += 1;
-        }
+    let mut from = 0;
+    while let Some((start, p)) = b.next_run(from, pending) {
+        from = p;
         crate::arch::smp_poll();
         #[cfg(target_arch = "x86_64")]
         {
@@ -807,6 +914,64 @@ pub fn test_conflicting_ranges() -> bool {
         frames
     };
     allowed(&map[0]) == 0b1100_1010 && allowed(&map[2]) == 0 && allowed(&map[3]) == 0
+}
+
+/// Memory with large holes takes bytes for its pages alone, and every page finds its own byte (DOS-118).
+#[cfg(feature = "selftest")]
+pub fn test_banks() -> bool {
+    const MIB: u64 = (1 << 20) / PAGE_SIZE;
+    const GIB: u64 = 1024 * MIB;
+    let mut ok = true;
+    let mut check = |what: &str, good: bool| {
+        if !good {
+            crate::println!("  banks: {what}");
+        }
+        ok &= good;
+    };
+    let build = |ranges: &[(u64, u64)]| {
+        let mut banks = Banks::empty();
+        for &(start, end) in ranges {
+            banks.add(start, end);
+        }
+        banks
+    };
+    // Every bank is whole blocks, they are apart and in order, and the bytes of one begin where those of the one before end.
+    let sound = |banks: &Banks| {
+        let mut at = 0;
+        banks.all().iter().all(|bank| {
+            let good = bank.start < bank.end && bank.start % BLOCK == 0 && bank.end % BLOCK == 0 && bank.at == at;
+            at += bank.end - bank.start;
+            good
+        }) && banks.all().windows(2).all(|two| two[0].end < two[1].start) && at == banks.bytes()
+    };
+
+    // A server: 2 GiB, 14 GiB above 4 GiB, and a bank at 1 TiB with a page too many at each end.
+    let ranges = [(1, 2 * GIB), (4 * GIB, 18 * GIB), (1024 * GIB - 1, 1040 * GIB + 1)];
+    let server = build(&ranges);
+    check("three banks", server.count == 3 && sound(&server));
+    check("32 GiB take 8 MiB and not 260", server.bytes() == 32 * GIB + 2 * BLOCK);
+    check("the holes have none", [2 * GIB, 4 * GIB - 1, 18 * GIB, 1000 * GIB, 1040 * GIB + BLOCK, u64::MAX]
+        .iter().all(|&pfn| server.index(pfn).is_none()));
+    check("a byte each", server.index(0) == Some(0) && server.index(4 * GIB) == Some(2 * GIB)
+        && server.index(1024 * GIB) == Some(16 * GIB + BLOCK) && server.index(1040 * GIB) == Some(32 * GIB + BLOCK));
+    let [a, b, c] = ranges;
+    check("in any order", build(&[c, a, b, a]).all() == server.all());
+
+    check("no memory", build(&[(5, 5)]).count == 0 && Banks::empty().index(0).is_none());
+    check("a small hole", build(&[(0, MIB), (40 * MIB, 50 * MIB)]).count == 1);
+    check("what is between joins both", build(&[(0, GIB), (2 * GIB, 3 * GIB), (GIB, 2 * GIB)]).count == 1);
+
+    // More stretches than banks, from the top down: all pages still have a byte of their own.
+    let mut many = Banks::empty();
+    let place = |i: u64| i * i * GIB;
+    for i in (1..=40).rev() {
+        many.add(place(i), place(i) + GIB / 2);
+        check("sound while it fills", sound(&many));
+    }
+    check("all banks", many.count == MAX_BANKS);
+    check("every page", (1..=40).all(|i| many.index(place(i)).is_some() && many.index(place(i) + GIB / 2 - 1).is_some()));
+    check("the largest holes are left out", many.index(place(40) - GIB).is_none() && many.index(place(2) - GIB).is_some());
+    ok
 }
 
 /// Första fysiska adressen ovanför allt minne som allokatorn hanterar.
@@ -1215,7 +1380,7 @@ pub unsafe fn free_raw(phys: u64, order: usize) {
 #[cfg(feature = "selftest")]
 pub fn boot_excluded_pages() -> u64 {
     let b = BUDDY.lock();
-    b.frames.div_ceil(PAGE_SIZE) + b.boot_denied
+    b.banks.bytes().div_ceil(PAGE_SIZE) + b.boot_denied
 }
 
 /// (totalt antal sidor, lediga sidor)
@@ -1437,7 +1602,11 @@ pub fn test_promise() -> bool {
     // The block and its buddy, which is not in this allocator.
     let base = first & !(2 * PAGES - 1);
     let mut meta = [UNMANAGED; 2 * PAGES as usize];
-    let mut b = Buddy { meta: meta.as_mut_ptr().wrapping_sub(base as usize), frames: base + 2 * PAGES, ..Buddy::empty() };
+    let mut banks = Banks::empty();
+    // Not whole blocks as in the real one: nothing outside these pages is looked at, as they are not free.
+    banks.list[0] = Bank { start: base, end: base + 2 * PAGES, at: 0 };
+    banks.count = 1;
+    let mut b = Buddy { meta: meta.as_mut_ptr(), banks, frames: base + 2 * PAGES, ..Buddy::empty() };
     b.add_range(first, first + PAGES);
     let mut ok = true;
     let mut check = |what: &str, good: bool| {
