@@ -141,6 +141,9 @@ program-games = Windows games
 program-games-hint = Proton, which many Windows games need. About 700 MB to fetch.
 program-browser = Web browser
 program-browser-hint = Firefox. About 300 MB to fetch.
+# On the same page, ticked from the start (ADR-0058).
+updates = Look for updates by itself
+updates-hint = Toren asks GitHub once a day which version is the latest, and says so when there is a newer one. Nothing is installed by itself. You can change this in Settings.
 password-page = Password
 encrypted = Encrypted (recommended)
 not-encrypted = Not encrypted
