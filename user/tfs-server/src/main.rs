@@ -376,6 +376,8 @@ mod target {
             Ordering::Release,
         );
         ARGON2_KIB.store(argument("argon2-kib="), Ordering::Release);
+        // Half of what was free when the kernel started this.
+        crate::service::node_memory(u64::from(ARGON2_KIB.load(Ordering::Relaxed)) * 1024);
         ORIGINAL.store(argument("original="), Ordering::Release);
         if map_wallpaper(&start, argument("wallpaper=")).is_err() {
             let _ = debug_write("tfs-server: WARNING the wallpaper is not shown as a file\n");

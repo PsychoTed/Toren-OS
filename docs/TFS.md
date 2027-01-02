@@ -452,8 +452,11 @@ volume (then snapshots do not apply fully to that file, and that shall be visibl
 * **Intent log** (like ZFS ZIL) for fast `fsync`. The log is encrypted with the same nonce rule.
 * **Compression** (LZ4 default, zstd optional) often makes writes faster.
 * **Asynchronous I/O** via shared queues (see [IPC.md](IPC.md)), built for NVMe's many queues.
-* **Tree nodes in memory:** `tfs-server` keeps the 1024 nodes (4 MiB) of the file tree that it used last, checked
+* **Tree nodes in memory:** `tfs-server` keeps the nodes of the file tree that it used last, checked
 and opened. Without them each lookup reads its way from the root through the disk driver again.
+  * How many depends on the computer: at least 1024 (4 MiB), and at most 1/32 of half the memory that is free at the start, up to 32 MiB. It is taken when there are so many.
+  With 1024, Firefox's third start still read a thousand nodes and small files again (2027-01-02).
+  * What a transaction has written is kept too, as each one writes the way from the root to what has changed anew.
   * A node is found by its whole pointer, with address, transaction, nonce and checksum, never by the address
   alone. A freed block that is used again has another pointer, and so has a changed node, so a discarded
   transaction and a snapshot need no special care.

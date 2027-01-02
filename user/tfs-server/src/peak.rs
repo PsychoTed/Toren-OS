@@ -297,6 +297,8 @@ fn peak_heap_when_a_large_file_goes() {
         fs.commit().unwrap();
         drop(fs);
         let mut s = Service::mount(&mut disk, 3).unwrap();
+        // They take as much as they may, whatever is done.
+        s.keep_no_nodes();
         NOW.store(1 << 30, Ordering::Relaxed);
         PEAK.store(1 << 30, Ordering::Relaxed);
         COUNTED.with(|c| c.set(true));

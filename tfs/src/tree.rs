@@ -895,6 +895,25 @@ fn persist_repairs<D: BlockDevice>(dev: &mut D, stats: &mut Reads) -> Result<(),
     Ok(())
 }
 
+/// Whether everything that `node`, which is at `p`, points to may be there.
+fn has_right_children(node: &Node, p: &BlockPtr, stats: &Reads) -> bool {
+    let sealed = p.enc != EncryptionAlg::None;
+    let same = |c: &BlockPtr| (c.enc != EncryptionAlg::None) == sealed;
+    match &node.entries {
+        Entries::Interior(e) => e
+            .iter()
+            .all(|(_, c)| !matches!(c, Child::Clean(cp) if !same(cp))),
+        Entries::Leaf(e) => e.iter().all(|(_, v)| match v {
+            Val::Data(Data::Clean(d)) => {
+                check_data_ptr(d, &stats.data, stats.crypt.is_some()).is_ok() && same(d)
+            }
+            // A plain leaf holds plain subtrees only.
+            Val::Tree(Some(Child::Clean(sp))) => sealed || same(sp),
+            _ => true,
+        }),
+    }
+}
+
 /// Läser och avkodar en nod. Ett löv med en ogiltig pekare till datablock räknas som en trasig
 /// nod: checksumman stämmer, men innehållet bryter mot formatet.
 ///
@@ -909,36 +928,8 @@ fn load<D: BlockDevice>(dev: &mut D, p: &BlockPtr, stats: &mut Reads) -> Result<
     };
     let (b, known) = read_verified(dev, p, stats)?;
     let node = Node::decode(&b, p.level, p.obj_type).ok_or(corrupt)?;
-    let sealed = p.enc != EncryptionAlg::None;
-    let same = |c: &BlockPtr| (c.enc != EncryptionAlg::None) == sealed;
-    match &node.entries {
-        Entries::Interior(e) => {
-            for (_, c) in e {
-                if let Child::Clean(cp) = c
-                    && !same(cp)
-                {
-                    return Err(corrupt);
-                }
-            }
-        }
-        Entries::Leaf(e) => {
-            for (_, v) in e {
-                match v {
-                    Val::Data(Data::Clean(d)) => {
-                        check_data_ptr(d, &stats.data, stats.crypt.is_some())
-                            .map_err(|_| corrupt)?;
-                        if !same(d) {
-                            return Err(corrupt);
-                        }
-                    }
-                    // A plain leaf holds plain subtrees only.
-                    Val::Tree(Some(Child::Clean(sp))) if !sealed && !same(sp) => {
-                        return Err(corrupt);
-                    }
-                    _ => {}
-                }
-            }
-        }
+    if !has_right_children(&node, p, stats) {
+        return Err(corrupt);
     }
     // Only now, and only these bytes: `checked` relies on it.
     if !known && !stats.check_all {
@@ -1864,8 +1855,8 @@ impl<D: BlockDevice> Tree<D> {
 
     /// Keeps up to `limit` tree nodes in memory, 4 KiB each, so that they are read from the disk
     /// only once. In an encrypted pool they are in plain text; they are overwritten when
-    /// they are thrown out, when the keys are replaced and with the tree. The memory for all of them is
-    /// taken now; without it none are kept. 0, as from the start, keeps none.
+    /// they are thrown out, when the keys are replaced and with the tree. Their memory is
+    /// taken when they are there; without more of it, no more are kept. 0, as from the start, keeps none.
     /// [`scrub`](Self::scrub) always reads the disk.
     pub fn cache_nodes(&mut self, limit: usize) {
         self.stats.nodes = NodeCache::new(limit);
@@ -2980,6 +2971,23 @@ fn write_child<D: BlockDevice>(
             }
         }
     }
+    let p = write_node(dev, space, node, txg, stats, ty, key_gen)?;
+    *c = Child::Clean(p);
+    Ok(p)
+}
+
+/// Writes one node whose children are written. Not a part of [`write_child`], which would have the blocks on the stack once for each
+/// level of the tree.
+#[inline(never)]
+fn write_node<D: BlockDevice>(
+    dev: &mut D,
+    space: &mut Allocator,
+    node: &Node,
+    txg: u64,
+    stats: &mut Reads,
+    ty: ObjectType,
+    key_gen: u32,
+) -> Result<BlockPtr, TreeError> {
     let mut block = node.encode();
     let a0 = space.alloc(1)?;
     let a1 = space.alloc_ditto(1)?;
@@ -3006,6 +3014,7 @@ fn write_child<D: BlockDevice>(
         cksum: [0; 16],
         tag: [0; 16],
     };
+    let open = block;
     seal(stats, key_gen, &mut p, &mut block)?;
     // The checksum covers the stored (sealed) bytes, so scrubbing and repair need no key.
     p.set_checksum(&block);
@@ -3014,7 +3023,11 @@ fn write_child<D: BlockDevice>(
     dev.write(a0.start(), &block)?;
     dev.write(a1.start(), &block)?;
     stats.stats.nodes_written += 1;
-    *c = Child::Clean(p);
+    // The next lookup needs it: each commit writes the way from the root to what has changed anew. It has to be what `load`
+    // accepts.
+    if has_right_children(node, &p, stats) {
+        stats.nodes.put(&p, &open);
+    }
     Ok(p)
 }
 
