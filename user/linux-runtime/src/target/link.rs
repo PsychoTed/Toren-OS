@@ -352,7 +352,7 @@ impl Shared {
             asked: false,
         };
         // What the last one shared with others is not here. Its handles mean something else now, and are not closed.
-        self.member = Member::new(link, pid);
+        self.member = Member::new(link, pid).take_over(&mut self.member);
         direct::forget_all();
         self.wake = Notification(wake);
         match files {

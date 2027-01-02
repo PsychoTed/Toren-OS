@@ -909,6 +909,136 @@ fn room_for_what_was_taken() {
     assert_eq!(write(70_000), Some(65536));
 }
 
+/// A program looks at a pipe where nothing ever comes, together with one that is used all the time. Only what happens there needs questions.
+#[test]
+fn looking_at_a_quiet_pipe_again_needs_no_question() {
+    let near = group();
+    let asked = Rc::new(Cell::new(0));
+    let mut reader = Member::new(Counts(near.clone(), asked.clone()), PID);
+    let [quiet, busy] = [0; 2].map(|_| Pipes::create(&mut reader, Flow::Bytes).unwrap());
+    let holds = [quiet, busy].map(|pipe| Hold::End(pipe, End::Write));
+    let (pid, process) = reader
+        .fork(holds.into(), Namespaces::default(), false)
+        .unwrap();
+    let mut writer = Member::new(Near(near.0.clone(), process), pid);
+    near.0.borrow_mut().never_busy(quiet);
+    near.0.borrow_mut().never_busy(busy);
+    let ends = [(quiet, End::Read), (busy, End::Read)];
+    let mut buf = [0; 100];
+    for round in 0..20 {
+        writer.write(busy, b"abc", &mut Vec::new()).unwrap();
+        writer.flush();
+        if near.0.borrow_mut().woken().contains(&0) {
+            reader.woken();
+        }
+        // What came is heard of with the first question.
+        let seen = Pipes::look(&mut reader, &ends, &[], &[]);
+        assert_eq!(seen.pipes[0].next, None);
+        assert_eq!(seen.pipes[1].bytes, 3);
+        assert_eq!(reader.read(busy, &mut buf).unwrap().unwrap().bytes, 3);
+        reader.flush_visible();
+        asked.set(0);
+        for _ in 0..5 {
+            let seen = Pipes::look(&mut reader, &ends, &[], &[]);
+            assert_eq!([seen.pipes[0].next, seen.pipes[1].next], [None; 2]);
+            reader.flush_visible();
+        }
+        assert!(
+            asked.get() <= usize::from(round == 0),
+            "{round}: {}",
+            asked.get()
+        );
+    }
+    // It hears of the first thing that comes there, and of the end.
+    writer.write(quiet, b"abc", &mut Vec::new()).unwrap();
+    writer.flush();
+    assert_eq!(near.0.borrow_mut().woken(), [0]);
+    reader.woken();
+    assert_eq!(Pipes::look(&mut reader, &ends, &[], &[]).pipes[0].bytes, 3);
+    reader.read(quiet, &mut buf).unwrap();
+    Pipes::look(&mut reader, &ends, &[], &[]);
+    reader.flush();
+    Pipes::release(&mut writer, quiet, End::Write);
+    writer.flush();
+    assert_eq!(near.0.borrow_mut().woken(), [0]);
+    reader.woken();
+    assert!(!Pipes::look(&mut reader, &ends, &[], &[]).pipes[0].writers);
+}
+
+/// Nobody waits for a file to be closed, unless it was locked or others have it too.
+#[test]
+fn closing_a_file_needs_no_question() {
+    let near = group();
+    let asked = Rc::new(Cell::new(0));
+    let mut member = Member::new(Counts(near.clone(), asked.clone()), PID);
+    let root = member.root();
+    let file = Files::create(&mut member, root, b"file", Kind::File, 0o600).unwrap();
+    let all = |owner| Lock {
+        owner,
+        write: true,
+        start: 0,
+        end: u64::MAX,
+    };
+    let open = |member: &mut Member<_>| {
+        Files::hold(&mut *member, file);
+        let open = member.open(0, None);
+        member.flush_visible();
+        asked.set(0);
+        open
+    };
+    let close = |member: &mut Member<_>, open| {
+        member
+            .unlock(file, LockOwner::Program, 0, u64::MAX)
+            .unwrap();
+        member.release_open(open);
+        Files::release(&mut *member, file);
+        member.flush_visible();
+        asked.get()
+    };
+    let first = open(&mut member);
+    // It is mapped, and stays so when it is closed.
+    Files::hold(&mut member, file);
+    member.flush_visible();
+    assert_eq!(close(&mut member, first), 0);
+    Files::release(&mut member, file);
+    member.flush_visible();
+    assert_eq!(asked.get(), 0);
+    member.flush();
+    assert_eq!(asked.get(), 1);
+
+    // There is an end to what waits.
+    for _ in 0..200 {
+        let next = open(&mut member);
+        close(&mut member, next);
+    }
+    Files::hold(&mut member, file);
+    for _ in 0..500 {
+        Files::hold(&mut member, file);
+        Files::release(&mut member, file);
+        member.flush_visible();
+    }
+    assert!((1..50).contains(&asked.get()), "{}", asked.get());
+    Files::release(&mut member, file);
+
+    // Others have it.
+    let shared = open(&mut member);
+    member.hold_open(shared);
+    let holds = vec![Hold::Open(shared)];
+    let (pid, process) = member.fork(holds, Namespaces::default(), false).unwrap();
+    asked.set(0);
+    assert_eq!(close(&mut member, shared), 1);
+
+    // Somebody can wait for the lock. Once it was locked, always.
+    let whole = open(&mut member);
+    assert_eq!(member.lock(file, all(LockOwner::Whole(whole))), Ok(true));
+    asked.set(0);
+    assert_eq!(close(&mut member, whole), 1);
+    let again = open(&mut member);
+    assert_eq!(close(&mut member, again), 1);
+    let mut child = Member::new(Near(near.0.clone(), process), pid);
+    assert_eq!(child.lock(file, all(LockOwner::Program)), Ok(true));
+}
+
 /// Who reads 4 KiB at a time asks once for what it reads in eight calls, and a short read still says that there is no more.
 #[test]
 fn what_is_read_in_small_pieces_comes_ahead() {

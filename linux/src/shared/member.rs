@@ -71,6 +71,12 @@ pub struct Member<C: Channel> {
     lenders: Vec<(u32, Range<u32>)>,
     /// The open files that no other process has, as far as this one knows, and how often it holds them.
     own: BTreeMap<OpenFile, (OpenState, usize)>,
+    /// Those of them that were opened here and that no other process ever had, without a lock. Nobody notices when they go.
+    unnoticed: BTreeSet<OpenFile>,
+    /// How often this process holds these files at least. Those that it got otherwise, or may have given away, are not counted.
+    nodes: BTreeMap<Node, usize>,
+    /// Files that the programs here have ever locked a part of.
+    locked: BTreeSet<Node>,
     /// For new threads.
     numbers: Range<u32>,
     /// A program here has connected to one of the host's servers, which can answer at any time.
@@ -124,6 +130,9 @@ impl<C: Channel> Member<C> {
             pid,
             lenders: Vec::new(),
             own: BTreeMap::new(),
+            unnoticed: BTreeSet::new(),
+            nodes: BTreeMap::new(),
+            locked: BTreeSet::new(),
             numbers: 0..0,
             servers: false,
             typed: false,
@@ -148,6 +157,12 @@ impl<C: Channel> Member<C> {
             request: Vec::new(),
             answer: Vec::new(),
         }
+    }
+
+    /// In a copy of the process: a program that borrowed the memory of `last` can have locks, which are its own here too.
+    pub fn take_over(mut self, last: &mut Member<C>) -> Member<C> {
+        self.locked = core::mem::take(&mut last.locked);
+        self
     }
 
     /// Whether one of the host's servers may do something that the programs here wait for.
@@ -424,6 +439,16 @@ impl<C: Channel> Member<C> {
         }
     }
 
+    /// Something that no other process waits for, and that changes nothing of what is known here. It goes with the next question, or before this
+    /// process sleeps. The room of a file without a name is free that much later.
+    fn tell_later(&mut self, call: &Call<'_>) {
+        self.pid.put(&mut self.request);
+        call.put(&mut self.request);
+        if self.request.len() > MAX_WAITING {
+            self.flush();
+        }
+    }
+
     fn ask<'a, T: Wire<'a>>(&'a mut self, call: &Call<'_>) -> T {
         self.put(call);
         self.flush();
@@ -473,12 +498,16 @@ impl<C: Channel> Member<C> {
 
     /// Another process gets this open file.
     fn share(&mut self, open: OpenFile) {
+        self.unnoticed.remove(&open);
+        // It goes with what this process holds of the file.
+        self.nodes.clear();
         if let Some((state, _)) = self.own.remove(&open) {
             self.tell(&Call::SetOpenState { open, state });
         }
     }
 
     fn share_all(&mut self) {
+        self.nodes.clear();
         while let Some((&open, _)) = self.own.first_key_value() {
             self.share(open);
         }
@@ -647,6 +676,11 @@ impl<C: Channel> Member<C> {
             let more: Seen = self.ask(&call);
             for (&(pipe, end), state) in ends.iter().zip(&more.pipes) {
                 self.is_not_ready(Source::PipeChanged(pipe, end, state.changes(end)));
+                // One that never has anything to read is in the same `poll` as others that do. The group sends the states of those, and of
+                // what is written to, by itself.
+                if self.listens && end == End::Read && state.next.is_none() {
+                    self.states.insert((pipe, end), *state);
+                }
             }
             for (&counter, state) in counters.iter().zip(&more.counters) {
                 self.is_not_ready(Source::CounterChanged(counter, state.changes));
@@ -900,17 +934,35 @@ impl<C: Channel> Files for Member<C> {
     }
 
     fn hold(&mut self, node: Node) {
-        self.tell(&Call::Hold(Hold::Node(node)));
+        let call = Call::Hold(Hold::Node(node));
+        match self.nodes.get_mut(&node) {
+            // It is held already, so it cannot go before this arrives.
+            Some(count) => {
+                *count = count.saturating_add(1);
+                self.tell_later(&call);
+            }
+            None => {
+                self.nodes.insert(node, 1);
+                self.tell(&call);
+            }
+        }
     }
 
     fn release(&mut self, node: Node) {
-        self.tell(&Call::Release(Hold::Node(node)));
+        if let Some(count) = self.nodes.get_mut(&node) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                self.nodes.remove(&node);
+            }
+        }
+        self.tell_later(&Call::Release(Hold::Node(node)));
     }
 
     fn open(&mut self, flags: u32, file: Option<Opened>) -> OpenFile {
         let open = self.ask(&Call::Open { flags, file });
         let state = OpenState { position: 0, flags };
         self.own.insert(open, (state, 1));
+        self.unnoticed.insert(open);
         open
     }
 
@@ -959,15 +1011,21 @@ impl<C: Channel> Files for Member<C> {
     }
 
     fn release_open(&mut self, open: OpenFile) {
+        let is_unnoticed = self.unnoticed.contains(&open);
         if let Some((_, holds)) = self.own.get_mut(&open) {
             *holds = holds.saturating_sub(1);
             if *holds == 0 {
                 self.own.remove(&open);
+                self.unnoticed.remove(&open);
             }
         }
         self.flags.remove(&open);
         self.wanted.remove(&open);
-        self.tell(&Call::Release(Hold::Open(open)));
+        let call = Call::Release(Hold::Open(open));
+        match is_unnoticed {
+            true => self.tell_later(&call),
+            false => self.tell(&call),
+        }
     }
 
     fn read_next(
@@ -1036,6 +1094,10 @@ impl<C: Channel> Files for Member<C> {
     }
 
     fn lock(&mut self, file: Node, lock: Lock) -> Result<bool, HostError> {
+        self.locked.insert(file);
+        if let LockOwner::Open(open) | LockOwner::Whole(open) = lock.owner {
+            self.unnoticed.remove(&open);
+        }
         Ok(self.ask(&Call::Lock { file, lock }))
     }
 
@@ -1046,12 +1108,17 @@ impl<C: Channel> Files for Member<C> {
         start: u64,
         end: u64,
     ) -> Result<(), HostError> {
-        self.tell(&Call::Unlock {
+        let call = Call::Unlock {
             file,
             owner,
             start,
             end,
-        });
+        };
+        // Each time that a program closes a file.
+        match owner == LockOwner::Program && !self.locked.contains(&file) {
+            true => self.tell_later(&call),
+            false => self.tell(&call),
+        }
         Ok(())
     }
 
