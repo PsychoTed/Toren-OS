@@ -55,6 +55,8 @@ an update. [notice.yml](../../.github/workflows/notice.yml) does it, and does no
 
 Toren sees a release when it has the tag `v` and the version, and the signed file with the name `toren-x86_64.update`.
 
+Every day, and when it is started by hand (Actions > notice > Run workflow), notice.yml also checks that the secret belongs to one of those files, and fails if not.
+
 `sign-update sign-notice toren.pub OUT FILE...` is what GitHub runs, and `sign-update check-notice notice.pub FILE` says what a notice holds.
 
 ## If something is lost
