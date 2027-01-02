@@ -228,7 +228,8 @@ place to look when one does not start. In a terminal (`apps run`) an app writes 
 folder (`filesystems` with `xdg-download`, `home` or `host`), as browsers do, and it is all that the app sees of Downloads: not what the user or another app has there, unless the user lets it have all files. The name is a
 stranger's text, and two apps can have the same one. So `/user/apps/linux/.downloads/<name>/<id>` says whose folder it is, also after the user has
 thrown it away. Another app gets `<name> 2`, and so does one whose name is that of a folder that the user made.
-A folder `/home/Downloads` with files in it, from before, stays as it is. The worker that starts apps for the desktop can hand on any folder right in
+`~/.config/user-dirs.dirs` names the folder (`XDG_DOWNLOAD_DIR`), as on other Linux systems. Without it GLib knows none, and Firefox makes one in `/home` with a name in the user's language ("Hämtade filer"),
+which nobody sees in Files. A folder `/home/Downloads` with files in it, from before, stays as it is. The worker that starts apps for the desktop can hand on any folder right in
 Downloads, but not Downloads itself (`check_apps` in `user/tfs-server/src/access.rs`).
 A program can show the user what it has fetched, as Firefox does with "Show in folder": Files opens with the app's folder there. It asks for that as on Linux, at the portal with
 an open file (`org.freedesktop.portal.OpenURI.OpenDirectory`, Firefox's way) or at `org.freedesktop.FileManager1` (`ShowItems`, `ShowFolders`). It works only right after a click or a key in a window of the app, once for each, and for nothing but that folder: Files is

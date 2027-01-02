@@ -23,7 +23,8 @@ const USERS: [(&[u8], &[u8]); 5] = [
     (b"Pictures", b"PICTURES"),
     (b"Videos", b"VIDEOS"),
 ];
-/// Where programs read which folder is for what. Without the file GLib knows only the first.
+/// Where programs read which folder is for what. Without the file GLib knows only the first, and Firefox saves in a folder that
+/// it makes in the home, with a name in the user's language, where nobody finds it.
 const USERS_LIST: &[u8] = b"user-dirs.dirs";
 
 /// The same user as in every process here (`USER`). D-Bus refuses a user that it finds no name for.
@@ -343,17 +344,39 @@ fn users(files: &mut impl Files, has_users: bool) -> Result<(), HostError> {
             _ => {}
         }
     }
+    list_users(files, home, has_users)
+}
+
+/// Write [`USERS_LIST`], with all folders or only the one for what the app fetches. What the app or the user has written there stays.
+fn list_users(files: &mut impl Files, home: Node, has_users: bool) -> Result<(), HostError> {
+    let has_fetched = files.lookup(home, FETCHED.0).is_ok();
     let Ok((settings, _)) = files.lookup(home, b".config") else {
         return Ok(());
     };
-    if !has_users || files.lookup(settings, USERS_LIST).is_ok() {
-        return Ok(());
-    }
     let line =
         |(name, what): (&[u8], &[u8])| [b"XDG_", what, b"_DIR=\"$HOME/", name, b"\"\n"].concat();
-    let fetched = (FETCHED.0, &b"DOWNLOAD"[..]);
-    let text: Vec<u8> = USERS.into_iter().chain([fetched]).flat_map(line).collect();
-    let file = files.create(settings, USERS_LIST, Kind::File, 0o644)?;
+    let fetched = line((FETCHED.0, b"DOWNLOAD"));
+    let text = match has_users {
+        true => {
+            let users = USERS.into_iter().flat_map(line);
+            users.chain(fetched.iter().copied()).collect()
+        }
+        false if has_fetched => fetched.clone(),
+        false => return Ok(()),
+    };
+    let file = match files.lookup(settings, USERS_LIST) {
+        // The short one is from before the app asked for all files, and an empty one was not finished.
+        Ok((file, about)) if about.size == 0 || has_users && about.size == fetched.len() as u64 => {
+            let mut old = vec![0; about.size as usize];
+            let len = files.read_file(file, 0, &mut old)?;
+            if len > 0 && old != fetched {
+                return Ok(());
+            }
+            file
+        }
+        Ok(_) => return Ok(()),
+        Err(_) => files.create(settings, USERS_LIST, Kind::File, 0o644)?,
+    };
     files.write_file(file, 0, &text).map(drop)
 }
 
@@ -614,6 +637,43 @@ mod tests {
         assert!(list.ends_with(b"XDG_DOWNLOAD_DIR=\"$HOME/Downloads\"\n"));
         users(&mut files, false).unwrap();
         assert_eq!(files.list(home).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn an_app_hears_where_downloads_go() {
+        let mut files = Tree::new(|| 0);
+        let root = files.root();
+        let home = files.create(root, b"home", Kind::Folder, 0o755).unwrap();
+        let settings = files.create(home, b".config", Kind::Folder, 0o700).unwrap();
+        // One that asks for no folder.
+        users(&mut files, false).unwrap();
+        assert!(files.list(settings).unwrap().is_empty());
+
+        files.create_link(home, FETCHED.0, FETCHED.1).unwrap();
+        // One that was not finished.
+        files
+            .create(settings, USERS_LIST, Kind::File, 0o644)
+            .unwrap();
+        let fetched = b"XDG_DOWNLOAD_DIR=\"$HOME/Downloads\"\n";
+        for _ in 0..2 {
+            users(&mut files, false).unwrap();
+            assert_eq!(text(&mut files, settings, USERS_LIST), fetched);
+        }
+        // Later it asks for all files.
+        users(&mut files, true).unwrap();
+        let list = text(&mut files, settings, USERS_LIST);
+        assert!(list.starts_with(b"XDG_DESKTOP_DIR=") && list.ends_with(fetched));
+
+        // What somebody else has written stays, also if it is as long.
+        let file = files.lookup(settings, USERS_LIST).unwrap().0;
+        for own in [&b"# mine\n"[..], &b"#".repeat(fetched.len())] {
+            files.set_size(file, 0).unwrap();
+            files.write_file(file, 0, own).unwrap();
+            for has_users in [false, true] {
+                users(&mut files, has_users).unwrap();
+                assert_eq!(text(&mut files, settings, USERS_LIST), own);
+            }
+        }
     }
 
     #[test]
