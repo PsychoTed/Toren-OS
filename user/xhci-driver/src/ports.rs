@@ -336,6 +336,7 @@ mod tests {
         turns.reset(7);
         // Its own port can be reset again, for another try.
         assert!(turns.may_reset(7) && !turns.may_reset(8) && !turns.is_free());
+        assert!(turns.is_waiting(7) && !turns.is_waiting(8));
         let mut other = PortState::Debounce(5);
         other.wait_for_turn(4);
         assert!(matches!(other, PortState::Debounce(5)));
