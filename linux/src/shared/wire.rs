@@ -531,7 +531,7 @@ pub struct AnswerEnd {
     /// has been told that their counts are still the same, as after [`Call::Look`]. For a writer only if no other process
     /// is one.
     pub states: Vec<((Pipe, End), PipeState)>,
-    /// All the bytes in some of them, of which this process is the only reader. They stay there until it says how much it
+    /// The bytes in some of them, or the first ones, of which this process is the only reader. They stay there until it says how much it
     /// took ([`Call::Took`]).
     pub ahead: Vec<(Pipe, Vec<u8>)>,
     /// Pipes that the process can have in memory that it shares with the one at the other end ([`super::ring`]), and whether

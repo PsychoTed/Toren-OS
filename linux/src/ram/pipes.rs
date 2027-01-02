@@ -216,17 +216,21 @@ impl PipeTable {
         [pipe.readers, pipe.writers] == held
     }
 
-    /// Everything that waits in the pipe, if it is only bytes. The reader gets it now, so a writer finds room as if it had
-    /// read all of it.
-    pub fn send_ahead(&mut self, pipe: Pipe) -> Option<Vec<u8>> {
+    /// The bytes that wait first in the pipe, at most so many, up to where something came with them. The reader gets them now, so a
+    /// writer finds room as if it had read them.
+    pub fn send_ahead(&mut self, pipe: Pipe, most: usize) -> Option<Vec<u8>> {
         let pipe = self.pipe(pipe);
-        let is_plain = pipe.flow == Flow::Bytes && pipe.beside.is_empty() && !pipe.named;
-        let is_there = !pipe.data.is_empty() && !pipe.shut_read;
-        if !is_plain || !is_there {
+        if pipe.flow != Flow::Bytes || pipe.named || pipe.shut_read {
             return None;
         }
-        pipe.early = pipe.data.len();
-        Some(pipe.data.iter().copied().collect())
+        let beside = pipe.beside.front().map_or(u64::MAX, |b| b.bytes.start);
+        let plain = usize::try_from(beside.saturating_sub(pipe.read)).unwrap_or(usize::MAX);
+        let n = pipe.data.len().min(plain).min(most);
+        if n == 0 {
+            return None;
+        }
+        pipe.early = pipe.early.max(n);
+        Some(pipe.data.iter().take(n).copied().collect())
     }
 
     /// [`Pipes::write`], by the program `from`.

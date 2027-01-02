@@ -714,6 +714,45 @@ fn talking_to_itself() {
     assert_eq!(&buf[..read.bytes], b"left");
 }
 
+/// A confined process gets memory for a pipe that it has to itself, and for no other.
+#[test]
+fn a_confined_process_shares_memory_with_nobody() {
+    let near = group();
+    let mut member = Member::new(near.clone(), PID);
+    member.confine(Vec::new());
+    let pipe = Pipes::create(&mut member, Flow::Bytes).unwrap();
+    let mut buf = [0; 9];
+    let mut talk = |writer: &mut Member<Near>, other: Option<&mut Member<Near>>| {
+        for _ in 0..50 {
+            near.0.borrow_mut().make_busy(pipe);
+            assert_eq!(writer.write(pipe, b"wake", &mut Vec::new()), Ok(Some(4)));
+            writer.flush();
+        }
+        let reader = other.unwrap_or(writer);
+        reader.woken();
+        while matches!(reader.read(pipe, &mut buf), Ok(Some(_))) {}
+        reader.flush();
+    };
+    talk(&mut member, None);
+    assert!(near.0.borrow().is_direct(pipe));
+    // Its copy is confined too, and has the other end.
+    let holds = vec![Hold::End(pipe, End::Read)];
+    let (pid, process) = member.fork(holds, Namespaces::default(), false).unwrap();
+    let mut child = Member::new(Near(near.0.clone(), process), pid);
+    assert!(near.0.borrow().direct_is_empty());
+    for _ in 0..3 {
+        talk(&mut member, Some(&mut child));
+        assert!(near.0.borrow().direct_is_empty());
+    }
+    // A third one has the end that it writes to, too.
+    Pipes::hold(&mut member, pipe, End::Write);
+    let holds = vec![Hold::End(pipe, End::Write)];
+    let (pid, process) = member.fork(holds, Namespaces::default(), false).unwrap();
+    let mut third = Member::new(Near(near.0.clone(), process), pid);
+    talk(&mut third, Some(&mut child));
+    assert!(near.0.borrow().direct_is_empty());
+}
+
 proptest! {
     /// The same process writes and reads, in memory of its own, through the group, and on the way between. Nothing is lost, and
     /// after every call it knows whether a thread that sleeps can go on.
@@ -870,6 +909,81 @@ fn room_for_what_was_taken() {
     assert_eq!(write(70_000), Some(65536));
 }
 
+/// Who reads 4 KiB at a time asks once for what it reads in eight calls, and a short read still says that there is no more.
+#[test]
+fn what_is_read_in_small_pieces_comes_ahead() {
+    let near = group();
+    let asked = Rc::new(Cell::new(0));
+    let mut reader = Member::new(Counts(near.clone(), asked.clone()), PID);
+    let pipe = Pipes::create(&mut reader, Flow::Bytes).unwrap();
+    let holds = vec![Hold::End(pipe, End::Write)];
+    let (pid, process) = reader.fork(holds, Namespaces::default(), false).unwrap();
+    let mut writer = Member::new(Near(near.0.clone(), process), pid);
+    near.0.borrow_mut().never_busy(pipe);
+    let data: Vec<u8> = (0..60_000u32).map(|i| (i % 251) as u8).collect();
+    assert_eq!(writer.write(pipe, &data, &mut Vec::new()), Ok(Some(60_000)));
+    asked.set(0);
+    let (mut read, mut buf) = (Vec::new(), [0; 4096]);
+    loop {
+        let n = reader.read(pipe, &mut buf).unwrap().unwrap().bytes;
+        read.extend_from_slice(&buf[..n]);
+        reader.flush_visible();
+        if n < buf.len() {
+            break;
+        }
+    }
+    assert!(read == data);
+    assert!(asked.get() <= 3, "{}", asked.get());
+    assert!(reader.read(pipe, &mut buf).unwrap().is_none());
+    // With a file among the bytes, those before it come ahead, and it comes with its own.
+    let other = Pipes::create(&mut writer, Flow::Bytes).unwrap();
+    let object = Object::Pipe(other, End::Write);
+    writer.write(pipe, &data[..9000], &mut Vec::new()).unwrap();
+    let shared = writer.open(0, None);
+    let mut passed = vec![Passed(Open {
+        object,
+        flags: 0,
+        shared,
+        listing: None,
+        path: Vec::new(),
+    })];
+    writer.write(pipe, &data[..5000], &mut passed).unwrap();
+    writer.flush();
+    assert!(near.0.borrow_mut().woken().contains(&0));
+    reader.woken();
+    asked.set(0);
+    for (len, files) in [(4096, 0), (4096, 0), (4096, 1), (1712, 0)] {
+        let got = reader.read(pipe, &mut buf).unwrap().unwrap();
+        assert_eq!((got.bytes, got.passed.len()), (len, files));
+    }
+    assert!(asked.get() <= 3, "{}", asked.get());
+    // Who waits for room hears of it as soon as the reader has the first bytes.
+    while writer
+        .write(pipe, &data[..4096], &mut Vec::new())
+        .unwrap()
+        .is_some()
+    {}
+    writer.look(&[Source::PipeWritable(pipe)]);
+    writer.flush();
+    assert!(!writer.is_ready(Source::PipeWritable(pipe)));
+    near.0.borrow_mut().woken();
+    reader.woken();
+    assert_eq!(reader.read(pipe, &mut buf).unwrap().unwrap().bytes, 4096);
+    assert!(near.0.borrow_mut().woken().contains(&process));
+    while reader.read(pipe, &mut buf).unwrap().is_some() {}
+    reader.flush();
+    near.0.borrow_mut().woken();
+    writer.woken();
+    // Read, and closed before anybody was told.
+    writer.write(pipe, b"more", &mut Vec::new()).unwrap();
+    writer.flush();
+    reader.woken();
+    assert_eq!(reader.read(pipe, &mut buf[..2]).unwrap().unwrap().bytes, 2);
+    Pipes::release(&mut reader, pipe, End::Read);
+    reader.flush();
+    near.0.borrow_mut().woken();
+}
+
 proptest! {
     /// One process writes and one reads, in the memory that they share, out of it, and on the way between. Nothing is lost,
     /// and nobody sleeps who could go on.
@@ -932,7 +1046,7 @@ proptest! {
                         // What the reader got ahead needs no room, whether it took that already or not.
                         Source::PipeWritable(_) => {
                             prop_assert!(ready || there.len() + 4096 > 65536);
-                            prop_assert!(!ready || there.len() + 4096 <= 65536 + 1024);
+                            prop_assert!(!ready || there.len() + 4096 <= 65536 + (32 << 10));
                         }
                         _ => prop_assert!(!ready),
                     }
@@ -1155,6 +1269,10 @@ fn the_state_of_what_one_writes_to() {
         assert_eq!(after.room, before.room - 2);
         assert_eq!(after, look(&mut writer));
         assert!(!writer.is_ready(Source::PipeChanged(pipe, End::Write, after.writer_changes)));
+        // It knew that there was no more to read.
+        if near.0.borrow_mut().woken().contains(&process) {
+            reader.woken();
+        }
         assert!(reader.read(pipe, &mut [0; 9]).unwrap().is_some());
         reader.flush();
         assert_eq!(near.0.borrow_mut().woken(), [0]);
@@ -1243,7 +1361,7 @@ proptest! {
                     let known = member.look_at(pipe, End::Write);
                     let mut now = near.0.borrow_mut().state(pipe);
                     // What went ahead to a reader leaves room, and nobody is told.
-                    prop_assert!(known.room <= now.room && now.room - known.room <= 1024);
+                    prop_assert!(known.room <= now.room && now.room - known.room <= 32 << 10);
                     now.room = known.room;
                     prop_assert_eq!(known, now);
                 }

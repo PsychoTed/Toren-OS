@@ -1,6 +1,6 @@
 # ADR-0069: Two Linux programs that talk through a pipe share memory for it
 
-- **Status:** Decided (John, 2026-12-26)
+- **Status:** Decided (John, 2026-12-26). [The part about confined processes that talk to themselves](#a-confined-process-that-talks-to-itself-2027-01-01) is a proposal
 - **Type:** Architecture, performance, security policy
 - **Supplements:** [ADR-0051](0051-a-service-for-what-linux-programs-share.md), [ADR-0054](0054-files-in-memory-belong-to-the-programs-service.md),
   [ADR-0063](0063-confining-chromiums-processes.md)
@@ -24,7 +24,7 @@ what is left is the way itself.
    - exactly one process has the end that reads, and exactly one other process the end that writes (changed on 2027-01-01, see
      "A reader that kept the other end")
    - it is a stream of bytes: no messages, no open files on their way, nobody who wants to know who wrote
-   - neither process is confined (ADR-0063)
+   - neither process is confined (ADR-0063), unless one process has both ends (changed on 2027-01-01, see "A confined process that talks to itself")
 3. **Anything else ends it first.** A copy of a process, an end that is sent on, closed or shut, a write that does not fit, a process that locks itself in or dies: the
    service closes the memory, takes back what nobody has read, and the pipe is an ordinary one again. So the rules for all of that are still in one place, and
    nothing has to be written twice. A pipe that had to be closed is offered again later, after four times as many writes each time. That starts over
@@ -57,7 +57,7 @@ not possible. It matters only if the third one trusts the first one more than th
 two things that it does not have: memory that the browser process reads while the renderer changes it, and the right to raise bits in the browser's notification. The code that reads the memory is
 short and tested with nonsense in every word of it, but that is another promise than "a confined process speaks only to the service". So:
 
-- the service never offers it to a confined process, and checks both ends
+- the service never offers it to a confined process for a pipe that another process has an end of, and checks both ends
 - a process that locks itself in gives back all of it before the call succeeds: the memory is unmapped, and the capabilities are closed
 - a copy of a process has none of it, since the kernel does not copy such mappings or capabilities
 
@@ -91,7 +91,7 @@ Firefox speaks to the desktop through a thread of its own. Each of those bytes w
 In Firefox the questions to the service became about half as many while a page loaded. No gain in how often it draws could be shown there: its main thread still waits for the lock about half of the
 time, for what other threads ask. **Not measured on real hardware.**
 
-Nothing in the table of what can go wrong changes: the only one who can write nonsense in that memory is the program that reads it. A confined process still gets none. A process does not wake itself,
+Nothing in the table of what can go wrong changes: the only one who can write nonsense in that memory is the program that reads it. A confined process got none until 2027-01-01. A process does not wake itself,
 because the library looks at all its threads that sleep after every call.
 
 ## A reader that kept the other end (2027-01-01)
@@ -105,6 +105,41 @@ through the service, and like every other call about the pipe that ends the memo
 Nothing in the table above changes: the same two processes have the memory.
 
 A pipe also starts over sooner. Wine's messages are often 64 bytes, and 16 KiB of them are 256 messages.
+
+## A confined process that talks to itself (2027-01-01)
+
+The process in Firefox that shows a web page wakes its own threads through a pipe, a byte at a time. In a 1080p film that was 119 writes and 119 reads each second, a quarter of all that it asked the service, at
+about 0.6 ms each with the library's lock held (ThinkPad, KVM, 4 processors).
+
+Now a confined process gets the memory for a pipe of which it has every end.
+
+- **The line stays where it was: a confined process shares memory with no other program.** What it can write there is read by itself and by the service. It has had such memory with the service since
+  [ADR-0085](0085-long-messages-to-the-service-for-linux-programs.md).
+- **It gets no notification of anybody,** since there is no other end to wake.
+- **The service reads the memory once,** when it ends the use of it, and copies each byte once. It keeps its own counts. That code is the same as for all others, and is tested with nonsense in every word.
+- **As soon as another process is to have an end,** by a copy or by sending it, the service ends the memory first, as with every pipe.
+
+## More at once for who reads in small pieces (2027-01-01)
+
+The pipe from Firefox's main process to the page carries the film. Firefox reads 4 KiB at a time, and each of those reads was a question: 558 each second at 1440p. Now the answer
+to one brings up to 32 KiB of what waits after it, and the process gives the next reads from there. That is no memory that two programs share: the bytes come in the answer, as before.
+
+- It gets only bytes that no open file came with, and only what comes before the first one that does. Those who want to know who wrote get nothing ahead.
+- If it reads more than came ahead, it asks. So a read that gives less than it was asked for still means that there is no more, which programs with `EPOLLET` rely on.
+- Whoever waits for room in the pipe hears of it when the bytes go ahead, not when they are read.
+
+### Measured (2027-01-02)
+
+Both changes together, Firefox on the ThinkPad (KVM, 4 processors), against the same version without them:
+
+| |without|with|
+|-|-|-|
+|Questions each second to the service while a page loads|3,031 and 3,398|2,394 and 2,542|
+|The service in a 1080p film, of the whole computer|9.3 and 8.9 %|7.8 and 7.7 %|
+|The page's process|9.9 and 10.7 %|8.5 and 7.8 %|
+|Idle|32.9 and 34.1 %|36.6 and 36.5 %|
+
+No gain is shown for Firefox's start (median 16.7 against 16.8 s until the page, five each) or for how many pictures a film loses (42 to 75 without, 44 and 53 with). **Not measured on real hardware.**
 
 ## Alternatives considered
 

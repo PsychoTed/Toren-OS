@@ -39,8 +39,13 @@ const MAX_ANSWERS: usize = 1 << 14;
 
 /// So many times a process is told the state of a pipe after it has asked once.
 const UNASKED: u8 = 16;
-/// The most bytes in [`AnswerEnd::ahead`], so that the answer is still one message.
+/// The most bytes in [`AnswerEnd::ahead`] of pipes that the process does not read just now, so that the answer is still one message.
 const MAX_AHEAD: usize = 1024;
+/// The most of those that it does read. Many programs read 4 KiB at a time, and this is as many questions less. Each time that more comes
+/// they are sent once more.
+const MAX_READ_AHEAD: usize = 32 << 10;
+/// With more than this the answer does not fit in the memory for long ones.
+const MAX_LONG: usize = 68 << 10;
 /// The device number of `/dev/console`.
 const CONSOLE_DEVICE: u32 = 0x501;
 /// The most bytes of one answer. The program asks again for the rest.
@@ -565,6 +570,8 @@ impl<F: HasOpenFiles, M: Memory> Group<F, M> {
         let mut used = Vec::new();
         // The open files that it told something of.
         let mut told = Vec::new();
+        // The pipes that it reads now, and those of which it had read what it got ahead.
+        let (mut reads, mut took) = (BTreeSet::new(), BTreeSet::new());
         while !rest.is_empty() {
             let pid = u32::take(&mut rest).ok_or(BadRequest)?;
             let call = Call::take(&mut rest).ok_or(BadRequest)?;
@@ -578,7 +585,12 @@ impl<F: HasOpenFiles, M: Memory> Group<F, M> {
             self.close_direct_of(process, &call);
             let mut written = None;
             match call {
-                Call::ReadPipe { pipe, .. } => used.push((pipe, End::Read)),
+                Call::ReadPipe { pipe, .. } => {
+                    reads.insert((pipe, End::Read));
+                }
+                Call::Took { pipe, .. } => {
+                    took.insert((pipe, End::Read));
+                }
                 Call::WritePipe { pipe, .. } => {
                     used.push((pipe, End::Write));
                     written = Some(pipe);
@@ -639,9 +651,12 @@ impl<F: HasOpenFiles, M: Memory> Group<F, M> {
             (Source::PipeReadable(pipe), true) => Some((*pipe, End::Read)),
             _ => None,
         });
-        let arrived: BTreeSet<(Pipe, End)> = arrived.collect();
-        let mut states = self.states(process, changed.chain(used).collect(), &arrived);
-        let ahead = self.ahead(process, &mut states);
+        // And the next bytes of these.
+        reads.extend(arrived);
+        let mut states = self.states(process, changed.chain(used).collect(), &reads);
+        reads.append(&mut took);
+        let most = MAX_LONG.saturating_sub(answer.len()).min(MAX_READ_AHEAD);
+        let ahead = self.ahead(process, &mut states, &reads, most);
         let own = self.processes.get_mut(&process);
         let direct = own.map_or_else(Vec::new, |own| core::mem::take(&mut own.offered));
         let news = AnswerEnd {
@@ -656,24 +671,24 @@ impl<F: HasOpenFiles, M: Memory> Group<F, M> {
         Ok(answer)
     }
 
-    /// For [`AnswerEnd::states`]: those of `ends` that the process looked at, and those that have `arrived`.
+    /// For [`AnswerEnd::states`]: those of `ends` that the process looked at, and those that it reads next.
     fn states(
         &mut self,
         process: u32,
         ends: BTreeSet<(Pipe, End)>,
-        arrived: &BTreeSet<(Pipe, End)>,
+        reads: &BTreeSet<(Pipe, End)>,
     ) -> Vec<((Pipe, End), PipeState)> {
         let Some(own) = self.processes.get_mut(&process) else {
             return Vec::new();
         };
         let mut states = Vec::new();
-        for (pipe, end) in ends.union(arrived).copied() {
+        for (pipe, end) in ends.union(reads).copied() {
             let held = own.holds.get(&Hold::End(pipe, end)).copied();
             let Some(asked) = own.asked.as_mut() else {
                 break;
             };
             match asked.looked.get_mut(&(pipe, end)) {
-                _ if arrived.contains(&(pipe, end)) => {}
+                _ if held.is_some() && reads.contains(&(pipe, end)) => {}
                 Some(left) if *left > 0 && held.is_some() => *left = left.saturating_sub(1),
                 Some(_) => {
                     asked.looked.remove(&(pipe, end));
@@ -700,24 +715,35 @@ impl<F: HasOpenFiles, M: Memory> Group<F, M> {
     /// For [`AnswerEnd::ahead`]: a process that waits for a pipe reads it next. The bytes need no room in the pipe any more,
     /// so no writer can tell that the process says only later what it took. Only itself could, if it writes there too:
     /// `epoll` tells of every change.
+    ///
+    /// Of the pipes in `reads`, which it reads now, it gets the first bytes, `most` in all. Of others either everything or nothing.
     fn ahead(
         &mut self,
         process: u32,
         states: &mut [((Pipe, End), PipeState)],
+        reads: &BTreeSet<(Pipe, End)>,
+        most: usize,
     ) -> Vec<(Pipe, Vec<u8>)> {
         let own = self.processes.get(&process);
-        let mut room = MAX_AHEAD;
+        let (mut room, mut read_room) = (MAX_AHEAD, most);
         let mut ahead = Vec::new();
         let to_read = states.iter_mut().filter(|((_, end), _)| *end == End::Read);
         for ((pipe, _), state) in to_read {
             // No other process reads those.
             let writes = own.is_none_or(|own| own.has(Hold::End(*pipe, End::Write)).is_ok());
-            if state.bytes > room || writes {
+            let room = match reads.contains(&(*pipe, End::Read)) {
+                true => &mut read_room,
+                false if state.bytes <= room => &mut room,
+                false => continue,
+            };
+            if writes {
                 continue;
             }
-            if let Some(data) = self.pipes.send_ahead(*pipe) {
-                room = room.saturating_sub(data.len());
+            if let Some(data) = self.pipes.send_ahead(*pipe, *room) {
+                *room = room.saturating_sub(data.len());
                 state.room = self.pipes.state(*pipe).room;
+                // Who waits for room in it has some now.
+                self.touched.push(Touched::Pipe(*pipe));
                 ahead.push((*pipe, data));
             }
         }
@@ -1307,7 +1333,7 @@ impl<F: HasOpenFiles, M: Memory> Group<F, M> {
                 if pipes.has_messages(pipe) {
                     return Err(BadRequest);
                 }
-                let mut buf = piece(len.min(MAX_AHEAD as u64));
+                let mut buf = piece(len.min(MAX_READ_AHEAD as u64));
                 // No runtime says this when there is something else than bytes.
                 if let Ok(Some(received)) = pipes.read(pipe, &mut buf) {
                     own.add_all(&received.passed);
