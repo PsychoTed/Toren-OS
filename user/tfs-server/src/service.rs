@@ -14,9 +14,10 @@ use crate::protocol::{
 use alloc::boxed::Box;
 use alloc::vec;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicUsize, Ordering};
 use tfs::crypto::Entropy;
 use tfs::dev::{BlockDevice, IoError, MemDevice};
-use tfs::format::LABEL_MAGIC;
+use tfs::format::{BLOCK_SIZE, LABEL_MAGIC};
 use tfs::fs::{DirEntry, Fs, FsError, ObjKind, ROOT_OBJ, SALT_SIZE, VolId, VolumeOptions};
 use tfs::keys::{Argon2Params, Keystore, Secret, UnlockLimits};
 use tfs::tree::TreeError;
@@ -408,12 +409,28 @@ impl<'a> Request<'a> {
     }
 }
 
-/// Nodes of the file tree that stay in memory, 4 KiB each. With 128, a disk with Wine and what it runs on read some of them
-/// again and again while a Windows program started. The pool in memory has fewer: that is what it is short of.
+/// Nodes of the file tree that stay in memory, 4 KiB each, at least: a disk with Wine and what it runs on reads some of them
+/// again and again while a Windows program starts, when there are only 128.
+const NODES: usize = 1024;
+/// So much of the computer's memory can be used for more ([`node_memory`]), one part in this many.
+const NODES_SHARE: u64 = 32;
+/// The most nodes that stay.
+static NODE_LIMIT: AtomicUsize = AtomicUsize::new(NODES);
+
+/// What is opened from now on can keep more nodes in a computer that has `bytes` of memory to spare. Firefox needs more than [`NODES`] in a start: each
+/// time it started, the third time too, a thousand were read from the disk.
+#[allow(dead_code)] // the installer, which shares this file, writes more than it reads
+pub fn node_memory(bytes: u64) {
+    let nodes = bytes / NODES_SHARE / BLOCK_SIZE as u64;
+    let nodes = usize::try_from(nodes).unwrap_or(usize::MAX);
+    NODE_LIMIT.store(nodes.max(NODES), Ordering::Relaxed);
+}
+
+/// The pool in memory has fewer nodes: memory is what it is short of.
 fn cache_nodes<D: BlockDevice>(fs: &mut Fs<D>) {
-    let blocks = fs.tree().space().region().len;
-    fs.tree()
-        .cache_nodes((blocks / 16).clamp(128, 1024) as usize);
+    let blocks = usize::try_from(fs.tree().space().region().len / 16).unwrap_or(usize::MAX);
+    let limit = NODE_LIMIT.load(Ordering::Relaxed);
+    fs.tree().cache_nodes(blocks.clamp(128, limit));
 }
 
 /// The pool and device UUIDs from the first and second half of `seed`.
@@ -986,6 +1003,13 @@ impl<D: BlockDevice> Service<D> {
         self.begin_again();
         // It may have been about files that were to be removed.
         self.find_removed();
+    }
+
+    #[cfg(test)]
+    pub fn keep_no_nodes(&mut self) {
+        if let Some(fs) = &mut self.fs {
+            fs.tree().cache_nodes(0);
+        }
     }
 
     fn remount(&mut self) {

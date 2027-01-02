@@ -76,6 +76,8 @@ fn the_second_look_reads_nothing() {
     for sealed in [false, true] {
         let (mut fs, vol) = new_fs(sealed, 4096, 64);
         fill(&mut fs, vol, 100);
+        // None of those that were just written.
+        fs.tree().cache_nodes(64);
         let before = blocks_read(&mut fs);
         let first = stat(&mut fs, vol, "file 40");
         let between = blocks_read(&mut fs);
@@ -86,6 +88,25 @@ fn the_second_look_reads_nothing() {
         fs.tree().cache_nodes(0);
         assert_eq!(stat(&mut fs, vol, "file 40"), first);
         assert!(blocks_read(&mut fs) > between);
+    }
+}
+
+/// Each transaction writes the nodes on the way to what has changed anew.
+#[test]
+fn what_was_just_written_is_not_read() {
+    for sealed in [false, true] {
+        let (mut fs, vol) = new_fs(sealed, 4096, 256);
+        fill(&mut fs, vol, 100);
+        let before = blocks_read(&mut fs);
+        let all: Vec<_> = (0..100)
+            .map(|i| stat(&mut fs, vol, &format!("file {i}")))
+            .collect();
+        assert_eq!(blocks_read(&mut fs), before);
+        // The disk says the same.
+        fs.tree().cache_nodes(0);
+        for (i, inode) in all.iter().enumerate() {
+            assert_eq!(stat(&mut fs, vol, &format!("file {i}")), *inode);
+        }
     }
 }
 
