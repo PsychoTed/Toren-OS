@@ -12,6 +12,8 @@ pub(super) struct Told {
     /// Each source is in the slot that [`slot`] says. What is alike but for its side or its lock shares one.
     slots: [Vec<(Source, bool)>; SLOTS],
     len: usize,
+    /// Another number when something is there, or is not any more.
+    version: u64,
 }
 
 fn slot(source: &Source) -> usize {
@@ -48,11 +50,21 @@ impl Told {
         Told {
             slots: [const { Vec::new() }; SLOTS],
             len: 0,
+            version: 0,
         }
     }
 
     pub fn len(&self) -> usize {
         self.len
+    }
+
+    /// As long as it is the same, it knows about the same sources. What it says of them can change.
+    pub fn version(&self) -> u64 {
+        self.version
+    }
+
+    fn changes(&mut self) {
+        self.version = self.version.wrapping_add(1);
     }
 
     pub fn get(&self, source: &Source) -> Option<bool> {
@@ -70,6 +82,7 @@ impl Told {
             None => {
                 slot.push((source, ready));
                 self.len = self.len.saturating_add(1);
+                self.changes();
             }
         }
     }
@@ -86,6 +99,7 @@ impl Told {
         {
             slot.swap_remove(at);
             self.len = self.len.saturating_sub(1);
+            self.changes();
         }
     }
 
@@ -94,12 +108,14 @@ impl Told {
             slot.retain(|(source, ready)| keep(source, *ready));
         }
         self.len = self.slots.iter().map(Vec::len).sum();
+        self.changes();
     }
 
     pub fn clear(&mut self) {
         if self.len != 0 {
             self.slots.iter_mut().for_each(Vec::clear);
             self.len = 0;
+            self.changes();
         }
     }
 }
@@ -130,6 +146,8 @@ mod tests {
         fn is_a_map(steps in prop::collection::vec((source(), any::<bool>(), 0u8..40), 0..300)) {
             let (mut known, mut map) = (Told::new(), BTreeMap::new());
             for (source, ready, what) in steps {
+                let version = known.version();
+                let sources: Vec<Source> = map.keys().copied().collect();
                 match what {
                     0 => {
                         known.clear();
@@ -150,6 +168,8 @@ mod tests {
                 }
                 prop_assert_eq!(known.get(&source), map.get(&source).copied());
                 prop_assert_eq!(known.len(), map.len());
+                let is_same = known.version() == version;
+                prop_assert!(!is_same || sources.iter().eq(map.keys()));
             }
             for (source, ready) in map {
                 prop_assert_eq!(known.get(&source), Some(ready));

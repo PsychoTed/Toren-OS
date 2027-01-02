@@ -211,8 +211,8 @@ pub struct Process {
     /// It came from `fork` and has started no program of its own yet, so the arguments are those of its parent.
     pub(crate) is_copy: bool,
     /// The thread that the last call was about, and all others by their keys.
-    pub(crate) thread: Thread,
-    pub(crate) threads: BTreeMap<u32, Thread>,
+    pub(crate) thread: Box<Thread>,
+    pub(crate) threads: BTreeMap<u32, Box<Thread>>,
     /// Counts waits for a `futex`, to know their order.
     pub(crate) futexes: u64,
     /// What the last `fork` asked for.
@@ -487,7 +487,10 @@ impl Process {
             name: program.name.into(),
             args: joined(program.args),
             is_copy: false,
-            thread: Thread::new(config.pid, crate::calls::short_name(program.name)),
+            thread: Box::new(Thread::new(
+                config.pid,
+                crate::calls::short_name(program.name),
+            )),
             threads: BTreeMap::new(),
             futexes: 0,
             fork: Fork::default(),

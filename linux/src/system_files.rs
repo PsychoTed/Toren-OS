@@ -420,7 +420,8 @@ impl Process {
 
     /// All threads that have not ended.
     fn all_threads(&self) -> impl Iterator<Item = &Thread> {
-        self.threads.values().chain([&self.thread])
+        let others = self.threads.values().map(|thread| &**thread);
+        others.chain([&*self.thread])
     }
 
     fn thread_with(&self, number: u32) -> Option<&Thread> {
@@ -541,7 +542,7 @@ impl Process {
         let (state, state_name) = match known.ended {
             true => ('Z', "zombie"),
             false if known.stopped => ('T', "stopped"),
-            false if own && !self.threads.values().any(waits) => ('R', "running"),
+            false if own && !self.threads.values().any(|other| waits(other)) => ('R', "running"),
             false => ('S', "sleeping"),
         };
         let threads = if own { self.all_threads().count() } else { 1 };
