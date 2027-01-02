@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! What is done with folders in `/apps`.
 
-use crate::{APPS, Disk, Kind, NEW, Node, OLD, Packages, RUNTIMES, Result, Server, runtime};
+use crate::{APPS, Disk, Kind, Node, OLD, Packages, RUNTIMES, Result, Server, runtime};
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -108,21 +108,26 @@ impl<S: Server, D: Disk> Packages<'_, S, D> {
         Ok(())
     }
 
-    /// Removes what an earlier command did not finish, and what is not used any more. One that changes something does it
-    /// itself.
+    /// Removes what is not used any more, and what an earlier command did not finish, unless a new attempt can go on with it.
+    /// One that changes something does it itself.
     pub fn clean(&mut self) -> Result<()> {
-        let root = self.disk.root();
+        self.clean_all(false)
+    }
+
+    /// The same, and what a new attempt could go on with too: the user does not want it, or the space is needed.
+    pub fn forget(&mut self) -> Result<()> {
+        self.clean_all(true)
+    }
+
+    fn clean_all(&mut self, all: bool) -> Result<()> {
         self.folder(&[APPS])?;
-        if self.disk.lookup(root, NEW)?.is_some() {
-            self.empty(&[NEW])?;
-            self.disk.remove(root, NEW)?;
-        }
+        self.clean_new(all)?;
         self.remove_old()?;
         self.disk.save()
     }
 
     /// Removes everything in the folder at `place`.
-    fn empty(&mut self, place: &[&str]) -> Result<()> {
+    pub(crate) fn empty(&mut self, place: &[&str]) -> Result<()> {
         let mut path: Vec<String> = place.iter().map(|p| String::from(*p)).collect();
         loop {
             let parts: Vec<_> = path.iter().map(String::as_str).collect();

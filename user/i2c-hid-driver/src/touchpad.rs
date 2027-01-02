@@ -118,6 +118,18 @@ impl Device {
         Ok(length)
     }
 
+    /// Write a feature report.
+    pub fn set_feature<B: Bus>(
+        &self,
+        c: &mut Controller<B>,
+        id: u8,
+        data: &[u8],
+    ) -> Result<(), Error> {
+        let mut out = [0; protocol::MAX_COMMAND];
+        let command = self.descriptor.set_feature(id, data, &mut out);
+        c.transfer(self.address, self.ten_bit, command, &mut [])
+    }
+
     /// One sample of the input register into `buffer`.
     pub fn sample<'a, B: Bus>(
         &self,
@@ -339,7 +351,7 @@ fn on_purpose(x: i32, y: i32) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
     use crate::dw::{Config, model::Model};
     use std::cell::RefCell;
@@ -431,6 +443,9 @@ mod tests {
         let writes: Vec<_> = c.bus.transfers.iter().map(|t| t.1.clone()).collect();
         assert_eq!(writes[1], vec![5, 0, 0, 8]);
         assert_eq!(writes[2], vec![5, 0, 0, 1]);
+        d.set_feature(&mut c, 3, &[3]).unwrap();
+        let last = &c.bus.transfers.last().unwrap().1;
+        assert_eq!(*last, [5, 0, 0x33, 3, 6, 0, 4, 0, 3, 3]);
     }
 
     #[test]

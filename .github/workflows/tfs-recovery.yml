@@ -54,6 +54,62 @@ jobs:
         run: cargo clippy --locked --all-targets -- -D warnings
       - name: Tests
         run: cargo test --locked
+      # A disk of the system itself, as /dev/loopN, /dev/rdiskN and \\.\PhysicalDriveN: whole sectors only, and some
+      # have no size (tests/raw_disk.rs).
+      - name: The contents of a raw disk
+        run: RAW_IMAGE="$PWD/target/raw.img" cargo test --locked --test raw_disk image -- --ignored
+      - name: Read a raw disk (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          disk=$(sudo losetup --find --show --read-only target/raw.img)
+          sudo chmod o+r "$disk"
+          RAW_DISK="$disk" cargo test --locked --test raw_disk reads -- --ignored
+          sudo losetup -d "$disk"
+      - name: Read a raw disk (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          disk=$(hdiutil attach -nomount -readonly -imagekey diskimage-class=CRawDiskImage target/raw.img | awk 'NR == 1 { print $1 }')
+          raw=${disk/disk/rdisk}
+          [ -c "$raw" ]
+          RAW_DISK="$raw" cargo test --locked --test raw_disk reads -- --ignored
+          hdiutil detach "$disk"
+      - name: Read a raw disk (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          # A VHD of fixed size is the disk and a footer of 512 bytes (Microsoft, "Virtual Hard Disk Image Format Specification").
+          $vhd = "$PWD\target\raw.vhd"
+          Copy-Item target\raw.img $vhd
+          $size = (Get-Item $vhd).Length
+          $foot = [byte[]]::new(512)
+          function Put($at, $bytes) { [Array]::Copy([byte[]]$bytes, 0, $foot, $at, $bytes.Length) }
+          function Big($number, $count) { $b = [BitConverter]::GetBytes([uint64]$number)[0..($count - 1)]; [Array]::Reverse($b); $b }
+          Put 0 ([Text.Encoding]::ASCII.GetBytes("conectix"))
+          Put 8 (Big 2 4)                      # features: the reserved bit, always set
+          Put 12 (Big 0x10000 4)               # version
+          for ($i = 16; $i -lt 24; $i++) { $foot[$i] = 0xFF }  # no second header
+          Put 28 ([Text.Encoding]::ASCII.GetBytes("trn "))
+          Put 32 (Big 0x10000 4)
+          Put 36 ([Text.Encoding]::ASCII.GetBytes("Wi2k"))
+          Put 40 (Big $size 8)
+          Put 48 (Big $size 8)
+          Put 56 (Big ([Math]::Floor($size / 512 / 4 / 17)) 2)  # cylinders, heads, sectors
+          $foot[58] = 4
+          $foot[59] = 17
+          Put 60 (Big 2 4)                     # fixed size
+          Put 68 ([Guid]::NewGuid().ToByteArray())
+          $sum = 0
+          foreach ($b in $foot) { $sum += $b }
+          Put 64 (Big (0xFFFFFFFFL - $sum) 4)
+          $file = [IO.File]::Open($vhd, "Append")
+          $file.Write($foot, 0, 512)
+          $file.Close()
+          Mount-DiskImage -ImagePath $vhd -StorageType VHD -Access ReadOnly -NoDriveLetter | Out-Null
+          $env:RAW_DISK = "\\.\PhysicalDrive$((Get-DiskImage -ImagePath $vhd).Number)"
+          cargo test --locked --test raw_disk reads -- --ignored
+          $failed = $LASTEXITCODE
+          Dismount-DiskImage -ImagePath $vhd | Out-Null
+          exit $failed
       - name: Release build
         run: cargo build --locked --release
       # A binary per system, kept as a workflow artifact (14 days) so a build can be tried

@@ -11,7 +11,7 @@
 //! | `runtimes/<id>/<branch>/<version>/` | What several apps share: `metadata`, and `files`, which they see as `/usr`. What draws with the graphics card is one too, which they see as `/graphics` |
 //! | `draw/<id>` | `1` if the app is to have that: the shell writes it, from what the user lets the app do |
 //! | `files/share/runtime/locale/<language>/` in both | What they say in the user's language |
-//! | `.new/` | What is being installed. Emptied first by every command that changes something |
+//! | `.new/<version>/` | What is being fetched: `files`, by their checksums, `came`, which says what of them is whole, and then `tree`. After an attempt that failed it stays for three days at most, and the next one for the same version goes on from there |
 //! | `.old/` | What was removed or replaced. The files go when no program that runs has them any more |
 //! | `.list-*`, `.verified-*` | The last lists of apps, by their checksums |
 //! | `.catalogue-*` | What people read about the apps ([`toren_flatpak::Condenser`]) |
@@ -31,6 +31,7 @@ extern crate alloc;
 mod extension;
 mod fetch;
 mod icons;
+mod kept;
 mod language;
 mod place;
 mod shelf;
@@ -252,6 +253,10 @@ impl<S: Server, D: Disk> Packages<'_, S, D> {
         let needed = needed.fold(self.spare, u64::saturating_add);
         if !(missing.is_empty() && extensions.is_empty()) {
             let mut free = self.disk.free()?;
+            if needed > free {
+                self.forget()?;
+                free = self.disk.free()?;
+            }
             let mut steps = 0..ROOM_STEPS;
             while needed > free {
                 let more = steps.next().is_some() && self.disk.make_room()?;

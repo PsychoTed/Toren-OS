@@ -210,6 +210,10 @@ that machine rather than offered and slow.
 - **This part is blocked on hardware:** the GOP framebuffer is a single output. Extend/clone needs a
   display driver with several outputs and EDID IDs. Until then the model and settings exist, and a QEMU
   test can fake a second output only once QEMU multi-head is reachable through a driver.
+- **Before the set of outputs can change** (GUI-034): the protocol's list (`GetOutput`) is read one index at a time, so it
+  needs a number that changes with the set, or an app can mix two sets. The compositor refuses an output whose `x + width` or
+  `y + height` does not fit in the coordinates, or that overlaps another. An output's ID is never given to another one after
+  it is gone. Each of these has a test in the change that brings the second output.
 
 ### 8. Settings keys (all validated by the settings service, ADR-0028)
 

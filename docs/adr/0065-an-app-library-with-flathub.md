@@ -39,7 +39,7 @@ So one signature covers everything, and it does not matter which server or cache
 
 3. **What is checked, and when.** `user/toren-flatpak` does it:
    - The signature of the index, with Flathub's key, which is part of Toren. A new key at Flathub needs a new Toren.
-   - Every object against its checksum before it becomes part of an app. An app is collected in `/apps/.new` and moved to its place only when all of it is there and saved.
+   - Every object against its checksum before it becomes part of an app. An app is collected in `/apps/.new` and moved to its place only when all of it is there and saved. What came of an attempt that failed or was cut off stays there for three days at most, and the next one goes on from it (`user/toren-packages/src/kept.rs`). It goes at once if the user stops the fetching, or if the space is needed.
    - That a commit says it is the app that was asked for.
    - That the index is not older than the last one, by the time in its signature, and that an app is never replaced by an older version. Otherwise somebody
      between Toren and Flathub could hand out an old version with a known hole.

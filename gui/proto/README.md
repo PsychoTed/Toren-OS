@@ -60,8 +60,8 @@ receiver validates that the memory-object capability has only READ and MAP.
 Version 3 adds output enumeration. After startup, request indexes from zero.
 An all-zero ID, position and size ends the list. Clients and compositors must
 use the same protocol version. The list is fixed for the current prototype.
-The snapshot, geometry checks and ID lifetime required before hotplug are
-tracked in [GUI-034](https://github.com/PsychoTed/Toren-OS/issues/156).
+What it needs before screens can come and go is in
+[ADR-0031](../../docs/adr/0031-desktop-shell-layout-glass-and-workspaces.md), section 7.
 
 Version 4 adds the close messages, each with 16 bytes of fields following the
 common generation word. Configure carries a serial and state (Normal 0,

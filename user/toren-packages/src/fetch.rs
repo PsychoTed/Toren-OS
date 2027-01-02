@@ -4,6 +4,7 @@
 //! The server sends the files under their checksums, and which folder each belongs to is known only when all are there. So
 //! they lie beside each other at first, in [`FILES`], and are then moved to their places. That costs no copying.
 
+use crate::kept::Attempt;
 use crate::{Disk, Error, Kind, NEW, Node, Packages, Progress, Result, Server, append, version};
 use alloc::collections::BTreeMap;
 use alloc::format;
@@ -55,7 +56,7 @@ fn most_of(file: &Loose) -> u64 {
 #[derive(Default)]
 pub(crate) struct Came {
     pub folders: BTreeMap<Checksum, Vec<u8>>,
-    links: BTreeMap<Checksum, String>,
+    pub links: BTreeMap<Checksum, String>,
     bytes: u64,
 }
 
@@ -67,19 +68,20 @@ impl<S: Server, D: Disk> Packages<'_, S, D> {
         place: &[&str],
         show: &mut dyn FnMut(Progress<'_>),
     ) -> Result<()> {
-        self.fetch_new(app, show)?;
-        let new = self.folder(&[NEW])?;
+        let new = self.fetch_new(app, show)?;
+        let new = self.folder(&[NEW, &new])?;
         let to = self.folder(place)?;
         self.disk.rename(new, TREE, to, &version(&app.commit))?;
         self.disk.save()
     }
 
-    /// Fetches the version that `app` names and checks it. All of it is then in [`TREE`], and on the disk.
+    /// Fetches the version that `app` names and checks it. All of it is then in [`TREE`], in the folder of [`NEW`] that it gives
+    /// back, and on the disk.
     pub(crate) fn fetch_new(
         &mut self,
         app: &App<'_>,
         show: &mut dyn FnMut(Progress<'_>),
-    ) -> Result<()> {
+    ) -> Result<String> {
         let first = self.whole(&path::delta(&app.commit), FIRST_MAX)?;
         let delta = Delta::parse(&app.commit, &first)?;
         let commit = Commit::parse(&app.commit, delta.commit)?;
@@ -99,33 +101,77 @@ impl<S: Server, D: Disk> Packages<'_, S, D> {
             });
         }
 
-        self.folder(&[NEW, FILES])?;
-        let mut came = Came::default();
-        for (number, part) in delta.parts.iter().enumerate() {
-            let data = self.fetch_part(&delta, &app.commit, number, part, came.bytes, show)?;
-            if let Some((path, most)) = after(&delta, &app.commit, number)? {
-                self.server.ahead(&path, most);
-            }
-            self.write_part(part, &data, &mut came, show)?;
+        let (mut attempt, mut came) = self.take_up(&version(&app.commit), Checksum::of(&first))?;
+        if attempt.done > 0 {
+            let sizes = delta.parts.iter().map(|p| p.size);
+            let sizes = sizes.chain(delta.loose.iter().map(|l| l.size));
+            came.bytes = sizes.take(attempt.done).fold(0, u64::saturating_add);
+            show(Progress::Done(came.bytes));
         }
-        for file in &delta.loose {
-            let most = most_of(file);
-            // It can also come while what came before is written.
-            self.server.ahead(&path::loose(&file.checksum), most);
-            let done = came.bytes.saturating_add(file.size);
-            self.fetch_loose(&file.checksum, most, &mut came, show)?;
-            came.bytes = done;
-            show(Progress::Done(done));
+        let fetched = self.fetch_rest(&delta, &app.commit, &mut attempt, &mut came, show);
+        if let Err(error) = fetched {
+            // Else the next attempt begins after the last time, or at nothing.
+            let _ = self.keep(&mut attempt);
+            return Err(error);
         }
-        self.put_in_folders(&commit.root, &came)?;
-        let files = self.folder(&[NEW, FILES])?;
+        let new = attempt.new;
+        self.put_in_folders(&new, &commit.root, &came)?;
+        let files = self.folder(&[NEW, &new, FILES])?;
         // Files that no folder names, which an honest repository does not send.
         for (name, _) in self.disk.list(files)? {
             self.disk.remove(files, &name)?;
         }
-        let new = self.folder(&[NEW])?;
-        self.disk.remove(new, FILES)?;
-        self.disk.save()
+        let folder = self.folder(&[NEW, &new])?;
+        self.disk.remove(folder, FILES)?;
+        self.drop_records(&new)?;
+        self.disk.save()?;
+        Ok(new)
+    }
+
+    /// Fetches every file of the delta that did not come yet.
+    fn fetch_rest(
+        &mut self,
+        delta: &Delta<'_>,
+        commit: &Checksum,
+        attempt: &mut Attempt,
+        came: &mut Came,
+        show: &mut dyn FnMut(Progress<'_>),
+    ) -> Result<()> {
+        let parts = delta.parts.iter().enumerate();
+        for (number, part) in parts.skip(attempt.done) {
+            let data = self.fetch_part(delta, commit, number, part, came.bytes, show)?;
+            if let Some((path, most)) = after(delta, commit, number)? {
+                self.server.ahead(&path, most);
+            }
+            self.write_part(part, &data, attempt, came, show)?;
+            if attempt.came_whole(part.size) {
+                self.keep(attempt)?;
+            }
+        }
+        let done = attempt.done.saturating_sub(delta.parts.len());
+        for file in delta.loose.iter().skip(done) {
+            let most = most_of(file);
+            // It can also come while what came before is written.
+            self.server.ahead(&path::loose(&file.checksum), most);
+            let done = came.bytes.saturating_add(file.size);
+            if let Err(error) = self.fetch_loose(&attempt.new, &file.checksum, most, came, show) {
+                // It can be most of the app, and is worth nothing.
+                if let Ok(files) = self.folder(&[NEW, &attempt.new, FILES]) {
+                    let _ = self.disk.remove(files, &format!("{}", file.checksum));
+                }
+                return Err(error);
+            }
+            came.bytes = done;
+            show(Progress::Done(done));
+            match came.links.get(&file.checksum) {
+                Some(target) => attempt.has_link(&file.checksum, target)?,
+                None => attempt.has_file(&file.checksum)?,
+            }
+            if attempt.came_whole(file.size) {
+                self.keep(attempt)?;
+            }
+        }
+        Ok(())
     }
 
     fn fetch_part(
@@ -147,22 +193,24 @@ impl<S: Server, D: Disk> Packages<'_, S, D> {
         &mut self,
         part: &Part<'_>,
         data: &[u8],
+        attempt: &mut Attempt,
         came: &mut Came,
         show: &mut dyn FnMut(Progress<'_>),
     ) -> Result<()> {
         let before = came.bytes;
         let half = part.size / 2;
         let mut stored = 0u64;
-        let files = self.folder(&[NEW, FILES])?;
+        let files = self.folder(&[NEW, &attempt.new, FILES])?;
         let mut failed = None;
         let opened = part.open(data, |checksum, object| {
             if let Object::File(_, content) = &object {
                 stored = stored.saturating_add(content.len() as u64);
             }
-            self.store(files, checksum, object, came).map_err(|error| {
-                failed = Some(error);
-                toren_flatpak::Error::Unsupported("the disk")
-            })?;
+            self.store(files, checksum, object, attempt, came)
+                .map_err(|error| {
+                    failed = Some(error);
+                    toren_flatpak::Error::Unsupported("the disk")
+                })?;
             let written = part_of(half, stored, part.unpacked);
             show(Progress::Done(
                 before.saturating_add(half).saturating_add(written),
@@ -205,20 +253,24 @@ impl<S: Server, D: Disk> Packages<'_, S, D> {
         files: Node,
         checksum: Checksum,
         object: Object<'_>,
+        attempt: &mut Attempt,
         came: &mut Came,
     ) -> Result<()> {
         match object {
             Object::Metadata(_, data) => {
+                attempt.has_folder(&checksum, data)?;
                 came.folders.insert(checksum, data.to_vec());
             }
             Object::File(info, content) => {
                 if let Some(link) = info.link {
+                    attempt.has_link(&checksum, link)?;
                     came.links.insert(checksum, link.into());
                     return Ok(());
                 }
                 let kind = Kind::File(info.is_executable);
                 let file = self.disk.create(files, &format!("{checksum}"), kind)?;
                 self.disk.write(file, 0, content)?;
+                attempt.has_file(&checksum)?;
             }
         }
         Ok(())
@@ -228,12 +280,13 @@ impl<S: Server, D: Disk> Packages<'_, S, D> {
     /// It has at most `most` bytes.
     pub(crate) fn fetch_loose(
         &mut self,
+        new: &str,
         checksum: &Checksum,
         most: u64,
         came: &mut Came,
         show: &mut dyn FnMut(Progress<'_>),
     ) -> Result<()> {
-        let files = self.folder(&[NEW, FILES])?;
+        let files = self.folder(&[NEW, new, FILES])?;
         let name = format!("{checksum}");
         let node = self.disk.create(files, &name, Kind::File(false))?;
         let mut file = LooseFile::new(*checksum);
@@ -269,7 +322,7 @@ impl<S: Server, D: Disk> Packages<'_, S, D> {
     }
 
     /// Makes the folders and moves everything into them.
-    pub(crate) fn put_in_folders(&mut self, root: &Checksum, came: &Came) -> Result<()> {
+    pub(crate) fn put_in_folders(&mut self, new: &str, root: &Checksum, came: &Came) -> Result<()> {
         let folder = |checksum: &Checksum| came.folders.get(checksum).map(Vec::as_slice);
         // Several files with the same content are one file with several names.
         let mut left: BTreeMap<Checksum, usize> = BTreeMap::new();
@@ -280,12 +333,12 @@ impl<S: Server, D: Disk> Packages<'_, S, D> {
             }
             Ok(())
         })?;
-        self.folder(&[NEW, TREE])?;
+        self.folder(&[NEW, new, TREE])?;
         // The folder that the last entry was in.
         let mut last = None;
         let mut failed = None;
         let walked = walk(root, folder, |path, entry| {
-            self.put(path, entry, came, &mut left, &mut last)
+            self.put(new, path, entry, came, &mut left, &mut last)
                 .map_err(|error| {
                     failed = Some(error);
                     toren_flatpak::Error::Unsupported("the disk")
@@ -299,6 +352,7 @@ impl<S: Server, D: Disk> Packages<'_, S, D> {
 
     fn put(
         &mut self,
+        new: &str,
         path: &str,
         entry: Entry,
         came: &Came,
@@ -309,7 +363,7 @@ impl<S: Server, D: Disk> Packages<'_, S, D> {
         let folder = match last {
             Some((path, folder)) if path == above => *folder,
             _ => {
-                let mut place = Vec::from([NEW, TREE]);
+                let mut place = Vec::from([NEW, new, TREE]);
                 place.extend(above.split('/').filter(|part| !part.is_empty()));
                 let folder = self.folder(&place)?;
                 *last = Some((above.into(), folder));
@@ -323,7 +377,7 @@ impl<S: Server, D: Disk> Packages<'_, S, D> {
             return self.disk.create_link(folder, name, target);
         }
         let from = format!("{checksum}");
-        let files = self.folder(&[NEW, FILES])?;
+        let files = self.folder(&[NEW, new, FILES])?;
         let count = left.entry(checksum).or_default();
         *count = count.saturating_sub(1);
         if *count == 0 {

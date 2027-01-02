@@ -8,7 +8,8 @@ the internet, and trusts the key of the repository in user/toren-flatpak/tests. 
 
 1. The window fetches the list and the apps' pictures by itself. A search finds the app by a word of its description, and the server hears nothing
    of it.
-2. The page says who publishes the app and what it asks for. The app is installed.
+2. The page says who publishes the app and what it asks for. The server has not every file at first, so the app is not installed. The second
+   time it is, and nothing that came the first time is fetched again.
 3. After a restart the app is installed, and the list is shown without a question to the server. It starts from the Apps menu.
 4. The server gets a newer version of the app. The window says so when the user updates the list, and fetches it. The app is
    removed.
@@ -39,9 +40,12 @@ class Flathub(SimpleHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     asked = []
     has_newer = False
+    lacks_large_files = False
 
     def do_GET(self):
         self.asked.append(self.path)
+        if self.lacks_large_files and self.path.endswith(".filez"):
+            return self.send_error(503)
         super().do_GET()
 
     def translate_path(self, path):
@@ -101,10 +105,19 @@ def check(iso, pictures=None):
             toren.key("ret")
             shows(toren, "Greeter", "What it asks for")
             picture(toren, "page")
+            Flathub.lacks_large_files = True
+            click(toren, "Install")
+            toren.wait(lambda nodes: any(n.name == "Install" for n in nodes) and Flathub.asked[-1].endswith(".filez"), timeout=90)
+            picture(toren, "failed")
+            came = [path for path in Flathub.asked[len(before):] if "/deltas/" in path and not path.endswith("superblock")]
+            assert came, Flathub.asked[len(before):]
+            Flathub.lacks_large_files = False
+            again = len(Flathub.asked)
             click(toren, "Install")
             shows(toren, "Greeter is installed. You find it in the menu, under Installed.")
             picture(toren, "installed")
-            assert len(Flathub.asked) > len(before)
+            assert not set(came) & set(Flathub.asked[again:]), Flathub.asked[again:]
+            print("library: an installation that failed went on where it ended")
             toren.key("esc")
             shows(toren, "Installed (1)", f"{APP}, Installed")
             print("library: an app installed")

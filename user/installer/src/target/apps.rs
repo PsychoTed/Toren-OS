@@ -220,7 +220,7 @@ fn install_all(files: &mut Service<Pool>, bytes: &[u8]) -> Result<Option<Failed>
         }
         if failed.is_some() {
             // Hundreds of megabytes, perhaps. If this fails, the app library does it.
-            let _ = packages.clean();
+            let _ = packages.forget();
         }
         Ok(())
     })?;
