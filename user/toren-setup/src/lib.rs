@@ -306,6 +306,8 @@ pub struct Order {
     pub network: Zeroizing<Vec<u8>>,
     /// To fetch when the installed Toren has a network: [`GAMES`] and [`BROWSER`].
     pub programs: u8,
+    /// The installed Toren looks for a newer version by itself (ADR-0058 section 8).
+    pub updates: bool,
     pub code: String,
 }
 
@@ -470,6 +472,7 @@ impl Order {
         }
         out.short(&self.network);
         out.u8(self.programs);
+        out.flag(self.updates);
         out.text(&self.code);
     }
 
@@ -497,6 +500,7 @@ impl Order {
             zone: from.text()?,
             network: Zeroizing::new(from.short()?.into()),
             programs: from.u8()?,
+            updates: from.flag()?,
             code: from.text()?,
         })
     }

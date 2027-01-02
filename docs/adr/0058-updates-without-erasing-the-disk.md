@@ -221,7 +221,8 @@ itself, once a day, and says so only when it has not been able to for **30 days*
 people learn to ignore is worth less than a late one. A release that closes a serious hole is also announced in other places than Toren (below).
 
 **Whether to check.** *Decided (John, 2027-01-01), in the place of "off until the user turns it on":* the installer asks, with a box that is ticked already, and
-the same switch is in Settings. Without an answer, as on a disk from before the question, it is off (`updates.check`).
+the same switch is in Settings. Without an answer, as on a disk from before the question or after an installation by commands, it is off (`updates.check`).
+The box is on the page with the programs to fetch (*built 2027-01-02*).
 
 **How it runs** (*built 2027-01-02*). `update-check` lives as long as the desktop (`kernel/src/update_watch.rs`), with four capabilities: an endpoint where the desktop asks
 what there is to say, the internet as an app has it, the settings to read, and a sender to the file service that keeps 16 bytes for it beside the disk's keys and

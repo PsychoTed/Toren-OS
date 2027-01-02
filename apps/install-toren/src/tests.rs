@@ -73,6 +73,8 @@ fn beside_windows_with_a_shared_partition() {
     assert_eq!(order.password.as_deref().unwrap(), "correct horse");
     assert_eq!(order.zone, "Europe/Stockholm");
     assert_eq!(order.programs, GAMES);
+    // Nobody unticked it.
+    assert!(order.updates);
     assert_eq!(
         (order.language.as_str(), order.keyboard.as_str()),
         ("en", "us")
@@ -95,12 +97,15 @@ fn a_disk_with_nothing_to_be_beside_is_taken_whole_only_by_a_press() {
     test.click("Next");
     assert!(test.has("The whole disk"), "it goes nowhere");
     test.click("The whole disk");
-    (0..3).for_each(|_| test.click("Next"));
+    (0..2).for_each(|_| test.click("Next"));
+    test.click("Look for updates by itself");
+    test.click("Next");
     test.click("Not encrypted");
     test.click("Next");
     test.write("k7pq");
     test.click("Install");
     let order = test.order();
+    assert!(!order.updates);
     assert_eq!(order.changes, [Change::Empty]);
     assert_eq!(
         (order.area.unwrap(), order.password),

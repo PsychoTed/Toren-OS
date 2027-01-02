@@ -141,6 +141,9 @@ program-games = Windows-Spiele
 program-games-hint = Proton, das viele Windows-Spiele brauchen. Etwa 700 MB zu holen.
 program-browser = Webbrowser
 program-browser-hint = Firefox. Etwa 300 MB zu holen.
+# On the same page, ticked from the start (ADR-0058).
+updates = Selbst nach Updates suchen
+updates-hint = Toren fragt GitHub einmal am Tag, welche Version die neueste ist, und sagt es, wenn es eine neuere gibt. Nichts wird von selbst installiert. Sie können das in den Einstellungen ändern.
 password-page = Passwort
 encrypted = Verschlüsselt (empfohlen)
 not-encrypted = Nicht verschlüsselt

@@ -480,6 +480,9 @@ impl<S: System> Setup<S> {
             page.push(chosen.length(Length::Fixed(FIELD)));
             page.push(hint(about));
         }
+        let updates = checkbox(Text::id(ids::UPDATES), self.updates).on_press(Msg::Updates);
+        page.push(updates.length(Length::Fixed(FIELD)));
+        page.push(hint(ids::UPDATES_HINT));
     }
 
     fn size<'a>(&'a self, page: &mut Vec<View<'a>>) {

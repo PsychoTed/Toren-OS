@@ -44,6 +44,8 @@ static KEY: Lock<Option<Zeroizing<[u8; 32]>>> = Lock::new(None);
 static ZONE: Lock<String> = Lock::new(String::new());
 /// What the new system fetches when it has a network.
 static PROGRAMS: AtomicU32 = AtomicU32::new(0);
+/// The new system looks for a newer version by itself.
+static UPDATES: AtomicBool = AtomicBool::new(false);
 /// The Wi-Fi network for the new system, as a request to join it.
 static NETWORK: Lock<Option<Zeroizing<alloc::vec::Vec<u8>>>> = Lock::new(None);
 
@@ -274,6 +276,7 @@ fn begin(order: Order, code: &str) -> Result<Refusal, Refusal> {
     );
     ZONE.with(|zone| zone.clone_from(&order.zone));
     PROGRAMS.store(order.programs.into(), Ordering::Release);
+    UPDATES.store(order.updates, Ordering::Release);
     NETWORK.with(|network| *network = Some(order.network.clone()));
     start(Job {
         block,
@@ -434,7 +437,7 @@ pub fn language(out: &mut [u8; 8]) -> &str {
 /// What the person chose for the new system, where its services look for it.
 pub fn save_choices(files: &mut Service<Pool>) {
     use crate::access::Access;
-    // The language, the keyboard layout and the time zone, for the settings service (ADR-0028). `toren/boot.conf` has the
+    // The language, the keyboard layout, the time zone and the look for updates, for the settings service (ADR-0028). `toren/boot.conf` has the
     // first two only for what comes before the desktop.
     let (mut lang, mut keymap) = ([0; 8], [0; 8]);
     let mut text = String::new();
@@ -448,13 +451,19 @@ pub fn save_choices(files: &mut Service<Pool>) {
     if !zone.is_empty() {
         let _ = writeln!(text, "locale.timezone = \"{zone}\"");
     }
+    // Without this line it is off.
+    if UPDATES.load(Ordering::Acquire) {
+        text.push_str("updates.check = true\n");
+    }
     let folders = ["/system", "/system/settings"];
     let file = "/system/settings/settings.conf";
     if !save(files, Access::Settings, folders, file, &[text.as_bytes()]) {
         say!(
-            "installer: WARNING the language, the keyboard layout and the time zone were not saved\n"
+            "installer: WARNING the language, the keyboard layout, the time zone and the look for updates were not saved\n"
         );
-        warn("the language, the keyboard layout and the time zone were not saved");
+        warn(
+            "the language, the keyboard layout, the time zone and the look for updates were not saved",
+        );
     }
     let network = NETWORK.with(Option::take).unwrap_or_default();
     if !network.is_empty() {
