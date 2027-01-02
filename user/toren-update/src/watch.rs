@@ -7,6 +7,8 @@ use super::notice::DAY;
 
 /// For so long the user hears nothing of checks that fail (John, 2027-01-01).
 pub const BLIND: u64 = 30 * DAY;
+/// So many checks in a row have failed before that is said: after a month off, the network may not be up at the first one.
+const FAILURES: u32 = 3;
 const MINUTE: u64 = 60;
 const HOUR: u64 = 60 * MINUTE;
 
@@ -43,6 +45,12 @@ impl Kept {
         })
     }
 
+    /// Can the time be `now`? Not before the newest notice was signed, which may be a day ahead, or the running system was `made`.
+    /// A computer whose clock has no battery begins years ago, until the time has come from the network.
+    pub fn is_possible(&self, now: u64, made: u64) -> bool {
+        now.saturating_add(DAY) >= self.newest.max(made)
+    }
+
     /// The switch is `on` now.
     pub fn switch(&mut self, on: bool, now: u64) {
         match (on, self.since) {
@@ -53,11 +61,52 @@ impl Kept {
         }
     }
 
-    /// The days since Toren could last know which version is the latest, when they are so many that the user is told.
-    pub fn blind(&self, now: u64) -> Option<u32> {
+    /// The days since Toren could last know which version is the latest, when the user is to be told. `failures`: the checks that
+    /// have failed in a row since the start.
+    pub fn blind(&self, now: u64, failures: u32) -> Option<u32> {
         let age = now.saturating_sub(self.newest.max(self.since));
-        let is_long = self.since != 0 && age > BLIND;
-        is_long.then(|| u32::try_from(age / DAY).unwrap_or(u32::MAX))
+        let is_told = self.since != 0 && age > BLIND && failures >= FAILURES;
+        is_told.then(|| u32::try_from(age / DAY).unwrap_or(u32::MAX))
+    }
+}
+
+/// How long the switch has to be off before that is remembered. The settings service answers "off" until it has read the disk, which it
+/// tries for up to 13 minutes (`read_late` in settings-server, DOS-298). What was read as "off" too early would begin the 30 days again.
+pub const SURE: u64 = 15 * MINUTE;
+
+/// What is known of the switch since the program started.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Switch {
+    is_on: bool,
+    /// Since when every answer has been "off", in seconds since the start of the computer.
+    off: Option<u64>,
+}
+
+/// What an answer about the switch means.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Turn {
+    On,
+    /// Ask nobody and say nothing. `now`: it was on until now. `is_sure`: it can be remembered.
+    Off {
+        now: bool,
+        is_sure: bool,
+    },
+}
+
+impl Switch {
+    /// The settings service has said that the switch is `on`, at `up` seconds since the start of the computer. No answer is not "off":
+    /// then this is not called.
+    pub fn seen(&mut self, on: bool, up: u64) -> Turn {
+        let was_on = core::mem::replace(&mut self.is_on, on);
+        if on {
+            self.off = None;
+            return Turn::On;
+        }
+        let off = *self.off.get_or_insert(up);
+        Turn::Off {
+            now: was_on,
+            is_sure: up.saturating_sub(off) >= SURE,
+        }
     }
 }
 
@@ -132,25 +181,69 @@ mod tests {
     fn the_user_hears_nothing_for_thirty_days() {
         let mut kept = Kept::default();
         // Off: never.
-        assert_eq!(kept.blind(NOW), None);
+        assert_eq!(kept.blind(NOW, 3), None);
         kept.switch(true, NOW);
-        assert_eq!(kept.blind(NOW + BLIND), None);
-        assert_eq!(kept.blind(NOW + BLIND + 1), Some(30));
+        assert_eq!(kept.blind(NOW + BLIND, 3), None);
+        assert_eq!(kept.blind(NOW + BLIND + 1, 3), Some(30));
         // It stays on, which changes nothing, and a right notice comes.
         kept.switch(true, NOW + DAY);
         assert_eq!(kept.since, NOW);
         kept.newest = NOW + 20 * DAY;
-        assert_eq!(kept.blind(NOW + 50 * DAY), None);
-        assert_eq!(kept.blind(NOW + 51 * DAY), Some(31));
+        assert_eq!(kept.blind(NOW + 50 * DAY, 3), None);
+        assert_eq!(kept.blind(NOW + 51 * DAY, 3), Some(31));
         // Off for a year, and then on: the days begin again, and the newest notice is not forgotten.
         kept.switch(false, NOW + 51 * DAY);
-        assert_eq!(kept.blind(NOW + 400 * DAY), None);
+        assert_eq!(kept.blind(NOW + 400 * DAY, 3), None);
         kept.switch(true, NOW + 400 * DAY);
-        assert_eq!(kept.blind(NOW + 401 * DAY), None);
+        assert_eq!(kept.blind(NOW + 401 * DAY, 3), None);
         assert_eq!(kept.newest, NOW + 20 * DAY);
         // The clock was years ahead when it was turned on.
         kept.switch(true, NOW + 30 * DAY);
         assert_eq!(kept.since, NOW + 30 * DAY);
+    }
+
+    #[test]
+    fn one_failure_after_a_month_off_says_nothing() {
+        let kept = Kept {
+            newest: NOW,
+            since: NOW,
+        };
+        let now = NOW + 40 * DAY;
+        for failures in 0..FAILURES {
+            assert_eq!(kept.blind(now, failures), None);
+        }
+        assert_eq!(kept.blind(now, FAILURES), Some(40));
+    }
+
+    #[test]
+    fn off_is_remembered_only_when_it_is_sure() {
+        let off = |now, is_sure| Turn::Off { now, is_sure };
+        let mut switch = Switch::default();
+        // The settings are not read from the disk yet, and then they are.
+        assert_eq!(switch.seen(false, 20), off(false, false));
+        assert_eq!(switch.seen(false, 20 + SURE - 1), off(false, false));
+        assert_eq!(switch.seen(true, 20 + SURE), Turn::On);
+        // The user turns it off. The time begins from there, and only the first answer is the change.
+        let up = 9 * SURE;
+        assert_eq!(switch.seen(false, up), off(true, false));
+        assert_eq!(switch.seen(false, up + 1), off(false, false));
+        assert_eq!(switch.seen(false, up + SURE), off(false, true));
+        // On for a moment begins it again.
+        assert_eq!(switch.seen(true, up + 2 * SURE), Turn::On);
+        assert_eq!(switch.seen(false, up + 2 * SURE + 1), off(true, false));
+    }
+
+    #[test]
+    fn a_clock_that_is_behind_is_not_believed() {
+        let empty_battery = 946_684_800;
+        let mut kept = Kept::default();
+        // No notice yet: the running system was made after that.
+        assert!(!kept.is_possible(empty_battery, NOW));
+        assert!(kept.is_possible(NOW, NOW));
+        kept.newest = NOW + 10 * DAY;
+        assert!(!kept.is_possible(NOW + 8 * DAY, NOW));
+        // A notice may be signed up to a day ahead of this clock.
+        assert!(kept.is_possible(NOW + 9 * DAY, NOW));
     }
 
     #[test]

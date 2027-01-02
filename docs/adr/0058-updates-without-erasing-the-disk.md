@@ -205,7 +205,10 @@ Both keep the rights they have today, and an app gets neither.
 itself, once a day, and says so only when it has not been able to for **30 days**. The rules (`user/toren-update/src/watch.rs`):
 
 - The 30 days count from when the newest right notice was signed, or from when the check was turned on. That Toren gets no answer while it is online counts
-  in the same way as an old notice, since blocking is easier than replaying. A computer that was off for a month checks first.
+  in the same way as an old notice, since blocking is easier than replaying. A computer that was off for a month checks first, and says it only after three
+  failures in a row, over half an hour: its network may not be up at the first.
+- That the settings do not answer is not "off". "Off" is remembered, so that the 30 days begin again, only when it has been the answer for 15 minutes: the settings
+  service answers so until it has read a slow disk. A clock that is before the running system was made is wrong, and nothing is counted from it.
 - A long time without a new *release* never warns. The daily notice then says that the version the user has is still the latest.
 - It is one quiet line, never a dialog. It goes away by itself with the next right notice.
 - Toren remembers the time of the newest notice on the encrypted disk, and accepts no older one. A clock that is behind that time is

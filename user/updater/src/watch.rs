@@ -8,6 +8,7 @@
 
 use crate::protocol::{self, ERR_NOT_KEPT};
 use crate::target::{FILES_ONLINE, ask};
+use crate::this;
 use alloc::format;
 use core::sync::atomic::{AtomicU32, Ordering};
 use libtoren::startup::Startup;
@@ -17,13 +18,13 @@ use libtoren::{
 use toren_net::SECOND;
 use toren_settings::{Client, Key, Value};
 use toren_update::notice::News;
-use toren_update::watch::{self, Kept, STATUS, Status};
+use toren_update::watch::{self, Kept, STATUS, SURE, Status, Switch, Turn};
 
 const WAIT: u64 = 10 * SECOND;
 /// How soon it sees that the setting has changed, when nobody asks.
 const LOOK: u64 = 60 * 60 * SECOND;
-/// Before it asks again what is on the disk, when that is not unlocked yet or does not answer.
-const AGAIN: u64 = 60 * SECOND;
+/// Before it tries again with the disk, the settings or the clock, when that is not unlocked yet, does not answer or is wrong.
+const AGAIN: u64 = if TEST { SECOND } else { 60 * SECOND };
 /// For tests/update_watch.py: it begins at once, and says what it found.
 const TEST: bool = cfg!(feature = "test-key");
 
@@ -50,6 +51,8 @@ pub fn run(net: Endpoint) -> Option<u32> {
     let requests = taken(&REQUESTS)?;
     let mut watcher = Watcher {
         net,
+        made: this::running().made,
+        switch: Switch::default(),
         kept: None,
         is_saved: false,
         news: Status::Quiet,
@@ -85,16 +88,20 @@ fn random() -> u64 {
     u64::from_le_bytes(bytes)
 }
 
-/// Whether the user wants it. Without an answer: no.
-fn is_on() -> bool {
-    taken(&SETTINGS).is_some_and(|settings| {
-        let value = Client(settings).get(Key::UpdatesCheck, Deadline::At(now() + WAIT));
-        matches!(value, Ok((Value::UpdatesCheck(true), _)))
-    })
+/// Whether the user wants it. `None`: the settings service does not answer.
+fn is_on() -> Option<bool> {
+    let settings = Client(taken(&SETTINGS)?);
+    match settings.get(Key::UpdatesCheck, Deadline::At(now() + WAIT)) {
+        Ok((Value::UpdatesCheck(on), _)) => Some(on),
+        _ => None,
+    }
 }
 
 struct Watcher {
     net: Endpoint,
+    /// When the running system was made, in seconds since 1970.
+    made: u64,
+    switch: Switch,
     /// What is on the disk. `None`: not read yet.
     kept: Option<Kept>,
     /// The disk has it too.
@@ -108,10 +115,17 @@ struct Watcher {
 impl Watcher {
     /// Do what it is time for. When there is more to do.
     fn work(&mut self) -> u64 {
+        let end = self.step();
+        // What is not on the disk is forgotten if the computer is turned off.
+        if self.kept.is_some() && !self.is_saved {
+            return end.min(now().saturating_add(AGAIN));
+        }
+        end
+    }
+
+    fn step(&mut self) -> u64 {
         let look = now().saturating_add(LOOK);
-        let Some(today) = today() else {
-            return look;
-        };
+        let again = now().saturating_add(AGAIN);
         let mut kept = match self.kept.map_or_else(read, Ok) {
             Ok(kept) => kept,
             // Files in memory: it is remembered only here.
@@ -121,19 +135,40 @@ impl Watcher {
                 if TEST {
                     let _ = debug_write(&format!("update-check: TEST notes not read ({code})\n"));
                 }
-                return now().saturating_add(if TEST { SECOND } else { AGAIN });
+                return again;
             }
         };
-        let on = is_on();
-        kept.switch(on, today);
+        // The time comes from the network, if the clock has no battery. What is counted from a wrong one would be wrong for good.
+        let Some(today) = today().filter(|today| kept.is_possible(*today, self.made)) else {
+            return again;
+        };
+        let Some(on) = is_on() else {
+            return again;
+        };
+        let turn = self.switch.seen(on, now() / SECOND);
+        if on || matches!(turn, Turn::Off { is_sure: true, .. }) {
+            kept.switch(on, today);
+        }
         self.keep(kept);
         if TEST {
             let _ = debug_write(&format!("update-check: TEST on {on}\n"));
         }
-        if !on {
+        if let Turn::Off {
+            now: is_new,
+            is_sure,
+        } = turn
+        {
             self.news = Status::Quiet;
             self.failures = 0;
-            return look;
+            if is_new {
+                // Turned on again, it does not wait a day to say what it knew.
+                self.next = now();
+            }
+            return if is_sure {
+                look
+            } else {
+                now().saturating_add(SURE * SECOND)
+            };
         }
         if now() < self.next {
             return self.next.min(look);
@@ -180,7 +215,7 @@ impl Watcher {
     }
 
     /// Remember `kept`. The file service writes nothing if the disk has it. When it does not answer, this is tried again
-    /// at the next look.
+    /// after [`AGAIN`].
     fn keep(&mut self, kept: Kept) {
         if self.kept == Some(kept) && self.is_saved {
             return;
@@ -196,8 +231,7 @@ impl Watcher {
     }
 
     fn status(&self) -> Status {
-        // Not before it has tried: the computer may have been off for a month.
-        let days = || self.kept?.blind(today()?).filter(|_| self.failures > 0);
+        let days = || self.kept?.blind(today()?, self.failures);
         match self.news {
             Status::Quiet => days().map_or(Status::Quiet, Status::Blind),
             news => news,
