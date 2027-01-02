@@ -43,6 +43,7 @@ pub const TESTS: &[Test] = &[
     Test { id: "smbios_parse", run: crate::smbios::test_parse },
     Test { id: "irq_nesting", run: test_irq_nesting },
     Test { id: "frame_ownership", run: test_frame_ownership },
+    Test { id: "frame_banks", run: crate::mm::frame::test_banks },
     Test { id: "frame_promise", run: crate::mm::frame::test_promise },
     Test { id: "memory_accounts", run: crate::mm::account_test::test_accounts },
     Test { id: "memory_reserve", run: crate::mm::account_test::test_reserve },
