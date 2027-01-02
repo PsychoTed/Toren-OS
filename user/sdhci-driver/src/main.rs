@@ -32,17 +32,20 @@ mod disk_protocol;
 #[path = "../../disk-serve.rs"]
 mod serve;
 
+#[cfg(any(test, target_os = "none"))]
+#[path = "../../pace.rs"]
+mod pace;
+
 #[cfg(target_os = "none")]
 mod target {
     use crate::layout::{self as l, Answer, Data, SECTOR};
+    use crate::pace::Pace;
     use crate::serve::{Access, Disk as _};
     use core::fmt::{self, Write};
     use core::sync::atomic::Ordering;
     use libtoren::dma::fence;
     use libtoren::startup::Startup;
-    use libtoren::{
-        Deadline, Endpoint, Handle, Notification, clock_get, debug_write, hwlog, yield_now,
-    };
+    use libtoren::{Deadline, Endpoint, Handle, Notification, clock_get, debug_write, hwlog};
 
     libtoren::entry!(run);
 
@@ -75,11 +78,12 @@ mod target {
     /// Wait until `done` holds, yielding between checks.
     fn wait_for(timeout_ns: u64, mut done: impl FnMut() -> bool) -> Result<bool, &'static str> {
         let deadline = now()? + timeout_ns;
+        let mut pace = Pace::new();
         while !done() {
             if now()? >= deadline {
                 return Ok(false);
             }
-            let _ = yield_now();
+            pace.pause();
         }
         Ok(true)
     }
@@ -235,6 +239,7 @@ mod target {
             r.write(l::COMMAND, l::command(index, answer, data.is_some()));
 
             let deadline = now()? + if data.is_some() { DATA_NS } else { COMMAND_NS };
+            let mut pace = Pace::new();
             let status = loop {
                 let status: u32 = r.read(l::STATUS);
                 if status & (done | l::ERRORS) != 0 {
@@ -250,7 +255,7 @@ mod target {
                         if now()? >= deadline {
                             return Err("command timed out".into());
                         }
-                        let _ = yield_now();
+                        pace.pause();
                     }
                 }
             };
@@ -284,6 +289,7 @@ mod target {
         /// Wait until the card has finished what it was told.
         fn settle(&self) -> Result<(), Fault> {
             let deadline = now()? + DATA_NS;
+            let mut pace = Pace::new();
             loop {
                 let status = self.command(13, self.card, Answer::Short, None)?;
                 if status & l::CARD_ERRORS != 0 {
@@ -295,7 +301,7 @@ mod target {
                 if now()? >= deadline {
                     return Err("the card stays busy".into());
                 }
-                let _ = yield_now();
+                pace.pause();
             }
         }
 

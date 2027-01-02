@@ -37,18 +37,21 @@ mod disk_protocol;
 #[path = "../../disk-serve.rs"]
 mod serve;
 
+#[cfg(any(test, target_os = "none"))]
+#[path = "../../pace.rs"]
+mod pace;
+
 #[cfg(target_os = "none")]
 mod target {
     use crate::layout::{
         self as l, Capabilities, Command, Controller, DATA, DATA_BYTES, DMA_PAGES, Namespace, PAGE,
     };
+    use crate::pace::Pace;
     use core::fmt::{self, Write};
     use core::sync::atomic::{AtomicBool, Ordering};
     use libtoren::dma::fence;
     use libtoren::startup::Startup;
-    use libtoren::{
-        Deadline, Endpoint, Handle, Notification, clock_get, debug_write, hwlog, yield_now,
-    };
+    use libtoren::{Deadline, Endpoint, Handle, Notification, clock_get, debug_write, hwlog};
 
     libtoren::entry!(run);
 
@@ -297,6 +300,7 @@ mod target {
         fn completed(&mut self, io: bool, timeout_ns: u64) -> Result<l::Completion, &'static str> {
             let deadline = now()? + timeout_ns;
             let mut interrupted = false;
+            let mut pace = Pace::new();
             let entry = loop {
                 let queue = if io { &self.io } else { &self.admin };
                 if let Some(entry) = queue.entry() {
@@ -332,7 +336,7 @@ mod target {
                             self.failed = true;
                             return Err("command timed out");
                         }
-                        let _ = yield_now();
+                        pace.pause();
                     }
                 }
             };
@@ -669,6 +673,7 @@ mod target {
         }
         regs.write(l::CC, (cc & !l::CC_SHN_MASK) | l::CC_SHN_NORMAL);
         let deadline = now()? + timeout_ns;
+        let mut pace = Pace::new();
         loop {
             let csts = regs.read(l::CSTS);
             if csts == u32::MAX {
@@ -681,7 +686,7 @@ mod target {
                 report(format_args!("nvme: shutdown did not complete in time\n"));
                 return Ok(());
             }
-            let _ = yield_now();
+            pace.pause();
         }
     }
 
@@ -697,6 +702,7 @@ mod target {
     /// Wait until `CSTS.RDY` is `ready`; a fatal status ends the wait early.
     fn wait_ready(regs: Mmio, ready: bool, timeout_ns: u64) -> Result<(), &'static str> {
         let deadline = now()? + timeout_ns;
+        let mut pace = Pace::new();
         loop {
             let csts = regs.read(l::CSTS);
             if csts == u32::MAX {
@@ -718,7 +724,7 @@ mod target {
                     "controller did not stop"
                 });
             }
-            let _ = yield_now();
+            pace.pause();
         }
     }
 
