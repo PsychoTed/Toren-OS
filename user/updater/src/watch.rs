@@ -6,7 +6,7 @@
 //! Its capabilities: `updates`, the endpoint where the desktop asks; `net`, the internet; `settings-read`; and `update-notes`, a
 //! sender to the file service that keeps 16 bytes for it and has no file to give. It ends when the desktop does.
 
-use crate::protocol::{self, ERR_LOCKED};
+use crate::protocol::{self, ERR_NOT_KEPT};
 use crate::target::{FILES_ONLINE, ask};
 use alloc::format;
 use core::sync::atomic::{AtomicU32, Ordering};
@@ -22,8 +22,8 @@ use toren_update::watch::{self, Kept, STATUS, Status};
 const WAIT: u64 = 10 * SECOND;
 /// How soon it sees that the setting has changed, when nobody asks.
 const LOOK: u64 = 60 * 60 * SECOND;
-/// Before it asks a disk again that is not unlocked yet.
-const LOCKED: u64 = 60 * SECOND;
+/// Before it asks again what is on the disk, when that is not unlocked yet or does not answer.
+const AGAIN: u64 = 60 * SECOND;
 /// For tests/update_watch.py: it begins at once, and says what it found.
 const TEST: bool = cfg!(feature = "test-key");
 
@@ -51,6 +51,7 @@ pub fn run(net: Endpoint) -> Option<u32> {
     let mut watcher = Watcher {
         net,
         kept: None,
+        is_saved: false,
         news: Status::Quiet,
         failures: 0,
         next: now().saturating_add(if TEST {
@@ -96,6 +97,8 @@ struct Watcher {
     net: Endpoint,
     /// What is on the disk. `None`: not read yet.
     kept: Option<Kept>,
+    /// The disk has it too.
+    is_saved: bool,
     news: Status,
     /// Checks that have failed since the last that did not.
     failures: u32,
@@ -111,9 +114,15 @@ impl Watcher {
         };
         let mut kept = match self.kept.map_or_else(read, Ok) {
             Ok(kept) => kept,
-            Err(ERR_LOCKED) => return now().saturating_add(LOCKED),
-            // Files in memory, or a disk with a fault: it is remembered only here.
-            Err(_) => Kept::default(),
+            // Files in memory: it is remembered only here.
+            Err(ERR_NOT_KEPT) => Kept::default(),
+            // Not unlocked yet, or busy. To begin without what is there would let an old notice in, and lose it for the next start.
+            Err(code) => {
+                if TEST {
+                    let _ = debug_write(&format!("update-check: TEST notes not read ({code})\n"));
+                }
+                return now().saturating_add(if TEST { SECOND } else { AGAIN });
+            }
         };
         let on = is_on();
         kept.switch(on, today);
@@ -170,13 +179,19 @@ impl Watcher {
         self.next.min(look)
     }
 
-    /// Remember `kept`, on the disk only if it is something else than before.
+    /// Remember `kept`. The file service writes nothing if the disk has it. When it does not answer, this is tried again
+    /// at the next look.
     fn keep(&mut self, kept: Kept) {
-        if self.kept == Some(kept) {
+        if self.kept == Some(kept) && self.is_saved {
             return;
         }
-        // Without a disk that keeps it, it holds until the computer is turned off.
-        let _ = notes(&kept.to_bytes(), |_| ());
+        let saved = notes(&kept.to_bytes(), |_| ());
+        if TEST && saved.is_err() {
+            let _ = debug_write(&format!(
+                "update-check: TEST notes not written ({saved:?})\n"
+            ));
+        }
+        self.is_saved = matches!(saved, Ok(()) | Err(ERR_NOT_KEPT));
         self.kept = Some(kept);
     }
 

@@ -215,7 +215,7 @@ pub const LOWEST_SECURITY: u32 = 81;
 /// Only through `tfs-apps` as the program that looks for updates, which has nothing else. Empty: what it has kept
 /// (ADR-0058, `toren_update::watch`), [`UPDATE_NOTES_LEN`] bytes that are 0 if there is none. With so many bytes: keep them
 /// instead. Reply: empty. `ERR_LOCKED`, `ERR_NOT_KEPT`.
-pub const UPDATE_NOTES: u32 = 82;
+pub const UPDATE_NOTES: u32 = 83;
 pub const UPDATE_NOTES_LEN: usize = 16;
 /// Path op on the `tfs` endpoint, for the desktop's start. Path of a file in `/system/assets`. Reply: `u64`, the
 /// size of the user's file that is shown there, or 0: the original is.
