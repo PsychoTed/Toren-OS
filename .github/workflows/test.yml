@@ -89,6 +89,10 @@ jobs:
       - name: Secure Boot, with keys made for the test
         if: matrix.shard == 2
         run: python3 -I tests/secure_boot.py build/iso_root build/toren-x86_64.iso
+      # Nothing else builds the stick for other people's computers between two releases of it.
+      - name: The hardware test's stick
+        if: matrix.shard == 3
+        run: make img-hwtest && tests/hwtest-stick.sh
       # On the budget's measurement, which only shard 1 makes.
       - name: Metrics history
         if: matrix.shard == 1
