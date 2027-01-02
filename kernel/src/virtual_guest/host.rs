@@ -290,7 +290,7 @@ fn start(args: &str) -> Option<Result<Arc<crate::process::Process>, StartError>>
     let mut cards = cards(Purpose::Network, None);
     let mut place = None;
     if cards.iter().any(|(address, ..)| unshielded(*address)) {
-        place = own_memory();
+        place = own_memory(cards.len());
         if place.is_none() {
             for (address, device, _, root) in cards.extract_if(.., |(address, ..)| unshielded(*address)) {
                 crate::println!("Driver VM: no memory in one piece for a network card without an IOMMU");
@@ -306,7 +306,7 @@ fn start(args: &str) -> Option<Result<Arc<crate::process::Process>, StartError>>
     }
     if let Some((phys, memory)) = place {
         use core::fmt::Write;
-        let _ = write!(arguments, " memory={phys:x}");
+        let _ = write!(arguments, " memory={phys:x}+{:x}", memory.pages() * PAGE_SIZE);
         grants.push(Grant { name: "guest-memory", object: Object::Memory(memory), rights: rights::READ | rights::WRITE | rights::MAP, under: None, flags: 0 });
     }
     Some(start_with(program, &arguments, grants, &files, cards))
@@ -522,8 +522,8 @@ fn start_with(
     result
 }
 
-/// The guest's memory, and as far up as it may be: what `vm-host` imitates is above it.
-const OWN_MEMORY: u64 = 64 << 20;
+/// The guest's memory with one card and with more (`PARTS_CARDS` in `vm-host`), and as far up as it may be: what `vm-host` imitates is above it.
+const OWN_MEMORY: [u64; 2] = [64 << 20, 96 << 20];
 const OWN_MEMORY_END: u64 = 0xd000_0000;
 
 /// Does the card use real addresses?
@@ -533,21 +533,22 @@ fn unshielded(card: (u16, u8, u8, u8)) -> bool {
 
 /// Memory in one piece that the guest sees at its real address, so that a card without an IOMMU uses the right one. It is
 /// never given back, because nothing can confirm that such a card has let go of it. The next guest gets it, wiped, unless
-/// a card may still have it. `None` then, or when there is none.
-fn own_memory() -> Option<(u64, TryArc<MemObject>)> {
+/// a card may still have it. `None` then, or when there is none. Its size is that of the first time, since it is kept.
+fn own_memory(cards: usize) -> Option<(u64, TryArc<MemObject>)> {
     static MEMORY: Mutex<Option<(u64, TryArc<MemObject>)>> = Mutex::new(None);
     if crate::arch::pci_dma::any_lent_directly() {
         return None;
     }
     let mut memory = MEMORY.lock();
     if memory.is_none() {
-        let phys = crate::mm::frame::set_aside(OWN_MEMORY / PAGE_SIZE, OWN_MEMORY_END)?;
-        crate::println!("Driver VM: 64 MiB at {phys:#x} set aside for a network card without an IOMMU");
-        *memory = Some((phys, MemObject::set_aside(phys, OWN_MEMORY / PAGE_SIZE)?));
+        let size = OWN_MEMORY[usize::from(cards > 1)];
+        let phys = crate::mm::frame::set_aside(size / PAGE_SIZE, OWN_MEMORY_END)?;
+        crate::println!("Driver VM: {} MiB at {phys:#x} set aside for a network card without an IOMMU", size >> 20);
+        *memory = Some((phys, MemObject::set_aside(phys, size / PAGE_SIZE)?));
     }
     let (phys, object) = memory.as_ref()?;
     // SAFETY: the memory is this function's own. No guest or card has it any more, and the last program that did has ended.
-    unsafe { core::ptr::write_bytes(crate::mm::phys_to_virt(*phys), 0, OWN_MEMORY as usize) };
+    unsafe { core::ptr::write_bytes(crate::mm::phys_to_virt(*phys), 0, (object.pages() * PAGE_SIZE) as usize) };
     Some((*phys, object.clone()))
 }
 

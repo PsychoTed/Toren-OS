@@ -202,6 +202,58 @@ pub(super) fn tick() {
     m.steady.store(steady.max(1), Ordering::Relaxed);
 }
 
+/// What this CPU is told to prefer when it chooses its speed by itself: 0 is speed and 255 saving.
+#[cfg(feature = "selftest")]
+pub fn preference() -> Option<u8> {
+    (way() == Way::Limits).then(|| crate::sync::without_interrupts(|| try_rdmsr(HWP_REQUEST)).map(|request| (request >> 24) as u8)).flatten()
+}
+
+/// For the hardware test, to compare them: every CPU prefers `what` from now on. False if one of them does not.
+#[cfg(feature = "selftest")]
+pub fn prefer(what: u8) -> bool {
+    static CHANGED: AtomicU32 = AtomicU32::new(0);
+    if way() != Way::Limits {
+        return false;
+    }
+    CHANGED.store(0, Ordering::Release);
+    let cpus = super::smp::online_count();
+    for cpu in 0..cpus {
+        let change = move || {
+            let changed = crate::sync::without_interrupts(|| {
+                try_rdmsr(HWP_REQUEST).is_some_and(|request| try_wrmsr_probe(HWP_REQUEST, request & !(0xff << 24) | u64::from(what) << 24))
+            });
+            CHANGED.fetch_add(u32::from(changed), Ordering::AcqRel);
+        };
+        if crate::sched::spawn_on(cpu, "speed", change).is_err() {
+            return false;
+        }
+    }
+    let deadline = crate::arch::monotonic_ns() + 1_000_000_000;
+    while CHANGED.load(Ordering::Acquire) as usize != cpus && crate::arch::monotonic_ns() < deadline {
+        crate::sched::sleep_ms(1);
+    }
+    CHANGED.load(Ordering::Acquire) as usize == cpus
+}
+
+/// For the hardware test: how fast two programs answer each other with the firmware's preference and with two that want more speed (#1384).
+#[cfg(feature = "selftest")]
+pub fn compare() {
+    let Some(before) = preference() else {
+        crate::test::line(format_args!("speed_choice none"));
+        return;
+    };
+    let limits = crate::sync::without_interrupts(|| (try_rdmsr(HWP_CAPABILITIES), try_rdmsr(HWP_REQUEST)));
+    crate::test::line(format_args!("speed_choice limits={limits:x?}"));
+    for what in [before, 0x40, 0, before] {
+        let chosen = prefer(what);
+        crate::sched::sleep_ms(100);
+        let same = crate::usertest::ipc_roundtrip_us(0, 0);
+        let mhz = speeds(0)[0];
+        let cross = crate::usertest::ipc_roundtrip_us(0, 1);
+        crate::test::line(format_args!("speed_choice prefer={what:#04x} chosen={chosen} ipc_us same={same:?} cross={cross:?} mhz={mhz}"));
+    }
+}
+
 #[cfg(feature = "selftest")]
 pub fn test() -> bool {
     /// Of the x2APIC, which Toren leaves off: reading it is a fault.

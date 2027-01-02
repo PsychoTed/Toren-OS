@@ -1003,10 +1003,7 @@ pub fn exit_thread() -> ! {
 /// den här tråden också. Anropas vid systemanrop och vid avbrott som
 /// kom i användarläge, på trådens egen kärnstack.
 pub fn check_killed() {
-    if let Some(p) = crate::sched::current_process()
-        && p.status().is_some()
-    {
-        drop(p);
+    if crate::sched::current_has_ended() {
         leave_thread()
     }
 }

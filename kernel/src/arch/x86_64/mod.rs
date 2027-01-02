@@ -120,7 +120,7 @@ pub fn monotonic_ns() -> u64 {
 pub use apic::user_counter;
 pub use clock_speed::speeds;
 #[cfg(feature = "selftest")]
-pub use clock_speed::test as test_clock_speed;
+pub use clock_speed::{compare as compare_speeds, test as test_clock_speed};
 
 /// The boot loader's tables never have the picture as cached memory here.
 #[inline(always)]

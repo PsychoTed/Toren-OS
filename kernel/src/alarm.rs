@@ -36,6 +36,10 @@ static TIMERS: [Timer; MAX_CPUS] = [const {
 /// How late the ticks were: all of it, the most, and how many. Only for information: an emulator without the processor's
 /// help is noisy.
 static LATE: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+/// The same ticks, counted by how late they were: below 1 µs, below 2, below 4 and so on, the last with the rest. The average says little in a self-test
+/// kernel, where some tests keep interrupts off for most of a second on purpose (#643).
+#[cfg(feature = "selftest")]
+static LATE_BY_US: [AtomicU64; 21] = [const { AtomicU64::new(0) }; 21];
 
 fn mine() -> &'static Timer {
     debug_assert!(!arch::interrupts_enabled());
@@ -66,6 +70,8 @@ pub fn interrupt() {
             sum.fetch_add(late, Relaxed);
         }
         LATE[1].fetch_max(now - tick, Relaxed);
+        #[cfg(feature = "selftest")]
+        LATE_BY_US[group(now - tick)].fetch_add(1, Relaxed);
         // A whole number of ticks after the last, so that they neither drift nor pile up after a long stop.
         tick += ((now - tick) / NS_PER_TICK + 1) * NS_PER_TICK;
         timer.tick.store(tick, Relaxed);
@@ -89,6 +95,34 @@ pub fn at(at: u64) {
     if at < timer.set.load(Relaxed) {
         set(timer, at, arch::monotonic_ns());
     }
+}
+
+/// Where a tick that was `late` nanoseconds late is counted in `LATE_BY_US`.
+#[cfg(feature = "selftest")]
+fn group(late: u64) -> usize {
+    ((u64::BITS - (late / 1000).leading_zeros()) as usize).min(LATE_BY_US.len() - 1)
+}
+
+/// Half of the ticks and 99 in 100 of them were less late than this, in microseconds: a power of two.
+#[cfg(feature = "selftest")]
+pub fn most_below_us() -> [u64; 2] {
+    let counts = LATE_BY_US.each_ref().map(|n| n.load(Relaxed));
+    [50, 99].map(|percent| below(&counts, percent))
+}
+
+#[cfg(feature = "selftest")]
+fn below(counts: &[u64], percent: u64) -> u64 {
+    let (all, mut seen) = (counts.iter().sum::<u64>(), 0);
+    let group = counts.iter().position(|n| {
+        seen += n;
+        seen * 100 >= all * percent
+    });
+    1 << group.unwrap_or(0)
+}
+
+#[cfg(feature = "selftest")]
+pub fn test_groups() -> bool {
+    [0, 999, 1_000, 2_000, 7_999, u64::MAX].map(group) == [0, 0, 1, 2, 3, 20] && below(&[0, 97, 1, 0, 2], 50) == 2 && below(&[0, 97, 1, 0, 2], 99) == 16
 }
 
 /// How late the ticks were in microseconds, on average and at most, and how many there were.

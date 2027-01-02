@@ -551,7 +551,7 @@ pub fn run() -> ! {
     // Room for every failed self-test's name, before the leak check's baseline.
     #[cfg(feature = "selftest")]
     FAILED.lock().reserve(crate::selftest::TESTS.len());
-    let before = usage();
+    let (before, slabs_before) = (usage(), mm::heap::slab_stats());
     let (passed, total) = if CASE.load(Ordering::Relaxed) == CASE_STRESS {
         stress_case()
     } else if case == CASE_BOOT {
@@ -580,6 +580,10 @@ pub fn run() -> ! {
     let mut ipc_ok = true;
     #[cfg(feature = "selftest")]
     if case == CASE_SELFTEST || case == CASE_HWTEST {
+        #[cfg(target_arch = "x86_64")]
+        if case == CASE_HWTEST {
+            speed("before");
+        }
         #[cfg(target_arch = "x86_64")]
         {
             let same = crate::usertest::ipc_roundtrip_tsc(0, 0);
@@ -642,6 +646,11 @@ pub fn run() -> ! {
         }
         let same = crate::usertest::ipc_roundtrip_us(0, 0);
         let cross = if arch::smp::online_count() > 1 { crate::usertest::ipc_roundtrip_us(0, 1).map(Some) } else { Some(None) };
+        #[cfg(target_arch = "x86_64")]
+        if case == CASE_HWTEST {
+            speed("after");
+            arch::compare_speeds();
+        }
         crate::sched::sleep_ms(20);
         match (same, cross) {
             (Some((sm, sb)), Some(c)) => match c {
@@ -658,7 +667,23 @@ pub fn run() -> ! {
     // The processes that were measured last: a thread that has left the list can still be giving back its process and that one's memory, on
     // another core (DOS-173). What has leaked does not go away here.
     crate::sched::wait_threads(before.threads, 3000);
-    let after = usage();
+    // The thread leaves the list before the last of what it had is given back (DOS-383). What is still there after this is a leak.
+    let left = arch::monotonic_ns();
+    let waited_ms = || (arch::monotonic_ns() - left) / 1_000_000;
+    let mut after = usage();
+    while after != before && waited_ms() < 3000 {
+        crate::sched::sleep_ms(1);
+        after = usage();
+    }
+    let waited = waited_ms();
+    if waited > 0 {
+        line(format_args!("leak_check waited_ms={waited}"));
+    }
+    if after != before {
+        for (was, is) in slabs_before.iter().zip(mm::heap::slab_stats()).filter(|(was, is)| was.in_use != is.in_use) {
+            line(format_args!("leak_check size={} in_use={}->{}", is.size, was.in_use, is.in_use));
+        }
+    }
     // Läckor: allt självtestet allokerat ska vara frigjort. Slab-sidor som
     // sparas som reserv räknas inte (de är lediga, inte läckta).
     let leak_free = after == before;
@@ -723,6 +748,12 @@ pub fn run() -> ! {
     line(format_args!("event_check {} warnings_or_errors={}", if bad_events == 0 { "pass" } else { "fail" }, bad_events));
     // Only information: the times are noisy in QEMU without KVM (TESTING.md).
     let (avg, max, n) = crate::alarm::latency_us();
+    #[cfg(feature = "selftest")]
+    {
+        let [half, most] = crate::alarm::most_below_us();
+        line(format_args!("irq_latency_us avg={avg} max={max} samples={n} half_below={half} most_below={most}"));
+    }
+    #[cfg(not(feature = "selftest"))]
     line(format_args!("irq_latency_us avg={} max={} samples={}", avg, max, n));
     let mut ok = passed == total && leak_free && bad_events == 0 && stacks_ok && ipc_ok;
     if case == CASE_AP_ALLOC {
@@ -1135,6 +1166,13 @@ fn selftest_json() {
         j.end_arr().field_u64("passed", passed as u64).field_u64("total", total as u64);
         j.field_bool("built_in", crate::selftest::BUILT_IN).end_obj();
     });
+}
+
+/// How fast the first processor ran in its last 20 ms of work, before and after the measurements: a slow one looks like a slow kernel (#1384).
+#[cfg(all(feature = "selftest", target_arch = "x86_64"))]
+fn speed(when: &str) {
+    let [now, start, asked] = arch::speeds(0);
+    line(format_args!("cpu_speed_mhz {when} now={now} firmware={start} asked={asked} tsc={}", arch::apic_tsc_per_ms() / 1000));
 }
 
 fn exit(pass: bool) -> ! {

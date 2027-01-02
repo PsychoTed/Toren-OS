@@ -787,12 +787,32 @@ pub fn interrupt_thread(process: &crate::process::Process, id: u64, at: u64) -> 
     runs_on.is_some()
 }
 
-/// Processen som den nuvarande tråden tillhör.
+/// The process of the thread that each CPU runs, null for a kernel thread. Written under the scheduler's lock by the switch on that CPU, and read by
+/// that CPU only. Every system call asks at least twice, and the lock is one for all CPUs.
+///
+/// A thread's process never changes, and the thread holds it until somebody has taken the dead thread's slot, which takes another thread to have been
+/// switched to here. So what a CPU finds in its own slot, with interrupts off, is alive.
+static PROCESS: [AtomicPtr<crate::process::Process>; MAX_CPUS] = [const { AtomicPtr::new(core::ptr::null_mut()) }; MAX_CPUS];
+
+/// The process that the current thread belongs to.
 pub fn current_process() -> Option<alloc::sync::Arc<crate::process::Process>> {
-    if !started() {
-        return None;
-    }
-    with(|s, c| s.at(c[arch::cpu_index()].current).process.clone())
+    sync::without_interrupts(|| {
+        let p = PROCESS[arch::cpu_index()].load(Ordering::Relaxed);
+        // SAFETY: from `Arc::as_ptr`, and alive (see `PROCESS`): the thread has a reference, so the count is not 0.
+        (!p.is_null()).then(|| unsafe {
+            alloc::sync::Arc::increment_strong_count(p);
+            alloc::sync::Arc::from_raw(p)
+        })
+    })
+}
+
+/// Whether the process that the current thread belongs to has ended, so that the thread should as well. `false` for a kernel thread.
+pub fn current_has_ended() -> bool {
+    sync::without_interrupts(|| {
+        let p = PROCESS[arch::cpu_index()].load(Ordering::Relaxed);
+        // SAFETY: as in `current_process`, and the thread cannot be switched away from before the answer.
+        unsafe { p.as_ref() }.is_some_and(|p| p.status().is_some())
+    })
 }
 
 /// Som `spawn`, men tråden kör bara på kärna `cpu`.
@@ -1574,6 +1594,8 @@ fn schedule_locked() {
     if let Some(segments) = &mut s.at(cur).compat {
         arch::compat::leave(segments);
     }
+    let process = s.at(next).process.as_ref().map_or(core::ptr::null(), alloc::sync::Arc::as_ptr);
+    PROCESS[me].store(process.cast_mut(), Ordering::Relaxed);
     // The user process's syscall redirection and the thread's FS/GS base. A kernel thread uses
     // neither, so they are left as they are.
     if let Some(p) = &s.at(next).process {

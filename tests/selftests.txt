@@ -47,6 +47,7 @@ irq_line
 irq_nesting
 ist_stacks
 json
+late_ticks
 lend
 lend_limits
 lend_smp
