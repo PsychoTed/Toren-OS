@@ -1,6 +1,6 @@
 # GUI control protocol
 
-Protocol 2, version 27, with the 16-byte little-endian IPC header. Length counts
+Protocol 2, version 29, with the 16-byte little-endian IPC header. Length counts
 bytes after the header. Flags and padding are zero. The first eight payload
 bytes carry the connection generation.
 
@@ -44,6 +44,7 @@ bytes carry the connection generation.
 | 46 | Compositor to client | WakeSelected | Empty |
 | 48 | Client to compositor | RequestAction | action u64 (Move 0, Minimize 1) |
 | 49 | Client to compositor | AskPage | Empty |
+| 62 | Client to compositor | SetPointer | shape u64 (Arrow 0, Text 1, Hand 2, Horizontal 3, Vertical 4, Falling 5, Rising 6; protocol 29) |
 | 50 | Compositor to client | Page | 16 bytes: the page of the app that the user chose in the Apps menu, lower-case letters and `-`, zero-padded; all zero for none |
 | 53 | Client to compositor | AskScreen | Empty (protocol 20) |
 | 54 | Compositor to client | Screen | the screen's own width and height as u32, in pixels, not zero; the desktop may be drawn in fewer (protocol 20) |
@@ -279,6 +280,13 @@ that is released, and the app hears that the pointer left. StateRequested
 means that the rules allow it. The compositor may still do nothing, for
 example with a maximized window that is to be moved, or one with an open
 dialog that is to be minimized.
+
+Version 29 adds SetPointer (62): what the pointer looks like over the window's
+content from then on. StateRequested answers it. The shapes are the
+compositor's own: an app cannot send a picture or hide the pointer, and
+what it names is drawn only while the pointer is over the content of its own
+focused window, never over a frame, the dock, a menu or a dialog of Toren
+(ADR-0043).
 
 Version 22 adds bit 1 of RequestSize's flags: the app draws its title bar
 itself (ADR-0070), so its window has none of the compositor's. The app moves

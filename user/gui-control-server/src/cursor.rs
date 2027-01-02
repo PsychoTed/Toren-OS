@@ -5,6 +5,7 @@
 //! A shape is an outline polygon with a smaller core polygon on top, scaled
 //! straight to physical pixels so its edges stay sharp at every scale.
 use crate::rect::Rect;
+use toren_gui_proto::PointerShape;
 
 /// Vertices in sixteenths of a logical pixel from the hot spot.
 type Polygon = [(i32, i32)];
@@ -47,6 +48,72 @@ const RESIZE_EDGE: [(i32, i32); 10] = [
     (-80, 36),
     (-80, 96),
 ];
+// A beam with a serif at both ends, as wide as a pixel, centred like the arrows above.
+const TEXT_EDGE: [(i32, i32); 12] = [
+    (-72, -136),
+    (72, -136),
+    (72, -88),
+    (24, -88),
+    (24, 88),
+    (72, 88),
+    (72, 136),
+    (-72, 136),
+    (-72, 88),
+    (-24, 88),
+    (-24, -88),
+    (-72, -88),
+];
+const TEXT_CORE: [(i32, i32); 12] = [
+    (-56, -120),
+    (56, -120),
+    (56, -104),
+    (8, -104),
+    (8, 104),
+    (56, 104),
+    (56, 120),
+    (-56, 120),
+    (-56, 104),
+    (-8, 104),
+    (-8, -104),
+    (-56, -104),
+];
+// A hand with one finger up; the finger's tip is the pixel that a click hits.
+const HAND_EDGE: [(i32, i32); 16] = [
+    (-16, -24),
+    (32, -24),
+    (52, -4),
+    (52, 88),
+    (150, 104),
+    (176, 130),
+    (176, 200),
+    (152, 264),
+    (152, 312),
+    (-4, 312),
+    (-4, 272),
+    (-84, 176),
+    (-84, 140),
+    (-52, 128),
+    (-36, 136),
+    (-36, -4),
+];
+const HAND_CORE: [(i32, i32); 16] = [
+    (-9, -8),
+    (25, -8),
+    (36, 3),
+    (36, 102),
+    (143, 119),
+    (160, 136),
+    (160, 197),
+    (136, 261),
+    (136, 296),
+    (12, 296),
+    (12, 266),
+    (-68, 171),
+    (-68, 151),
+    (-55, 146),
+    (-20, 164),
+    (-20, 3),
+];
 const RESIZE_CORE: [(i32, i32); 10] = [
     (-151, 0),
     (-98, -54),
@@ -71,6 +138,24 @@ pub enum Shape {
     Falling,
     /// Bottom left and top right.
     Rising,
+    /// A beam, over text.
+    Text,
+    /// A hand, over a link.
+    Hand,
+}
+
+impl From<PointerShape> for Shape {
+    fn from(shape: PointerShape) -> Self {
+        match shape {
+            PointerShape::Arrow => Self::Arrow,
+            PointerShape::Text => Self::Text,
+            PointerShape::Hand => Self::Hand,
+            PointerShape::Horizontal => Self::Horizontal,
+            PointerShape::Vertical => Self::Vertical,
+            PointerShape::Falling => Self::Falling,
+            PointerShape::Rising => Self::Rising,
+        }
+    }
 }
 
 impl Shape {
@@ -89,6 +174,8 @@ impl Shape {
     fn polygons(self) -> (&'static Polygon, &'static Polygon) {
         match self {
             Self::Arrow => (&ARROW_EDGE, &ARROW_CORE),
+            Self::Text => (&TEXT_EDGE, &TEXT_CORE),
+            Self::Hand => (&HAND_EDGE, &HAND_CORE),
             _ => (&RESIZE_EDGE, &RESIZE_CORE),
         }
     }
@@ -99,8 +186,8 @@ impl Shape {
         let half = UNIT / 2;
         let diagonal = |v: i32| v * 181 / 256 + half;
         match self {
-            Self::Arrow => (x, y),
-            Self::Horizontal => (x + half, y + half),
+            Self::Arrow | Self::Hand => (x, y),
+            Self::Horizontal | Self::Text => (x + half, y + half),
             Self::Vertical => (y + half, x + half),
             Self::Falling => (diagonal(x - y), diagonal(x + y)),
             Self::Rising => (diagonal(x + y), diagonal(y - x)),
@@ -112,6 +199,8 @@ impl Shape {
     fn reach(self) -> ((u32, u32), (u32, u32)) {
         match self {
             Self::Arrow => ((1, 3), (13, 19)),
+            Self::Text => ((5, 9), (6, 10)),
+            Self::Hand => ((6, 2), (12, 20)),
             _ => ((11, 11), (12, 12)),
         }
     }
@@ -197,12 +286,14 @@ fn covered(spans: &Spans, x: i32) -> u8 {
 mod tests {
     use super::*;
 
-    const SHAPES: [Shape; 5] = [
+    const SHAPES: [Shape; 7] = [
         Shape::Arrow,
         Shape::Horizontal,
         Shape::Vertical,
         Shape::Falling,
         Shape::Rising,
+        Shape::Text,
+        Shape::Hand,
     ];
     const SCREEN: Rect = Rect(0, 0, 400, 400);
 
@@ -245,8 +336,8 @@ mod tests {
     }
 
     #[test]
-    fn resize_arrows_are_centred_on_the_hot_spot() {
-        for shape in &SHAPES[1..] {
+    fn resize_arrows_and_the_beam_are_centred_on_the_hot_spot() {
+        for shape in &SHAPES[1..6] {
             let all = pixels(*shape, (100, 100), SCREEN, 100);
             assert!(all.contains(&(100, 100, 255, 255)), "{shape:?}");
             for &(x, y, ..) in &all {

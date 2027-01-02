@@ -24,7 +24,7 @@ use toren_bus::portal::Answer;
 use toren_gui_proto::windows::{MAX_ENCODED, Request, Screen};
 use toren_linux::Server;
 use toren_linux::shared::{FromProgram, SentFile, Served};
-use toren_wayland::{Client, Content, Host, Rect, States, Types, Window, Wish};
+use toren_wayland::{Client, Content, Host, PointerShape, Rect, States, Types, Window, Wish};
 
 /// In the notification that the thread waits for: a program did something.
 pub const PROGRAMS: u64 = 1;
@@ -600,6 +600,12 @@ impl Host for Desk {
         // If the window is lost, the next look says so.
         let now = clock_get().unwrap_or(0);
         let _ = window.map(|window| window.ask_for(wish, now));
+    }
+
+    fn set_pointer(&mut self, window: Window, shape: PointerShape) {
+        let window = self.get(window).and_then(|open| open.window.as_mut());
+        // If the window is lost, the next look says so.
+        let _ = window.map(|window| window.set_pointer(shape));
     }
 
     fn copy(&mut self, types: Option<Types>) {

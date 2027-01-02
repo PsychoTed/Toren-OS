@@ -212,6 +212,24 @@ impl BitOr for States {
     }
 }
 
+/// What the mouse looks like over a window. The host draws it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PointerShape {
+    Arrow,
+    /// A beam, over text.
+    Text,
+    /// A hand, over a link.
+    Hand,
+    /// Something that is dragged to the left and right.
+    Horizontal,
+    /// Up and down.
+    Vertical,
+    /// Top left and bottom right.
+    Falling,
+    /// Bottom left and top right.
+    Rising,
+}
+
 /// What a program asks for a window of its own. The host is free to do nothing.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Wish {
@@ -254,6 +272,8 @@ pub trait Host {
     /// to show. Without this it wants one from the host.
     fn draws_own_bar(&mut self, window: Window, own: bool);
     fn wish(&mut self, window: Window, wish: Wish);
+    /// The mouse is over the window, and is to look like this until the next call for the same window.
+    fn set_pointer(&mut self, window: Window, shape: PointerShape);
     /// The program put something in the clipboard, or took it away. All programs, also this one, are to hear it with
     /// [`Client::set_clipboard`], and the one that had something there before with [`Client::lose_clipboard`].
     fn copy(&mut self, types: Option<Types>);

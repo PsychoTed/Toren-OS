@@ -8,6 +8,7 @@ mod moves;
 mod parts;
 mod popups;
 mod seat;
+mod shapes;
 mod viewports;
 
 use crate::positioner::Positioner;
@@ -44,7 +45,7 @@ const DISPLAY: u32 = 1;
 
 /// What the program can bind: the interface, and the newest version of it that is known here. The names of the
 /// globals are the places in this table, from 1.
-const GLOBALS: [(&str, u32, Kind); 14] = [
+const GLOBALS: [(&str, u32, Kind); 15] = [
     ("wl_compositor", 4, Kind::Compositor),
     ("wl_shm", 1, Kind::Shm),
     ("wl_output", 4, Kind::Output(0)),
@@ -64,6 +65,7 @@ const GLOBALS: [(&str, u32, Kind); 14] = [
     // Only with a graphics card.
     ("zwp_linux_dmabuf_v1", 4, Kind::Drawn(0)),
     ("wp_fractional_scale_manager_v1", 1, Kind::Fractions),
+    ("wp_cursor_shape_manager_v1", 1, Kind::Shapes),
 ];
 
 /// `wl_shm.format`: blue in the lowest byte.
@@ -121,6 +123,8 @@ enum Kind {
         in_place: bool,
     },
     Keyboard,
+    Shapes,
+    ShapeDevice,
     DataManager,
     DataSource,
     DataDevice,
@@ -499,7 +503,9 @@ impl<H: Host> Client<H> {
             }
             (Kind::Popup(surface), _) => self.answer_popup(host, object, surface, opcode, args)?,
             (Kind::Seat(version), _) => self.answer_seat(host, object, version, opcode, args)?,
-            (Kind::Pointer(_), _) => self.answer_pointer(object, opcode, args)?,
+            (Kind::Pointer(_), _) => self.answer_pointer(host, object, opcode, args)?,
+            (Kind::Shapes, _) => self.answer_shapes(object, opcode, args)?,
+            (Kind::ShapeDevice, _) => self.answer_shape(host, object, opcode, args)?,
             (Kind::MovesManager, _) => self.answer_moves(object, opcode, args)?,
             (Kind::Holds, _) => self.answer_holds(object, opcode, args)?,
             (Kind::Fractions, _) => self.answer_fractions(object, opcode, args)?,
