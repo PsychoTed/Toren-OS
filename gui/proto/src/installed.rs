@@ -27,7 +27,7 @@
 use libtoren::wire::{DecodeError, HEADER_SIZE, Packet, header};
 
 pub const PROTOCOL: u16 = 14;
-pub const VERSION: u16 = 17;
+pub const VERSION: u16 = 18;
 /// As long as a file's name can be.
 pub const ID: usize = 255;
 /// More than fits in a row of the menu.
@@ -42,8 +42,8 @@ pub const ICON_HEAD: usize = 16;
 pub const ICON_BYTES: usize = ICON_HEAD + EDGE * EDGE * 4;
 /// The longest message in either direction: `START`, or the answer to `APP`.
 pub const MAX_ENCODED: usize = HEADER_SIZE + BEFORE + 1 + 1 + ID + NAME;
-/// The colours and the language.
-const BEFORE: usize = 32;
+/// The colours, the language and the time zone.
+const BEFORE: usize = 34;
 /// The app that runs Windows programs, if it is installed. It is not in the list: they are.
 pub const WINE: &str = "org.winehq.Wine";
 /// Runs the Windows programs that draw with Direct3D (ADR-0072). It needs [`WINE`] beside it, and is not in the list either.
@@ -248,6 +248,7 @@ pub enum Request<'a> {
     Start {
         colours: Colours,
         language: Language,
+        zone: u16,
         /// From now on this Windows program runs in it.
         engine: Option<Engine>,
         layout: &'a str,
@@ -257,6 +258,7 @@ pub enum Request<'a> {
     Open {
         colours: Colours,
         language: Language,
+        zone: u16,
         layout: &'a str,
         name: Name,
     },
@@ -267,6 +269,7 @@ pub enum Request<'a> {
     OpenWith {
         colours: Colours,
         language: Language,
+        zone: u16,
         layout: &'a str,
         id: &'a str,
     },
@@ -316,6 +319,7 @@ pub enum Request<'a> {
     StartFile {
         colours: Colours,
         language: Language,
+        zone: u16,
         layout: &'a str,
     },
 }
@@ -492,6 +496,12 @@ fn decode_language(payload: &[u8]) -> Result<(Language, &[u8]), DecodeError> {
     Ok((language.ok_or(DecodeError::Value)?, rest))
 }
 
+/// The number of the user's time zone (`toren_time::Zone::raw`), and what comes after it. Who reads it looks whether there is such a zone.
+fn decode_zone(payload: &[u8]) -> Result<(u16, &[u8]), DecodeError> {
+    let (zone, rest) = payload.split_first_chunk().ok_or(DecodeError::Length)?;
+    Ok((u16::from_le_bytes(*zone), rest))
+}
+
 fn decode_ending(ending: &[u8]) -> Result<Ending, DecodeError> {
     let ending = core::str::from_utf8(ending).ok().and_then(Ending::new);
     ending.ok_or(DecodeError::Value)
@@ -503,11 +513,13 @@ fn decode_colours(payload: &[u8]) -> Result<(Colours, &[u8]), DecodeError> {
 }
 
 /// What a start has before its texts.
-fn before(colours: Colours, language: Language) -> [u8; BEFORE] {
+fn before(colours: Colours, language: Language, zone: u16) -> [u8; BEFORE] {
     let mut before = [0; BEFORE];
     let (first, last) = before.split_at_mut(colours.len());
     first.copy_from_slice(&colours);
-    last.copy_from_slice(&language.0);
+    let (letters, number) = last.split_at_mut(language.0.len());
+    letters.copy_from_slice(&language.0);
+    number.copy_from_slice(&zone.to_le_bytes());
     before
 }
 
@@ -566,21 +578,28 @@ impl<'a> Request<'a> {
             Request::Start {
                 colours,
                 language,
+                zone,
                 engine,
                 layout,
                 id,
             } => {
                 let mut start = [0; BEFORE + 1];
-                start[..BEFORE].copy_from_slice(&before(colours, language));
+                start[..BEFORE].copy_from_slice(&before(colours, language, zone));
                 start[BEFORE] = engine.map_or(0, |engine| engine as u8);
                 encode_two(START, &start, (layout, id), out)
             }
             Request::OpenWith {
                 colours,
                 language,
+                zone,
                 layout,
                 id,
-            } => encode_two(OPEN_WITH, &before(colours, language), (layout, id), out),
+            } => encode_two(
+                OPEN_WITH,
+                &before(colours, language, zone),
+                (layout, id),
+                out,
+            ),
             Request::Opener { language, ending } => {
                 let ending = ending.as_str().as_bytes();
                 let len = header(out, PROTOCOL, VERSION, OPENER, 0, 2 + ending.len())?;
@@ -593,11 +612,12 @@ impl<'a> Request<'a> {
             Request::Open {
                 colours,
                 language,
+                zone,
                 layout,
                 name,
             } => {
                 let texts = (layout, name.as_str());
-                encode_two(OPEN, &before(colours, language), texts, out)
+                encode_two(OPEN, &before(colours, language, zone), texts, out)
             }
             Request::Icon { id } => encode_text(ICON, id, out),
             Request::Remove { id } => encode_text(REMOVE, id, out),
@@ -637,9 +657,10 @@ impl<'a> Request<'a> {
             Request::StartFile {
                 colours,
                 language,
+                zone,
                 layout,
             } => {
-                let before = before(colours, language);
+                let before = before(colours, language, zone);
                 let len = before.len() + layout.len();
                 let len = header(out, PROTOCOL, VERSION, START_FILE, 0, len)?;
                 let (start, name) = out[HEADER_SIZE..len].split_at_mut(before.len());
@@ -660,7 +681,8 @@ impl<'a> Request<'a> {
             }
             (op @ (START | OPEN_WITH), rest) => {
                 let (colours, rest) = decode_colours(rest)?;
-                let (language, mut rest) = decode_language(rest)?;
+                let (language, rest) = decode_language(rest)?;
+                let (zone, mut rest) = decode_zone(rest)?;
                 let mut engine = None;
                 if op == START {
                     let (number, more) = rest.split_first().ok_or(DecodeError::Length)?;
@@ -673,6 +695,7 @@ impl<'a> Request<'a> {
                     START => Request::Start {
                         colours,
                         language,
+                        zone,
                         engine,
                         layout,
                         id,
@@ -680,6 +703,7 @@ impl<'a> Request<'a> {
                     _ => Request::OpenWith {
                         colours,
                         language,
+                        zone,
                         layout,
                         id,
                     },
@@ -744,23 +768,27 @@ impl<'a> Request<'a> {
             (OPEN, rest) => {
                 let (colours, rest) = decode_colours(rest)?;
                 let (language, rest) = decode_language(rest)?;
+                let (zone, rest) = decode_zone(rest)?;
                 let (layout, name) = decode_two(rest)?;
                 check_layout(layout)?;
                 Ok(Request::Open {
                     colours,
                     language,
+                    zone,
                     layout,
                     name: Name::clean(name).ok_or(DecodeError::Value)?,
                 })
             }
             (START_FILE, rest) => {
                 let (colours, rest) = decode_colours(rest)?;
-                let (language, layout) = decode_language(rest)?;
+                let (language, rest) = decode_language(rest)?;
+                let (zone, layout) = decode_zone(rest)?;
                 let layout = core::str::from_utf8(layout).map_err(|_| DecodeError::Value)?;
                 check_layout(layout)?;
                 Ok(Request::StartFile {
                     colours,
                     language,
+                    zone,
                     layout,
                 })
             }
@@ -1046,10 +1074,12 @@ mod tests {
         let mut bytes = [0; MAX_ENCODED];
         let long = "a".repeat(ID);
         let language = Language::new("sv").unwrap();
+        let zone = 0x1234;
         let colours = core::array::from_fn(|at| at as u8);
         let start = |layout, id| Request::Start {
             colours,
             language,
+            zone,
             engine: Some(Engine::Proton),
             layout,
             id,
@@ -1057,6 +1087,7 @@ mod tests {
         let open = |name| Request::Open {
             colours,
             language,
+            zone,
             layout: "se",
             name: Name::clean(name).unwrap(),
         };
@@ -1072,6 +1103,7 @@ mod tests {
         let with = Request::OpenWith {
             colours,
             language,
+            zone,
             layout: "se",
             id: "windows.npp/a.lnk",
         };
@@ -1102,6 +1134,7 @@ mod tests {
             let request = Request::Start {
                 colours,
                 language,
+                zone,
                 engine,
                 layout: "se",
                 id: KMINES,
@@ -1121,6 +1154,7 @@ mod tests {
             let request = Request::StartFile {
                 colours,
                 language,
+                zone,
                 layout,
             };
             let len = request.encode(&mut bytes).unwrap();
@@ -1129,6 +1163,7 @@ mod tests {
         let wrong = Request::StartFile {
             colours,
             language,
+            zone,
             layout: "s e",
         };
         let len = wrong.encode(&mut bytes).unwrap();
@@ -1145,9 +1180,9 @@ mod tests {
         }
         // The first text is said to be longer than all there is.
         let len = start("se", KMINES).encode(&mut bytes).unwrap();
-        bytes[HEADER_SIZE + 33] = 200;
+        bytes[HEADER_SIZE + 35] = 200;
         assert_eq!(Request::decode(&bytes[..len]), Err(DecodeError::Length));
-        bytes[HEADER_SIZE + 32] = 3;
+        bytes[HEADER_SIZE + 34] = 3;
         assert_eq!(Request::decode(&bytes[..len]), Err(DecodeError::Value));
         bytes[HEADER_SIZE + 30] = b'/';
         assert_eq!(Request::decode(&bytes[..len]), Err(DecodeError::Value));

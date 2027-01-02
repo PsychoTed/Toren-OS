@@ -25,6 +25,7 @@ use toren_gui_proto::installed::{
     encode_on_desktop, encode_outcome, encode_pin, encode_pinned, encode_rights, own_id,
 };
 use toren_gui_proto::windows;
+use toren_settings::Zone;
 
 /// Where the table of the apps that run is. Nothing else in this program uses the window from here on.
 const APPS_AT: u64 = 0x19_0000_0000;
@@ -76,6 +77,7 @@ enum What<'a> {
 #[derive(Clone, Copy)]
 struct Words {
     language: Language,
+    zone: Zone,
     layout: [u8; LAYOUT],
     layout_len: usize,
     colours: Colours,
@@ -83,12 +85,13 @@ struct Words {
 
 impl Words {
     /// The name of the layout is no longer than that: the request was read.
-    fn new(language: Language, layout: &str, colours: Colours) -> Self {
+    fn new(language: Language, zone: u16, layout: &str, colours: Colours) -> Self {
         let mut own = [0; LAYOUT];
         let len = layout.len().min(LAYOUT);
         own[..len].copy_from_slice(&layout.as_bytes()[..len]);
         Self {
             language,
+            zone: Zone::from_raw(zone).unwrap_or(Zone::UTC),
             layout: own,
             layout_len: len,
             colours,
@@ -100,6 +103,7 @@ impl Words {
             windows: Some(windows),
             layout: core::str::from_utf8(&self.layout[..self.layout_len]).unwrap_or_default(),
             language: self.language.as_str(),
+            zone: self.zone,
             colours: self.colours,
             font,
             x11: false,
@@ -412,11 +416,12 @@ impl Shell {
                 Ok(Request::Start {
                     colours,
                     language,
+                    zone,
                     engine,
                     layout,
                     id,
                 }) => {
-                    let words = Words::new(language, layout, colours);
+                    let words = Words::new(language, zone, layout, colours);
                     let what = What::App(id, engine);
                     let (outcome, id) = self.start_for_desktop(apps, what, words, windows);
                     encode_outcome(outcome, id.as_str(), &mut out)
@@ -424,10 +429,11 @@ impl Shell {
                 Ok(Request::Open {
                     colours,
                     language,
+                    zone,
                     layout,
                     name,
                 }) => {
-                    let words = Words::new(language, layout, colours);
+                    let words = Words::new(language, zone, layout, colours);
                     let what = file.map_or(What::App("", None), |file| What::Open(file, name));
                     let (outcome, id) = self.start_for_desktop(apps, what, words, windows);
                     encode_outcome(outcome, id.as_str(), &mut out)
@@ -435,10 +441,11 @@ impl Shell {
                 Ok(Request::OpenWith {
                     colours,
                     language,
+                    zone,
                     layout,
                     id,
                 }) => {
-                    let words = Words::new(language, layout, colours);
+                    let words = Words::new(language, zone, layout, colours);
                     let what = file.map_or(What::App("", None), |file| What::With(id, file));
                     let (outcome, id) = self.start_for_desktop(apps, what, words, windows);
                     encode_outcome(outcome, id.as_str(), &mut out)
@@ -468,9 +475,10 @@ impl Shell {
                 Ok(Request::StartFile {
                     colours,
                     language,
+                    zone,
                     layout,
                 }) => {
-                    let words = Words::new(language, layout, colours);
+                    let words = Words::new(language, zone, layout, colours);
                     let what = file.map_or(What::App("", None), What::File);
                     let (outcome, id) = self.start_for_desktop(apps, what, words, windows);
                     encode_outcome(outcome, id.as_str(), &mut out)
@@ -1012,6 +1020,7 @@ impl Shell {
                 windows: None,
                 layout: "",
                 language: self.lang.code(),
+                zone: Zone::UTC,
                 colours: [0; _],
                 font: None,
                 x11: false,

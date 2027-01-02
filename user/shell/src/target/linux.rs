@@ -38,7 +38,7 @@ use toren_gui_proto::installed::Colours;
 use toren_gui_proto::installed::rights as installed;
 use toren_gui_proto::windows::{MAX_ENCODED, Request};
 use toren_net::{change, has_tried_home, limit, protocol as np};
-use toren_settings::Palette;
+use toren_settings::{Palette, Zone};
 
 #[path = "../../../tfs-protocol.rs"]
 #[allow(dead_code)] // Only reading is needed.
@@ -69,8 +69,8 @@ const DESKTOP_TIME: u64 = 1_000_000_000;
 const FULL_TIME: u64 = 50_000_000;
 /// How often programs get to know how much memory is left.
 pub(super) const MEMORY_TIME: u64 = 1_000_000_000;
-/// The longest arguments for the runtime, as long as a line can be, five numbers and the colours.
-const ARGUMENTS: usize = LINE_MAX + 144;
+/// The longest arguments for the runtime, as long as a line can be, five numbers, the time zone and the colours.
+const ARGUMENTS: usize = LINE_MAX + 176;
 
 pub(super) enum Failed {
     Toren(Error),
@@ -180,6 +180,8 @@ pub(super) struct Desktop<'a> {
     pub layout: &'a str,
     /// The user's language.
     pub language: &'a str,
+    /// The user's time zone.
+    pub zone: Zone,
     /// Of the user's theme, for programs that take them.
     pub colours: Colours,
     /// The system's font, to read.
@@ -1007,9 +1009,11 @@ impl Shell {
         let servers =
             has(windows.is_some(), places::HAS_WINDOWS) | has(sound.is_some(), places::HAS_SOUND);
         let language = desktop.map_or(self.lang.code(), |desktop| desktop.language);
+        let zone = desktop.map_or_else(|| self.zone(), |desktop| desktop.zone);
+        let zone = zone.name();
         write!(
             line,
-            "{base:x} {at:x} {len:x} {places} {servers:x} {language} "
+            "{base:x} {at:x} {len:x} {places} {servers:x} {language} {zone} "
         )
         .map_err(|_| Error::InvalidArgument)?;
         match desktop {

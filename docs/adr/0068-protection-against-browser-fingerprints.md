@@ -168,7 +168,7 @@ it is a timing claim, not a privacy one.
    - **Screen, scale, colour depth:** a common size and scale reported to pages, independent of the
      real panel (the real size is still used to lay the window out).
    - **Time zone, language:** a common default (UTC, `en-US`) until the user chooses; a user's real
-     choice is a mark, so changing it should warn.
+     choice is a mark, so changing it should warn. (Since 2027-01-02 apps get the zone that the user has chosen, as the language before. Settings do not warn yet.)
    - **Graphics card:** keep the software-renderer string (already uniform); do not invent a GPU name,
      which would have to match driver behaviour it cannot.
 

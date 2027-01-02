@@ -60,5 +60,6 @@ is in the public domain, and is what Linux, macOS, Android and most programming 
   even when the network has set the clock. `time` in the shell can, and is right then.
 - File times written before the network has set the clock, on a PC whose RTC has local time, are wrong by the zone. That was
   so before.
-- Not covered yet: Linux programs (they need the variable `TZ` or `/etc/localtime`, from the same setting), times on foreign
+- Linux programs have it since 2027-01-02 as `/etc/localtime` and `/etc/timezone`, from the same setting, when they start ([COMPATIBILITY.md](../COMPATIBILITY.md)).
+- Not covered yet: times on foreign
   file systems, the choice of a zone in the installer, and 12-hour clocks.
