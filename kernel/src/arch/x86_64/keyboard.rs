@@ -17,6 +17,9 @@ static IRQ_MODE: AtomicBool = AtomicBool::new(false);
 static KEYBOARD_OBEYS: AtomicBool = AtomicBool::new(false);
 #[cfg(feature = "selftest")]
 static STARTED_RIGHT: AtomicBool = AtomicBool::new(false);
+/// What `started_right` saw: the settings, and the answer about the codes; `u32::MAX` without one.
+#[cfg(feature = "selftest")]
+static SEEN: [AtomicU32; 2] = [const { AtomicU32::new(u32::MAX) }; 2];
 
 /// From the keyboard and mouse interrupts (IRQ 1 and 12): put the byte in
 /// the keyboard's or the mouse's queue, nothing more.
@@ -408,6 +411,9 @@ fn started_right() -> bool {
     // SAFETY: the i8042 ports; the status said that there is a byte.
     let set = set.then(|| unsafe { inb(0x60) });
     crate::println!("ps2_start: settings {cfg:02x?}, codes {set:02x?}");
+    for (seen, value) in SEEN.iter().zip([cfg.ok(), set]) {
+        seen.store(value.map_or(u32::MAX, u32::from), Ordering::Relaxed);
+    }
     cfg.is_ok_and(|cfg| {
         cfg & (config::KEY_IRQ | config::KEY_OFF | config::TRANSLATE) == config::KEY_IRQ | config::TRANSLATE
     // A computer without such a keyboard can only be asked for the settings. QEMU has one.
@@ -417,7 +423,14 @@ fn started_right() -> bool {
 /// Self-test `ps2_start`: the keyboard starts from a known state, whatever it was left in. True without an i8042.
 #[cfg(feature = "selftest")]
 pub fn test_start() -> bool {
-    DISABLED.load(Ordering::Relaxed) || STARTED_RIGHT.load(Ordering::Relaxed)
+    let ok = DISABLED.load(Ordering::Relaxed) || STARTED_RIGHT.load(Ordering::Relaxed);
+    if !ok {
+        // The log of the hardware test does not reach back to the start of the computer.
+        let [cfg, set] = SEEN.each_ref().map(|seen| seen.load(Ordering::Relaxed));
+        let obeys = KEYBOARD_OBEYS.load(Ordering::Relaxed);
+        crate::test::line(format_args!("ps2_start settings={cfg:#x} codes={set:#x} keyboard_obeys={obeys}"));
+    }
+    ok
 }
 
 /// Läser en scancode om en finns (och den kommer från tangentbordet, inte musen).

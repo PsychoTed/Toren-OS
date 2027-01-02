@@ -5958,7 +5958,10 @@ fn test_parts_of_graphics(rtx: &Function, known: bool) -> bool {
         && !in_use(&taken(&card), &card)
         && stands(&taken(&port)) == known
         && !stands(&port)
-        && !stands(&taken(&elsewhere))
+        // With an IOMMU, what nobody knows to be apart counts as reached: these cards are not in the computer.
+        && stands(&taken(&elsewhere)) == (known
+            && !super::iommu::shielded(card.address()).is_err_and(NotLent::reaches_all)
+            && super::iommu::together(card.address(), elsewhere.address()))
 }
 
 /// Which graphics cards a guest can have, which of their registers it never maps, and what it writes to their real configuration.
@@ -6149,41 +6152,55 @@ pub fn test_scan() -> bool {
             }
         })
     }, |_, _, _, _| refused += 1);
-    super::pci_xhci::test()
-        && super::pci_ahci::test()
-        && super::pci_nvme::test()
-        && super::pci_sdhci::test()
-        && super::pci_gem::test()
-        && super::pci_lpss::test()
-        && test_xhci_register_bounds()
-        && test_subpage_bar()
-        && test_reserved_ranges()
-        && test_bar_probe()
-        && test_bridge_windows()
-        && test_boot_bridge_inventory()
-        && test_truncated_64_bit_bar()
-        && test_fixed_decode_bits()
-        && test_probe_restore_failure()
-        && test_pcie_drain()
-        && test_usb_port_return_deadline()
-        && test_no_snoop()
-        && test_activation_failures()
-        && test_reset_without_pcie_status()
-        && test_broadcom_writes()
-        && test_second_graphics()
-        && test_msi_preconditions()
-        && super::pci_irq::test_interrupt_budget()
-        && test_alias_deadlines()
-        && test_msix_ranges()
-        && result == Ok(Bridges { seen: 6, unset: 1, refused: 4 })
+    // A log from a real computer is to say which one failed.
+    let parts: [(&str, fn() -> bool); 27] = [
+        ("pci_xhci", super::pci_xhci::test),
+        ("pci_ahci", super::pci_ahci::test),
+        ("pci_nvme", super::pci_nvme::test),
+        ("pci_sdhci", super::pci_sdhci::test),
+        ("pci_gem", super::pci_gem::test),
+        ("pci_lpss", super::pci_lpss::test),
+        ("xhci_register_bounds", test_xhci_register_bounds),
+        ("subpage_bar", test_subpage_bar),
+        ("reserved_ranges", test_reserved_ranges),
+        ("bar_probe", test_bar_probe),
+        ("bridge_windows", test_bridge_windows),
+        ("boot_bridge_inventory", test_boot_bridge_inventory),
+        ("truncated_64_bit_bar", test_truncated_64_bit_bar),
+        ("fixed_decode_bits", test_fixed_decode_bits),
+        ("probe_restore_failure", test_probe_restore_failure),
+        ("pcie_drain", test_pcie_drain),
+        ("usb_port_return_deadline", test_usb_port_return_deadline),
+        ("no_snoop", test_no_snoop),
+        ("activation_failures", test_activation_failures),
+        ("reset_without_pcie_status", test_reset_without_pcie_status),
+        ("broadcom_writes", test_broadcom_writes),
+        ("second_graphics", test_second_graphics),
+        ("msi_preconditions", test_msi_preconditions),
+        ("pci_irq_interrupt_budget", super::pci_irq::test_interrupt_budget),
+        ("alias_deadlines", test_alias_deadlines),
+        ("msix_ranges", test_msix_ranges),
+        ("scan_limit", test_scan_limit),
+    ];
+    let mut ok = true;
+    for (name, part) in parts {
+        if !part() {
+            crate::test::line(format_args!("pci {name} FAILED"));
+            ok = false;
+        }
+    }
+    let scan = result == Ok(Bridges { seen: 6, unset: 1, refused: 4 })
         && refused == 4
         && visited == (1 << 2 | 1 << 3)
         && found.len() == 8
-        && test_scan_limit()
         && !found.iter().any(|f| f.product == 0x2222)
         && found
             .iter()
-            .any(|f| f.bus == 3 && f.device == 3 && f.function == 1)
+            .any(|f| f.bus == 3 && f.device == 3 && f.function == 1);
+    if !scan {
+        crate::test::line(format_args!("pci scan FAILED"));
+    }
+    ok && scan
 }
 
 /// More functions than there is room for: 256 on each of five buses.
