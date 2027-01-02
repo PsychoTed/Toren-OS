@@ -26,6 +26,7 @@ jobs:
     outputs:
       build: ${{ steps.look.outputs.build }}
       what: ${{ steps.look.outputs.what }}
+      sum: ${{ steps.look.outputs.sum }}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -50,6 +51,7 @@ jobs:
           cat what.txt
           { echo "what<<END"; cat what.txt; echo "END"; } >> "$GITHUB_OUTPUT"
           git diff --binary -- tools/driver-vm > change.patch
+          echo "sum=$(sha256sum < change.patch | cut -d ' ' -f 1)" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@v6
         if: steps.look.outputs.what != ''
         with:
@@ -132,11 +134,14 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           WHAT: ${{ needs.look.outputs.what }}
           BUILT: ${{ needs.look.outputs.build }}
+          LOOKED: ${{ needs.look.outputs.sum }}
         run: |
           set -euo pipefail
           branch=automatic/driver-update
           mv change "$RUNNER_TEMP/change"
           change() { tools/driver-vm/apply-change.sh "$RUNNER_TEMP/change/$1/change.patch" "${@:2}"; }
+          # A job can put its own file in the place of another job's, but it cannot change what that job said.
+          echo "$LOOKED  $RUNNER_TEMP/change/looked/change.patch" | sha256sum --check
           # What main runs after the merge comes from the job `look`, which runs nothing that it downloads. What was built brings only data.
           if [ "$BUILT" = true ]; then
             change looked tools/driver-vm/fetch-source.sh tools/driver-vm/fetch-firmware.sh tools/driver-vm/fetch-graphics-firmware.sh
