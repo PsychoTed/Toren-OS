@@ -1118,6 +1118,10 @@ The QEMU case `memory-full` runs `elftest hoard`, which takes all the memory tha
 (`tests/memory_full.py`). Meanwhile the menu and the secure attention view must open and close, and the terminal must take a
 command. Another terminal cannot start then, and a notice must say so. When the program has ended, another terminal window must open.
 
+The QEMU case `log-issues` starts the entry "Log issues" of the ISO of `make iso` from a USB stick (`tests/log_issues.py`): a log after
+the start and one at `shutdown` must be in `TOREN-LOGS`, with no other byte of the stick changed, and without that partition it must
+say so.
+
 The QEMU case `usb-log-save` types `log save` on a USB keyboard, the only keyboard there is (`tests/log_save.py`): with no
 stick, with the right one beside another, with two partitions named `TOREN-LOGS` on two sticks and on one, and with a slow
 stick that is pulled out during the write. After each the keyboard must work again. A SATA and an NVMe disk are there the

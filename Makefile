@@ -349,9 +349,9 @@ define pack_iso
 	$(if $(SECURE_BOOT_KEY),python3 -I tools/secure_boot.py iso $(1) "$(SECURE_BOOT_KEY)" "$(SECURE_BOOT_CERT)")
 	xorriso -as mkisofs -R -r -J \
 	   -b boot/limine/limine-bios-cd.bin -no-emul-boot -boot-load-size 4 -boot-info-table \
-	   -hfsplus -apm-block-size 2048 \
 	   --efi-boot boot/limine/limine-uefi-cd.bin -efi-boot-part --efi-boot-image \
 	   --protective-msdos-label $(1) -o $(2) 2>/dev/null
+	tools/iso-logs.sh $(2)
 endef
 
 # What the programs on an ISO are built from: their licenses are on it as licenses/toren.txt.

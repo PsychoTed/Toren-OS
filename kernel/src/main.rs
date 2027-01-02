@@ -117,6 +117,7 @@ extern "C" fn kmain2() -> ! {
     let has = |flag| boot_option(cmdline, flag).is_some();
     let trace = has("boottrace");
     syslog::start_hardware(has("hwlog"));
+    user_shell::LOG_START.store(has("log-start"), core::sync::atomic::Ordering::Relaxed);
     let single_cpu = has("nosmp");
     let skip_ps2 = has("nops2");
     let skip_pci = has("pci=off");

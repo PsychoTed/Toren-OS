@@ -191,9 +191,11 @@ class Machine:
         self.key("ret")
         if entry == folder:
             return
-        self.wait(re.escape(entry).encode(), 10)
+        self.wait(re.escape(iso_entries[folder][0]).encode(), 10)
         for _ in range(iso_entries[folder].index(entry) + 1):
             self.key("down")
+        # Only now: on a small screen the folder is longer than what is shown, and every key draws the menu again.
+        self.wait(re.escape(entry).encode(), 10)
         self.key("ret")
 
     def unlock(self):

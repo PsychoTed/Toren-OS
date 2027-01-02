@@ -24,8 +24,8 @@ only from a real run.
    open **More** with Enter and try **Toren OS (boot trace)**, the other boot trace entries
    (PCI off, BSP only, PS/2 off) and **Toren OS (USB off)**. For the
    shell without a desktop, use **Toren OS (text)**. If a keyboard, disk or touchpad does
-   not work, boot **Toren OS (hardware log)**, also under **More**, and photograph the lines
-   that begin with `hw`. Note which entries you tried.
+   not work, boot **Log issues**: it writes the whole start to the stick by itself, and the file can be read on another
+   computer. If it cannot, photograph the lines that begin with `hw`. Note which entries you tried.
 2. If you reach the shell, run `hwinfo` and take one photo of the
    screen. It shows the Toren version and commit, CPU (brand, family,
    model), RAM, firmware type, security tier, ACPI, the IOMMUs and what their
