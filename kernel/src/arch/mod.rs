@@ -34,6 +34,8 @@ mod keymap;
 pub(crate) mod pci;
 mod pci_ahci;
 pub(crate) mod pci_dma;
+#[cfg(target_arch = "x86_64")]
+mod pci_ehci;
 mod pci_gem;
 mod pci_irq;
 mod pci_lpss;

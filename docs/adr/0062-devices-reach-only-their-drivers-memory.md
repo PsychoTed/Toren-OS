@@ -48,6 +48,9 @@ Two exceptions, both decided by the kernel and both written in the log:
   is assigned to our driver, the kernel has already taken it over from the firmware, and the ranges are removed. Linux treats USB the same way [2].
   Other devices keep their ranges next to the driver's buffers: that shows the driver some firmware memory, never the kernel's
   or a program's, and the disk goes on working.
+  A USB controller (xHCI, EHCI) *without* such a range is taken from the firmware and stopped before the IOMMU is turned on. The
+  firmware may run it with code that no kernel sees (SMM), which then can wait for an answer that never comes: an HP laptop stood still
+  for 5.5 seconds (DOS-382). With `iommu=off`, or without an IOMMU, the firmware keeps an EHCI controller, and a keyboard behind it goes on working.
 - **Integrated Intel graphics.** The picture on the screen is read from memory by the graphics unit, which often has an IOMMU
   unit of its own. That unit is left off at first. A mistake there is a black screen, and Linux has a switch for just
   this unit (`igfx_off`) [3]. No program is given that device, and its registers cannot be mapped, so no driver can
