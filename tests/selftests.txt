@@ -74,6 +74,7 @@ paging_smp
 pci_mcfg
 personality
 pinned_fairness
+power_at_rest
 power_cap
 process_spawn
 process_spawn_changing

@@ -43,7 +43,7 @@ enum Way {
 
 /// Intel's Core and Xeon processors that take a ratio in `PERF_CTL`: Sandy Bridge to Comet Lake. Older ones and the Atoms have a voltage
 /// in the same register. Newer ones have HWP.
-fn takes_ratio(family: u32, model: u32) -> bool {
+pub(super) fn takes_ratio(family: u32, model: u32) -> bool {
     family == 6
         && matches!(
             model,
