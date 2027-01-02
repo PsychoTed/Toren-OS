@@ -37,17 +37,20 @@ mod disk_protocol;
 #[path = "../../disk-serve.rs"]
 mod serve;
 
+#[cfg(any(test, target_os = "none"))]
+#[path = "../../pace.rs"]
+mod pace;
+
 #[cfg(target_os = "none")]
 mod target {
     use crate::layout::{self as l, Attached, DATA, DATA_BYTES, DMA_PAGES, Identity, PAGE};
+    use crate::pace::Pace;
     use crate::serve::Disk as _;
     use core::fmt::{self, Write};
     use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
     use libtoren::dma::fence;
     use libtoren::startup::Startup;
-    use libtoren::{
-        Deadline, Endpoint, Handle, Notification, clock_get, debug_write, hwlog, yield_now,
-    };
+    use libtoren::{Deadline, Endpoint, Handle, Notification, clock_get, debug_write, hwlog};
 
     libtoren::entry!(run);
 
@@ -135,6 +138,7 @@ mod target {
     /// Wait until `done` holds, yielding between checks.
     fn wait_for(timeout_ns: u64, mut done: impl FnMut() -> bool) -> Result<bool, &'static str> {
         let deadline = now()? + timeout_ns;
+        let mut pace = Pace::new();
         loop {
             if done() {
                 return Ok(true);
@@ -142,7 +146,7 @@ mod target {
             if now()? >= deadline {
                 return Ok(false);
             }
-            let _ = yield_now();
+            pace.pause();
         }
     }
 
@@ -319,6 +323,7 @@ mod target {
                     REQUEST_TIMEOUT_NS
                 };
             let mut interrupted = false;
+            let mut pace = Pace::new();
             while self.reg(l::P_CI) & 1 != 0 {
                 if self.reg(l::P_IS) & l::IS_ERRORS != 0 {
                     break;
@@ -337,7 +342,7 @@ mod target {
                         if now()? >= deadline {
                             return Err("command timed out");
                         }
-                        let _ = yield_now();
+                        pace.pause();
                     }
                 }
             }

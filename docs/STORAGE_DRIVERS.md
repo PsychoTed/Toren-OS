@@ -333,14 +333,26 @@ controller on PCI (class `08:05`; many laptops have readers of another kind, on 
   through anything else. Identifies the card (SD version 1 and 2, up to 2 TB), four data lines and high speed (50 MHz) where
   both sides have them, 64 KiB per command through a bounce buffer with ADMA2. A read or write whose data
   arrived damaged is tried three times. Every write waits until the card says it is stored, so `FLUSH` has nothing left
-  to do. Completion is the controller's interrupt, or polling without one (QEMU's controller has only the old line
-  interrupts).
+  to do. Completion is the controller's interrupt, or looking at it without one (QEMU's controller has only the old line
+  interrupts; see [Without an interrupt](#without-an-interrupt)).
 * **Not done:** the faster modes with 1.8 V signals (they need tuning and a voltage switch outside the controller), eMMC,
   noticing that a card is taken out while Toren runs (the next request fails, and the driver stops).
 * **On the Raspberry Pi 5** the slot is not on PCI. The kernel gives it a PCI function as it does RP1's USB controllers
   ([AARCH64.md](AARCH64.md)).
 * **Tests:** `sdhci-driver` (a small card on x86-64, a large one on aarch64) and, on aarch64, `tfs-disk-sd`: two boots
   with a card laid out as `tools/pi5-image.sh` does it; the second must find the first one's file.
+
+## Without an interrupt
+
+Some controllers have neither MSI nor MSI-X: the SATA controller of an HP 17-ak0xx (AMD FCH `1022:7904`) and many SD
+hosts. Toren does not route the old line interrupts (INTx) to drivers, so the driver looks at the controller until the
+command is done. `user/pace.rs`, shared by the AHCI, NVMe and SD drivers, sleeps between the looks: not at all during the
+first 50 µs, and then an eighth of the time that has passed, at most 2 ms. A wait gets at most an eighth longer, for a fast
+disk and for a slow one, and the processor is free meanwhile. Waits that never have an interrupt (a link that comes up,
+a card that stores what it got) go the same way.
+
+Measured in QEMU with a SATA disk held to 100 requests a second and its interrupt left out, 100 reads: 2,079 looks
+instead of 237,694, in the same time (937 and 939 ms). On a disk without a limit: 289 looks instead of 709, and not slower.
 
 ## USB disks
 
