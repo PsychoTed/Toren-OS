@@ -103,9 +103,9 @@ the GPIO header sit in the RP1 chip behind PCIe.
 - **What it took to get to the prompt (2026-12-23),** with a photo of the screen as the only trace:
   - The firmware gives 16-bit color whatever U-Boot asks for, unless `config.txt` says `framebuffer_depth=32`. U-Boot
     has no text in 16-bit color by default, and Toren's console needs 24 or 32.
-  - Limine 11.4.1 turns on the E2H mode of EL2 with the MMU on. That changes how the page table registers are read, and
-    the Pi stops there. So does `virt` with 8 GB. `tools/limine-el2-mmu-off.patch` turns the MMU off around it. Limine
-    12.12.0 has the same fault. Until it is fixed there, the card needs a Limine built with the patch.
+  - Limine 11.4.1 and 12.12.0 turn on the E2H mode of EL2 with the MMU on. That changes how the page table registers are
+    read, and the Pi stops there. So does `virt` with 8 GB. Limine 12.13.0, which Toren has now, turns the MMU off first.
+    With it `virt` starts with 8 GB too. The Pi itself got there with a patched 11.4.1, and has not been tried with 12.13.0.
   - U-Boot maps the framebuffer cached and Limine keeps that, so what the kernel drew before its own page tables stayed
     in the cache. `arch::show_pixels` writes it out.
 - **USB** (`arch/aarch64/rp1.rs`). With `pciex4_reset=0` the firmware leaves the PCIe link to RP1 up, so the kernel only

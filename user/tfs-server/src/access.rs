@@ -25,8 +25,8 @@
 #[cfg(test)]
 use crate::protocol::RENAME;
 use crate::protocol::{
-    CLEAR, DISKS, ERR_DENIED, LIST, MKDIR, OPEN_HOME, READ, REMOVE, TREE, TREE_OF_HOME,
-    TREE_TO_READ, WRITE,
+    CLEAR, DISKS, ERR_DENIED, LIST, MKDIR, OPEN_HOME, READ, REMOVE, TREE, TREE_FOR_APP,
+    TREE_OF_HOME, TREE_TO_READ, WRITE,
 };
 
 /// The settings directories. Only `settings-server` reads or writes in them, and only there.
@@ -54,6 +54,8 @@ pub const KEYS_ROOT: &[u8] = b"/config/keys";
 pub const SECRETS_KEY: &[u8] = b"/config/keys/secrets";
 /// The lowest security version for updates (`lowest.rs`).
 pub const LOWEST_SECURITY: &[u8] = b"/config/keys/lowest-security";
+/// What the program that looks for updates remembers (`lowest.rs`).
+pub const UPDATE_NOTES: &[u8] = b"/config/keys/update-notes";
 
 /// Every protected directory, for checks that only ask "protected or not" (`OPEN`, `CREATE`
 /// and `GRANT` below a folder never reach any of them).
@@ -135,10 +137,14 @@ pub enum Access {
     Packages,
     /// `tfs-apps` with [`UPDATES_BADGE`]: `updater`, which gets one number (`lowest.rs`) and no file.
     Updates,
+    /// `tfs-apps` with [`NOTES_BADGE`]: the program that looks for updates, which keeps its notes (`lowest.rs`) and has no file.
+    Notes,
 }
 
 /// The kernel gives it to `updater` alone (`kernel/src/fs.rs`).
 pub const UPDATES_BADGE: u64 = 2;
+/// The kernel gives it to `update-check` alone, when that runs with the desktop (`kernel/src/fs.rs`).
+pub const NOTES_BADGE: u64 = 4;
 /// The kernel gives it to the package service alone (`kernel/src/fs.rs`).
 pub const PACKAGES_BADGE: u64 = 1;
 
@@ -148,6 +154,7 @@ impl Access {
         match (self, badge) {
             (Access::Apps, PACKAGES_BADGE) => Access::Packages,
             (Access::Apps, UPDATES_BADGE) => Access::Updates,
+            (Access::Apps, NOTES_BADGE) => Access::Notes,
             _ => self,
         }
     }
@@ -324,6 +331,19 @@ fn check_apps(op: u32, path: &[u8]) -> Option<bool> {
     })
 }
 
+/// The payload of [`TREE_FOR_APP`]: the app's own folder, the operation that it is like otherwise, and the path.
+pub fn for_app(payload: &[u8]) -> Option<(&[u8], u32, &[u8])> {
+    let (len, rest) = payload.split_first()?;
+    let (app, rest) = rest.split_at_checked(usize::from(*len))?;
+    let (to_read, path) = rest.split_first()?;
+    let op = match to_read {
+        0 => TREE,
+        1 => TREE_TO_READ,
+        _ => return None,
+    };
+    Some((app, op, path))
+}
+
 /// Whether `path` is [`INSTALLED_ROOT`] itself.
 fn is_installed_root(path: &[u8]) -> bool {
     match (parts(path), parts(INSTALLED_ROOT)) {
@@ -332,17 +352,25 @@ fn is_installed_root(path: &[u8]) -> bool {
     }
 }
 
-/// May `TREE` or `TREE_TO_READ` (`op`) of `path` come through an endpoint with `access`? Whether the
+/// May `TREE`, `TREE_TO_READ` or `TREE_FOR_APP` (`op`) of `path` come through an endpoint with `access`? Whether the
 /// folder can be a tree at all is for [`check_tree`].
 pub fn check_open_tree(access: Access, op: u32, path: &[u8]) -> Result<(), u32> {
     let is_starter = matches!(access, Access::General | Access::Apps);
+    if op == TREE_FOR_APP {
+        // Nobody else knows which app it is for.
+        let (app, op, path) = for_app(path).filter(|_| is_starter).ok_or(ERR_DENIED)?;
+        check_open_tree(access, TREE, app)?;
+        return check_open_tree(access, op, path);
+    }
     let allowed = match access {
         // They have no path: it is always the home, without what is not for apps.
         _ if matches!(op, TREE_OF_HOME | OPEN_HOME) => is_starter,
         Access::General => true,
         Access::Apps => check_apps(op, path).unwrap_or(false),
         Access::Packages => op == TREE && is_installed_root(path),
-        Access::Settings | Access::Powerbox | Access::Secrets | Access::Updates => false,
+        Access::Settings | Access::Powerbox | Access::Secrets | Access::Updates | Access::Notes => {
+            false
+        }
     };
     if allowed { Ok(()) } else { Err(ERR_DENIED) }
 }
@@ -357,7 +385,7 @@ pub fn check(access: Access, op: u32, paths: &[&[u8]]) -> Result<(), u32> {
             _ => Err(ERR_DENIED),
         };
     }
-    if access == Access::Updates {
+    if matches!(access, Access::Updates | Access::Notes) {
         return Err(ERR_DENIED);
     }
     if access == Access::Packages {
@@ -393,7 +421,10 @@ pub fn check(access: Access, op: u32, paths: &[&[u8]]) -> Result<(), u32> {
             (Access::Secrets, Place::Secret) => true,
             (Access::Secrets, Place::Above) => op == MKDIR,
             (_, Place::Secret)
-            | (Access::Secrets | Access::Apps | Access::Packages | Access::Updates, _) => false,
+            | (
+                Access::Secrets | Access::Apps | Access::Packages | Access::Updates | Access::Notes,
+                _,
+            ) => false,
         };
     }
     // The disk list is not these services' business.
@@ -613,7 +644,7 @@ mod tests {
         const APP: &[u8] = b"/apps/linux/org.kde.kmines/1/metadata";
         const RUNTIME: &[u8] = b"/apps/runtimes/org.kde.Platform/6.10/1/files";
         const DATA: &[u8] = b"/user/apps/linux/org.kde.kmines/data";
-        let tree = |op, path| check_open_tree(Access::Apps, op, path).is_ok();
+        let tree = |op, path: &[u8]| check_open_tree(Access::Apps, op, path).is_ok();
         for path in [&b"/apps"[..], APP, RUNTIME] {
             for op in [LIST, READ] {
                 assert!(ok(Access::Apps, op, &[path]), "op {op} {path:?}");
@@ -638,6 +669,25 @@ mod tests {
             assert_eq!(ok(Access::Apps, op, &[path]), may, "op {op} {path:?}");
         }
         assert!(!tree(TREE, b"/apps/draw"));
+        // For an app it gets the same folders, and only who starts apps can say for which.
+        let named = |to_read, path| [&[DATA.len() as u8][..], DATA, &[to_read], path].concat();
+        assert!(!tree(TREE_FOR_APP, &[&b"\x05/apps\x01"[..], APP].concat()));
+        for (to_read, path, may) in [
+            (1, APP, true),
+            (0, APP, false),
+            (0, DATA, true),
+            (2, APP, false),
+        ] {
+            assert_eq!(tree(TREE_FOR_APP, &named(to_read, path)), may, "{path:?}");
+        }
+        for access in [
+            Access::Packages,
+            Access::Settings,
+            Access::Powerbox,
+            Access::Secrets,
+        ] {
+            assert!(check_open_tree(access, TREE_FOR_APP, &named(0, b"/apps")).is_err());
+        }
         // The apps' own folders: made and handed on, and not looked into.
         for path in [&b"/user"[..], b"/user/apps", b"/user/apps/linux", DATA] {
             assert!(ok(Access::Apps, MKDIR, &[path]), "{path:?}");

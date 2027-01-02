@@ -183,10 +183,19 @@ class Machine:
         raise SystemExit(f"FAIL {self.name}: the boot menu takes no keys")
 
     def choose(self, iso_entries, entry):
-        """Press down to `entry` in the boot menu, and Enter."""
-        self.stop_countdown(entry)
-        for _ in range(iso_entries.index(entry)):
+        """Press down to `entry` in the boot menu, and Enter. First to its folder, and Enter to open that, if it is in one."""
+        folder = next(name for name, inside in iso_entries.items() if entry in (name, *inside))
+        self.stop_countdown(folder)
+        for _ in range(list(iso_entries).index(folder)):
             self.key("down")
+        self.key("ret")
+        if entry == folder:
+            return
+        self.wait(re.escape(iso_entries[folder][0]).encode(), 10)
+        for _ in range(iso_entries[folder].index(entry) + 1):
+            self.key("down")
+        # Only now: on a small screen the folder is longer than what is shown, and every key draws the menu again.
+        self.wait(re.escape(entry).encode(), 10)
         self.key("ret")
 
     def unlock(self):
@@ -216,6 +225,17 @@ def menu(iso, out):
     subprocess.run(["xorriso", "-osirrox", "on", "-indev", iso, "-extract", "/boot/limine/limine.conf", conf],
                    check=True, capture_output=True)
     return conf.read_text()
+
+
+def entries(config):
+    """What the boot menu `config` shows: each name, and for a folder the names in it."""
+    menu = {}
+    for slashes, name in re.findall(r"^(//?)([^/].*)$", config, re.M):
+        if slashes == "/":
+            inside = menu[name] = []
+        else:
+            inside.append(name)
+    return menu
 
 
 def text_first(disk):
@@ -361,7 +381,7 @@ def main():
     with open(disk, "wb") as file:
         file.truncate((6 if has_apps else 2) << 30)
 
-    names = [line[1:].strip() for line in config.splitlines() if line.startswith("/")]
+    names = entries(config)
     if on_stick:
         # The disk starts with the ISO, as a stick that it was written to.
         with open(iso, "rb") as source, open(disk, "r+b") as file:
@@ -395,7 +415,12 @@ def main():
         installer = usb(stick, disk) + inside.options()
     else:
         installer = virtio(disk) + cd(iso)
-    with Machine(out, "installer", qemu, installer) as pc:
+    roomy = qemu
+    if on_stick:
+        # Installed on a computer that could spend 512 MiB on the password, and then moved to one that cannot (DOS-333).
+        memory = qemu.index("-m") + 1
+        roomy, qemu = ([*qemu[:memory], size, *qemu[memory + 1:]] for size in ("1536M", "896M"))
+    with Machine(out, "installer", roomy, installer) as pc:
         pc.choose(names, STICK_ENTRY if on_stick else USB_ENTRY if on_usb else ENTRY)
         install(pc, has_apps)
         pc.shut_down()

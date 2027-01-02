@@ -531,13 +531,19 @@ fn do_it(work: Work, now: bool, id: &str) -> Result<()> {
                 _ => install(&mut packages, id),
             };
             if installed.is_err() {
-                BOARD.with(|board| {
-                    if !board.is_new {
+                // What came is kept for the next attempt, unless the user stopped it: hundreds of megabytes, perhaps. If this
+                // fails, the next command does it.
+                let is_unwanted = BOARD.with(|board| {
+                    let is_unwanted = installed == Err(Error::Stopped) && !board.is_new;
+                    if is_unwanted {
                         board.work = Work::CleansUp;
                     }
+                    is_unwanted
                 });
-                // Hundreds of megabytes, perhaps. If this fails, the next command does it.
-                let _ = packages.clean();
+                let _ = match is_unwanted {
+                    true => packages.forget(),
+                    false => packages.clean(),
+                };
             }
             show_installed(&mut packages)?;
             installed

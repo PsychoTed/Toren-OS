@@ -10,7 +10,7 @@ Rule: a milestone in [ROADMAP.md](ROADMAP.md) is complete when its tests exist a
 
 - **`make test`** runs 151 QEMU cases (`CASES` in `tests/run.sh`), without graphics: BIOS and UEFI,
   1–20 cores, the self-test kernel with 115 self-tests and the release kernel, crash and fault-injection
-  cases, user-mode drivers (xHCI, virtio-blk, AHCI), TFS on disk, the installer (its encrypted disk is then read back from the host with `tfs-recovery`), signed update files (`update-file`, which boots four times on its own, [INSTALLER.md](INSTALLER.md) "Update files"), power off and restart.
+  cases, user-mode drivers (xHCI, virtio-blk, AHCI), TFS on disk, the installer (its encrypted disk is then read back from the host with `tfs-recovery`), signed update files (`update-file`, which boots four times on its own, [INSTALLER.md](INSTALLER.md) "Update files"), the daily look for updates (`update-watch`, against a server of its own), power off and restart.
   See the next section. The graphical session is checked against QEMU framebuffer dumps by
   `user/check-gui-control.py` (user workflow).
 - `selftest` in the shell (self-test kernel only) runs the same self-tests by hand.
@@ -291,8 +291,8 @@ run disabled transparent huge pages for the QEMU process
 (`PR_SET_THP_DISABLE`), while leaving the guest mappings unchanged.
 
 The serial logs report `boot_memory` counters. Buddy metadata is measured in
-allocated bytes and scales with the highest managed frame number, including
-holes. Direct-map table bytes count the table pages allocated to map the boot
+allocated bytes, without large holes; `with_holes` says what one table up to
+the highest page would take. Direct-map table bytes count the table pages allocated to map the boot
 memory map, excluding page tables created later for devices. Kernel boot time
 runs from kernel entry to self-test entry using the calibrated TSC and excludes
 firmware and bootloader time.
@@ -1117,6 +1117,10 @@ window. A text file must be refused, and so must a program without its libraries
 The QEMU case `memory-full` runs `elftest hoard`, which takes all the memory that a program can have, in the terminal window
 (`tests/memory_full.py`). Meanwhile the menu and the secure attention view must open and close, and the terminal must take a
 command. Another terminal cannot start then, and a notice must say so. When the program has ended, another terminal window must open.
+
+The QEMU case `log-issues` starts the entry "Log issues" of the ISO of `make iso` from a USB stick (`tests/log_issues.py`): a log after
+the start and one at `shutdown` must be in `TOREN-LOGS`, with no other byte of the stick changed, and without that partition it must
+say so.
 
 The QEMU case `usb-log-save` types `log save` on a USB keyboard, the only keyboard there is (`tests/log_save.py`): with no
 stick, with the right one beside another, with two partitions named `TOREN-LOGS` on two sticks and on one, and with a slow

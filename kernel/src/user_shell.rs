@@ -113,6 +113,9 @@ pub fn start_on_pty(windows: Option<Grant>) -> Result<(crate::mm::tryarc::TryArc
     Ok((host, shell))
 }
 
+/// `log-start` on the boot line: the shell writes the logs of this start to the USB stick by itself.
+pub static LOG_START: AtomicBool = AtomicBool::new(false);
+
 /// The arguments of a shell, and of the workers that are a shell without a console
 /// (`crate::programs::log_worker` and `installed_apps`). `settings`: it can read the saved settings, so the first one
 /// applies the choice about the hardware log.
@@ -203,6 +206,8 @@ fn start_module(name: &str, terminal: &crate::mm::tryarc::TryArc<Terminal>, wind
         match (crate::fs::install_boot(), crate::fs::update_boot()) {
             (true, true) => " update",
             (true, false) => " install",
+            // The first shell alone: each save stops the USB keyboard.
+            _ if LOG_START.swap(false, Ordering::Relaxed) => " log-start",
             _ => "",
         },
     );

@@ -2614,6 +2614,17 @@ impl<D: BlockDevice> Tree<D> {
         self.pool.require(bits);
     }
 
+    /// Whether there may be anything for [`discard`](Self::discard) to drop. True also when nodes were
+    /// only made ready for a change.
+    pub fn is_changed(&self) -> bool {
+        !matches!(self.root, None | Some(Child::Clean(_)))
+            || !self.to_free.is_empty()
+            || !self.clones.is_empty()
+            || !self.staged_gens.is_empty()
+            || self.pending_volume_keys
+            || self.pool.needs_recovery()
+    }
+
     /// Drops every change since the last commit and continues from it, in memory, without a
     /// mount: also after a failed [`commit`](Self::commit), as long as the failure came before
     /// the superblock writes (a full pool, a node write error, a failing entropy source). The

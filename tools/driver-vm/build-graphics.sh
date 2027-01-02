@@ -9,7 +9,7 @@ set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 mkdir -p "$1"
 work=$(realpath "$1") mesa=$(realpath "$2") firmware=$(realpath "$3") out=$(realpath "$4")
-[ -d "$work/renderer/root" ] || "$here/build-renderer.sh" "$work/renderer"
+[ -e "$work/renderer/root/usr/bin/virgl_render_server" ] || "$here/build-renderer.sh" "$work/renderer"
 usr=$work/usr root=$work/root
 rm -rf "$usr" "$root"
 mkdir -p "$usr/share/vulkan/icd.d" "$root/etc" "$root/dev" "$root/proc" "$root/sys" "$root/tmp" "$root/usr" "$root/lib/firmware"

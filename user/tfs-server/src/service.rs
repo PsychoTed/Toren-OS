@@ -9,7 +9,7 @@ use crate::protocol::{
     ERR_IS_A_DIRECTORY, ERR_IS_A_LINK, ERR_MALFORMED, ERR_NO_SPACE, ERR_NOT_A_DIRECTORY,
     ERR_NOT_EMPTY, ERR_NOT_FOUND, ERR_NOT_KEPT, FAILURE, KIND_DIR, KIND_FILE, KIND_LINK, LIST,
     LOWEST_SECURITY, MAPPED_BYTES, MKDIR, POOL_STATE, READ, REMOVE, RENAME, STATE_OPEN,
-    STATE_OPEN_ENCRYPTED, STATE_RAM, SYSTEM_OWN, SYSTEM_RAN, WRITE,
+    STATE_OPEN_ENCRYPTED, STATE_RAM, SYSTEM_OWN, SYSTEM_RAN, UPDATE_NOTES, UPDATE_NOTES_LEN, WRITE,
 };
 use alloc::boxed::Box;
 use alloc::vec;
@@ -207,6 +207,11 @@ pub fn password_params(budget_kib: u32) -> Option<Argon2Params> {
         ..Argon2Params::DEFAULT
     })
 }
+
+/// The most a password may cost on a disk that is moved between computers (a USB disk or stick). A computer spends at
+/// most half its free memory on checking one, so this opens with about 600 MiB of free memory (DOS-333).
+#[allow(dead_code)] // the installer's
+pub const PORTABLE_KIB: u32 = 256 * 1024;
 
 /// The unlock budget for `budget_kib` of Argon2id memory: at most the default passes.
 pub fn unlock_limits(budget_kib: u32) -> UnlockLimits {
@@ -667,6 +672,24 @@ impl<D: BlockDevice> Service<D> {
                 (result, _) => failure(out, result.err().unwrap_or(ERR_INTERNAL)),
             };
         }
+        if op == UPDATE_NOTES && access == Access::Notes {
+            if payload.is_empty() {
+                return match (self.update_notes(), out.first_chunk_mut()) {
+                    (Ok(notes), Some(answer)) => {
+                        *answer = notes;
+                        (op, answer.len())
+                    }
+                    (result, _) => failure(out, result.err().unwrap_or(ERR_INTERNAL)),
+                };
+            }
+            let kept = <&[u8; UPDATE_NOTES_LEN]>::try_from(payload)
+                .map_err(|_| ERR_MALFORMED)
+                .and_then(|notes| self.keep_update_notes(notes));
+            return match kept {
+                Ok(()) => (op, 0),
+                Err(code) => failure(out, code),
+            };
+        }
         if op == SYSTEM_OWN {
             return match self.own_size(access, payload, out) {
                 Ok(len) => (op, len),
@@ -942,7 +965,11 @@ impl<D: BlockDevice> Service<D> {
         match result.and_then(|()| fs.commit().map(drop)) {
             Ok(()) => Ok(0),
             Err(e) => {
-                self.drop_changes();
+                // Most are refused before anything changes: whoever starts a program makes its folder each time, and
+                // it is there. What was read before is then as true as it was.
+                if fs.is_changed() {
+                    self.drop_changes();
+                }
                 Err(code(e))
             }
         }

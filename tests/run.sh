@@ -92,6 +92,7 @@ fi
 # one plus the cases of kernel/src/test/cases.rs, which type into the shell and use disks).
 # `install-by-hand` starts the ISO of `make iso` itself, unchanged, and types everything;
 # `install-by-hand-usb` does it on a USB disk, `install-by-hand-stick` on the stick that has the ISO.
+# `log-issues` starts the entry "Log issues" of the same ISO from a USB stick (tests/log_issues.py).
 # `install-beside` puts it in free space beside another system's partitions, in the same way.
 # `install-disks` chooses among three disks, and starts from two of them (tests/install_disks.py).
 # `install-partitions` makes, formats and removes partitions, and then installs beside them (tests/install_partitions.py).
@@ -186,6 +187,7 @@ boot-diag-nops2          uefi max     2 boot_diag_nops2 release
 usb-keyboard-boot        uefi max     2 usb_keyboard_boot release
 usb-keyboard-shell       uefi max     2 usb_keyboard_shell cases
 usb-hub-shell            uefi max     2 usb_keyboard_shell cases
+usb-stall-shell          uefi max     2 usb_keyboard_shell cases
 usb-hardware-log         uefi max     2 usb_hardware_log cases
 hwtest-usb-log           uefi max     2 hwtest          selftest
 hwtest-skipped-acpi      uefi max     2 hwtest          selftest
@@ -244,6 +246,8 @@ driver-vm-pci-link-iommu-intel bios max,+svm,+npt 2 driver_vm_pci release
 driver-vm-lend-link-iommu-intel bios max,+svm,+npt 2 driver_vm_lend cases
 driver-vm-lend-reset-iommu-intel bios max,+svm,+npt 2 driver_vm_lend cases
 driver-vm-refused-no-iommu bios max,+svm,+npt 2 driver_vm_refused cases
+driver-vm-refused-list-no-iommu bios max,+svm,+npt 2 driver_vm_refused_list cases
+driver-vm-refused-unknown-no-iommu bios max,+svm,+npt 2 driver_vm_refused cases
 driver-vm-lend-beside-iommu-intel bios max,+svm,+npt 2 driver_vm_lend cases
 driver-vm-lend-iommu-intel-dma bios max,+svm,+npt 2 driver_vm_lend cases
 driver-vm-pci-no-iommu bios max,+svm,+npt 2 driver_vm_pci release
@@ -258,10 +262,12 @@ install-by-hand          uefi max     2 install_by_hand release
 install-by-hand-usb      uefi max     2 install_by_hand release
 install-by-hand-stick    uefi max     2 install_by_hand release
 install-cancel           uefi max     2 install_cancel  cases
+log-issues               uefi max     2 log_issues      release
 install-plain            uefi max     2 install_plain   cases
 install-refused          uefi max     2 install_refused cases
 update-refused           uefi max     2 update_refused  cases
 update-file              uefi max     2 update_file     release
+update-watch             uefi max     2 update_watch    release
 poweroff-tfs             uefi max     2 poweroff        cases
 reboot                   bios max     2 reboot          cases
 reboot-uefi              uefi max     2 reboot          cases
@@ -382,6 +388,8 @@ make_iso() {
         rm -f "$dir/boot/user/driver-vm-firmware"
         [ -z "${DRIVER_VM_FIRMWARE:-}" ] || cp "$DRIVER_VM_FIRMWARE" "$dir/boot/user/driver-vm-firmware" || exit 2
     fi
+    # A list that cannot be read: without it this card would be lent.
+    [ "$value" = driver_vm_refused_list ] && printf '\377\n' > "$dir/boot/user/driver-list"
     # An image has the guest for sound too, and a test kernel lends sound when it is there: that has cases of its own.
     [[ "$kernel" = cases && "$value" = driver_vm* && "$value" != driver_vm*_sound ]] && rm -f "$dir/boot/user"/driver-vm-sound-*
     # The installer with a system for large slots only.
@@ -415,8 +423,8 @@ with open(sys.argv[1], "r+b") as file:
     # The install and update boots get exactly the programs of the real boot entry, so a disk
     # driver missing there fails its case (DOS-263).
     local entry=
-    [[ "$cmdline" = *" install" ]] && entry='/Install Toren OS (text)'
-    [[ "$cmdline" = *" update" ]] && entry='/Update Toren OS'
+    [[ "$cmdline" = *" install" ]] && entry='//Install Toren OS (text)'
+    [[ "$cmdline" = *" update" ]] && entry='//Update Toren OS'
     if [[ "$value" = @(core_threads_one|core_threads_shared) ]]; then
         # The boot line wins over the file, which says the same in both.
         mkdir -p "$dir/toren"
@@ -502,6 +510,18 @@ install_by_hand_case() {
         qemu-system-x86_64 -M q35 -cpu "$cpu" -m 512M -smp "$smp" -bios "$OVMF" \
         > "$OUT/$name.log" 2>&1 || verdict="FAIL (the end of $OUT/$name.log says where)"
     rm -f "$dir"/*.raw "$dir"/*.img
+    echo "33 33" > "$OUT/$name.rc"
+    echo "$name|$verdict|$((SECONDS - start))" > "$OUT/$name.result"
+}
+
+# `log-issues`: the same ISO as a USB stick, and a keyboard (tests/log_issues.py).
+log_issues_case() {
+    local name=$1 cpu=$2 smp=$3 dir="$OUT/$1" start=$SECONDS verdict=OK
+    rm -rf "$dir" && mkdir -p "$dir"
+    timeout $((5 * TIMEOUT)) python3 -I tests/log_issues.py "$dir" "$ISO" \
+        qemu-system-x86_64 -M q35 -cpu "$cpu" -m 512M -smp "$smp" -bios "$OVMF" \
+        > "$OUT/$name.log" 2>&1 || verdict="FAIL (the end of $OUT/$name.log says where)"
+    rm -f "$dir"/*.raw
     echo "33 33" > "$OUT/$name.rc"
     echo "$name|$verdict|$((SECONDS - start))" > "$OUT/$name.result"
 }
@@ -705,6 +725,17 @@ update_check() {
     echo pass
 }
 
+# `update-watch`: the desktop looks for updates by itself (ADR-0058 section 8), against a server of the test's own.
+update_watch_case() {
+    local name=$1 cpu=$2 smp=$3 dir="$OUT/$1" start=$SECONDS verdict=OK
+    rm -rf "$dir" && mkdir -p "$dir"
+    timeout $((3 * TIMEOUT)) python3 -I tests/update_watch.py "$dir" "$TEST_UPDATE_CHECK" "$NOTICES" \
+        qemu-system-x86_64 -M q35,i8042=off -cpu "$cpu" -m 1G -smp "$smp" -bios "$OVMF" -no-reboot -display none -vga std \
+        > "$OUT/$name.log" 2>&1 || verdict="FAIL (the end of $OUT/$name.log says where)"
+    rm -f "$dir"/*.raw "$dir"/*.img
+    echo "33 33" > "$OUT/$name.rc"
+    echo "$name|$verdict|$((SECONDS - start))" > "$OUT/$name.result"
+}
 # `update-file`: signed update files on USB sticks (ADR-0058 step 3). tests/update_file.py makes the
 # disk and the files, boots the disk by itself several times and judges it all.
 update_file_case() {
@@ -722,17 +753,19 @@ update_file_case() {
 }
 
 run_case_once() {
+    [[ "$1" = update-watch ]] && { update_watch_case "$1" "$3" "$4"; return; }
     [[ "$1" = update-file ]] && { update_file_case "$1" "$3" "$4"; return; }
     [[ "$1" = install-partitions ]] && { install_partitions_case "$1" "$3" "$4"; return; }
     [[ "$1" = install-disks ]] && { install_disks_case "$1" "$3" "$4"; return; }
     [[ "$1" = install-beside ]] && { install_beside_case "$1" "$3" "$4"; return; }
+    [[ "$1" = log-issues ]] && { log_issues_case "$1" "$3" "$4"; return; }
     [[ "$1" = install-by-hand* ]] && { install_by_hand_case "$1" "$3" "$4"; return; }
     local name=$1 fw=$2 cpu=$3 smp=$4 value=$5 kernel=$6 iso="$OUT/iso-$6-${5//:/-}.iso" elf=$KERNEL
     [ "$kernel" = selftest ] && elf=$KERNEL_SELFTEST
     [ "$kernel" = cases ] && elf=$KERNEL_CASES
     local fwflag=() accelerator=() devices=() machine=q35 memory=512M
     if [[ "$name" = boot-diag-no-i8042 || "$name" = selftest-no-i8042 || "$name" = usb-keyboard-shell ||
-        "$name" = @(usb-hub-shell|usb-hardware-log|usb-log-save) ]]; then
+        "$name" = @(usb-hub-shell|usb-stall-shell|usb-hardware-log|usb-log-save) ]]; then
         machine=q35,i8042=off
     elif [[ "$name" = high-memory ]]; then
         machine=q35,max-ram-below-4g=2G
@@ -761,6 +794,13 @@ run_case_once() {
         devices=(-device pcie-root-port,id=pci-test-port
             -device nec-usb-xhci,bus=pci-test-port,id=xhci,msi=on
             -device usb-kbd,bus=xhci.0,port=1,id=usbkbd
+            -device usb-mouse,bus=xhci.0,port=2)
+    elif [[ "$name" = usb-stall-shell ]]; then
+        # A keyboard that refuses requests for data, as some real ones do and QEMU's own never does (#529).
+        devices=(-device pcie-root-port,id=pci-test-port
+            -device nec-usb-xhci,bus=pci-test-port,id=xhci,msi=on
+            -chardev "socket,id=keyboard,path=$OUT/$name.usb,server=on,wait=off"
+            -device usb-redir,chardev=keyboard,bus=xhci.0,port=1
             -device usb-mouse,bus=xhci.0,port=2)
     elif [[ "$name" = usb-hub-shell ]]; then
         # The same, behind hubs: keyboard on port 1 of a hub on QEMU USB 2
@@ -792,11 +832,13 @@ run_case_once() {
         # (QEMU's e1000e has no reset of its own either, but its MSI fails Linux's test on plain QEMU too.)
         local card=igb
         [[ "$name" = *-@(link|reset)-* ]] && card+=,x-pcie-flr-init=off
+        # No guest has a driver for this one.
+        [[ "$name" = *-unknown-* ]] && card=e1000
         local web="guestfwd=tcp:10.0.2.100" answer="cmd:python3 -I tests/http_answer.py" bus=wired
         # QEMU 8.2's AMD unit looks for a device behind a port under the wrong number (docs/adr/0062).
         [[ "$name" = *-iommu-amd ]] && bus=pcie.0,addr=0x10
         # No port above it that could reset it.
-        [[ "$name" = *-reset-* ]] && bus=pcie.0,addr=0x10
+        [[ "$name" = *-@(reset|unknown)-* ]] && bus=pcie.0,addr=0x10
         devices=(-device pcie-root-port,id=wired,chassis=1
             -netdev "user,id=net0,restrict=on,$web:80-$answer,$web:443-$answer p256,$web:444-$answer rsa"
             -device "$card,netdev=net0,bus=$bus,multifunction=on")
@@ -1274,6 +1316,10 @@ run_case_once() {
         timeout "$TIMEOUT" python3 -I tests/xhci_input.py "$OUT/$name.mon" "$OUT/$name.log" "$name" >"$OUT/$name.input" 2>&1 &
         input_pid=$!
     fi
+    if [[ "$name" = usb-stall-shell ]]; then
+        timeout "$TIMEOUT" python3 -I tests/usb_stall_keyboard.py "$OUT/$name.usb" "$OUT/$name.mon" "$OUT/$name.log" >"$OUT/$name.input" 2>&1 &
+        input_pid=$!
+    fi
     if [[ "$name" = linux-programs ]]; then
         timeout "$TIMEOUT" python3 -I tests/linux_programs.py "$OUT/$name.mon" "$OUT/$name.log" "$LINUX_PROGRAMS" "$LINUX_DISK" >"$OUT/$name.input" 2>&1 &
         input_pid=$!
@@ -1479,12 +1525,17 @@ sys.exit(0 if ok else 1)
     fi
     if [[ "$name" = driver-vm-refused-* && "$verdict" = OK ]]; then
         local why='Some((NoIommu, None))'
+        # No card was a candidate.
+        [[ "$name" = driver-vm-refused-@(list|unknown)-no-iommu ]] && why=None
         [ "$name" = driver-vm-refused-iommu-intel-dma ] && why='Some((InterruptsUnchecked, None))'
         [ "$name" = driver-vm-refused-iommu-intel ] && why='Some((Neighbour, Some((0, 1, 0, 1))))'
         if ! grep -aqF "TEST: driver_vm_refused none=true why=$why" "$OUT/$name.log" ||
             { [ "$name" = driver-vm-refused-iommu-intel ] &&
                 ! grep -aqF 'TEST: driver_vm_refused other_way=true back=true usb=true' "$OUT/$name.log"; }; then
             verdict="FAIL (the network card was not refused, or for another reason)"
+        fi
+        if [ "$name" = driver-vm-refused-list-no-iommu ] && ! grep -aqF 'PCI: driver-list is missing or damaged, so no virtual machine gets a card' "$OUT/$name.log"; then
+            verdict="FAIL (the log does not say that the list is damaged)"
         fi
     fi
     if [[ "$name" = attack-* && "$verdict" = OK ]]; then
@@ -1869,7 +1920,7 @@ sys.exit(0 if ok else 1)
         if python3 -I tests/gpt_disk.py extract "$disk" 3 "$esp" && fsck.fat -n "$esp" >/dev/null; then
             mtype -i "$esp" ::/boot/limine/limine.conf | grep -qx '/Toren OS' || wrong+="; no Toren OS in the system's menu"
             mtype -i "$esp" ::/boot/limine/limine.conf | grep -qx '    module_path: boot(001):/toren/boot.conf' || wrong+="; no boot.conf in the system's menu"
-            mtype -i "$esp" ::/boot/limine/limine.conf | grep -q '^/Install' && wrong+="; installation in the system's menu"
+            mtype -i "$esp" ::/boot/limine/limine.conf | grep -qE '^//?(Install|Update|Set up|Start) ' && wrong+="; installation in the system's menu"
             same_files "$esp" build/system.img || wrong+="; files of the system"
         else
             wrong+="; partition 3"
@@ -2016,6 +2067,13 @@ sys.exit(0 if ok else 1)
             ! grep -aqF 'xhci-driver: keyboard input active' "$OUT/$name.log" ||
             ! grep -aqE '^xhci-driver: root port [0-9]+ connected usb_major=2 speed_id=[0-9]+ \(hotplug\)' "$OUT/$name.log"; then
             verdict="FAIL (USB keyboard or mouse input did not arrive)"
+        fi
+    fi
+    if [[ "$name" = usb-stall-shell && "$verdict" = OK ]]; then
+        if [[ "$input_rc" != 0 ]] ||
+            ! grep -aqE '^TEST: usb_keyboard_shell pass typed=torenAk+ok held=[0-9]+[[:space:]]*$' "$OUT/$name.log" ||
+            ! grep -aqE '^xhci-driver: .* keyboard boot protocol unverified \(GET_PROTOCOL stalled\)' "$OUT/$name.log"; then
+            verdict="FAIL (a keyboard that refuses requests for data does not work)"
         fi
     fi
     if [[ "$name" = usb-hub-shell && "$verdict" = OK ]]; then
@@ -2301,7 +2359,7 @@ update-file=412 install-beside=256 install-disks=208 install-by-hand-usb=169 ins
 install-partitions=151 linux-programs=139 usb-net=126 linux-shell=120 install-by-hand=105 linux-windows=102
 linux-confine=98 selftest-uefi-intel=96 linux-wine=92 selftest-uefi=86 high-memory=84 selftest-no-i8042=81
 hwtest-skipped-acpi=77 linux-filter=76 selftest-bios-intel=76 linux-gtk=72 selftest-bios-qemu64=72
-selftest-bios-smp1=70 selftest-bios=69 linux-libraries=67 core-threads-more=64 usb-log-save=64
+selftest-bios-smp1=70 selftest-bios=69 linux-libraries=67 core-threads-more=64 usb-log-save=64 update-watch=150
 parked-bios-smp20=63 memory-full=62 hwtest-usb-log=59 linux-many-windows=59 json-bios=56 ap-alloc-fail=52
 driver-vm-usb=52 swap=150 swap-nvme=155
 "
@@ -2360,7 +2418,7 @@ linux_programs() {
             { echo "A Linux test program failed to build (rustup target add x86_64-unknown-linux-musl)." >&2; exit 2; }
     done
 }
-if grep -qE '^(update-file|usb-net) ' <<< "$selected"; then
+if grep -qE '^(update-file|update-watch|usb-net) ' <<< "$selected"; then
     make --no-print-directory TEST_FETCH="$TEST_FETCH" test-fetch || { echo "The test's \`fetch\` failed to build." >&2; exit 2; }
     make --no-print-directory TEST_PACKAGES="$TEST_PACKAGES" TEST_SHELL="$TEST_SHELL" test-packages || { echo "The test's \`packages\` failed to build." >&2; exit 2; }
 fi
@@ -2386,12 +2444,13 @@ make_notices() {
             TOREN_NOTICE_KEY=$(< "$NOTICES/$key") "$SIGN_UPDATE" sign-notice "$UPDATE_KEYS/test.pub" "$NOTICES/$name" "$NOTICES/signed" > /dev/null || return
         rm "$NOTICES/signed" "$NOTICES/packed"
     done <<< "same 0.0.1 secret
+before 0.98.0 secret
 newer 0.99.0 secret
 forged 0.99.0 other-secret"
     # The notice of one and the head of the other.
     { head -c 36864 "$NOTICES/newer"; tail -c 36864 "$NOTICES/same"; } > "$NOTICES/changed"
 }
-if grep -qE '^(update-file|usb-net) ' <<< "$selected"; then
+if grep -qE '^(update-file|update-watch|usb-net) ' <<< "$selected"; then
     mkdir -p "$UPDATE_KEYS"
     cargo build --quiet --locked --release --manifest-path tools/sign-update/Cargo.toml &&
         for key in test other; do
@@ -2556,7 +2615,7 @@ fi
 
 # The install cases go on with an update (`update_check`), which boots ISOs of its own.
 {
-    awk '$1 != "update-file" && $1 !~ /^install-(by-hand|beside)/ {print $5, $6}' <<< "$selected"
+    awk '$1 !~ /^update-(file|watch)$/ && $1 !~ /^install-(by-hand|beside)/ {print $5, $6}' <<< "$selected"
     grep -qE '^install-(nvme|plain|virtio) ' <<< "$selected" && echo "update cases"
     grep -qE '^install-(nvme|virtio) ' <<< "$selected" && printf '%s cases\n' update_large update_damaged
     grep -q '^install-ahci ' <<< "$selected" && printf '%s cases\n' update_cancel update_refused
@@ -2606,7 +2665,7 @@ run_case() {
     echo "$n|$verdict|$secs|retried: QEMU crashed, code $rc/$first_boot" > "$OUT/$name.result"
 }
 
-export -f untouched_sum run_case_once run_case update_file_case install_by_hand_case install_beside_case install_disks_case install_partitions_case tfs_recovery_check extra_boot installed_sum same_files update_check update_refuses menu_of new_system new_selector
+export -f untouched_sum run_case_once run_case update_file_case update_watch_case install_by_hand_case log_issues_case install_beside_case install_disks_case install_partitions_case tfs_recovery_check extra_boot installed_sum same_files update_check update_refuses menu_of new_system new_selector
 export TEST_FILES TEST_UPDATE_CHECK NEXT_CHECK TEST_SHELL NOTICES ISO_ROOT TFS_RECOVERY SIGN_UPDATE UPDATE_KEYS TEST_UPDATER NEXT_UPDATER LINUX_PROGRAMS LINUX_DISK LINUX_SHELL LINUX_APPS LINUX_WINE LINUX_WINDOWS LINUX_WINDOWS_APPS LINUX_GTK LINUX_SOUND LINUX_SOUND_APPS OUT TIMEOUT OVMF ISO KERNEL KERNEL_SELFTEST KERNEL_CASES KERNEL_INSTALLED SELFTESTS VIRTUAL_GUEST VIRTUAL_GUEST_ACCEL
 # Keep the timer and 20-vCPU parking cases away from the parallel batch.
 # DOS-192: the parking case has aborted in QEMU's host RAM code under load.
@@ -2666,7 +2725,7 @@ while read -r name _; do
                 echo "      -- What each program printed --"
                 sed 's/^/      /' "$OUT/$name.input"
                 ;;
-            xhci-driver*|usb-keyboard-boot|usb-keyboard-shell|usb-hub-shell|usb-hardware-log|usb-log-save|hwtest-*)
+            xhci-driver*|usb-keyboard-boot|usb-keyboard-shell|usb-hub-shell|usb-stall-shell|usb-hardware-log|usb-log-save|hwtest-*)
                 echo "      -- xHCI driver serial output --"
                 grep -aE '^(hw |xhci-driver:|USB probe:|Log |Process |part-server:|fsread:)' "$OUT/$name.log" | tail -45 | sed 's/^/      /'
                 if [ -s "$OUT/$name.input" ]; then

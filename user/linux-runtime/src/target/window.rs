@@ -17,7 +17,7 @@ use toren_gui_proto::{
     LogicalSize, MAX_ENCODED, MAX_TITLE_BYTES, PickEnd, PickRequest, PickTexts, Rejection,
     SizeSpec, Title, WindowAction, WindowState, windows,
 };
-use toren_wayland::{Button, Content, Layer, PointerEvent, Rect, States, Wish};
+use toren_wayland::{Button, Content, Layer, PointerEvent, PointerShape, Rect, States, Wish};
 
 const _: () = assert!(crate::pixels::PIXEL == toren_wayland::PIXEL);
 
@@ -208,8 +208,6 @@ pub struct News {
     pub mouse: Vec<([i32; 2], PointerEvent)>,
     /// Scancodes, and whether the key is down. 0 for a new start without any.
     pub keys: Vec<(u16, bool)>,
-    /// The picture was shown, and there is room for the next.
-    pub shown: bool,
     /// The user wants to close the window.
     pub close: bool,
     /// The user has closed it without asking the program.
@@ -251,6 +249,8 @@ pub struct ToplevelWindow {
     minimized: bool,
     /// What the user has picked in the dialog that is open.
     chosen: Vec<OwnedHandle>,
+    /// What the mouse looks like over it.
+    shape: toren_gui_proto::PointerShape,
 }
 
 /// Ask the compositor. `None` is an empty answer.
@@ -390,6 +390,7 @@ impl ToplevelWindow {
             focused: false,
             minimized: false,
             chosen: Vec::new(),
+            shape: toren_gui_proto::PointerShape::Arrow,
         };
         window.set_title(name)?;
         register(ep, &window.active)?;
@@ -418,6 +419,27 @@ impl ToplevelWindow {
             ask(self.endpoint.handle(), set, None)?,
             CompositorEvent::TitleSet,
         )
+    }
+
+    pub fn set_pointer(&mut self, shape: PointerShape) -> Result<(), Error> {
+        let shape = match shape {
+            PointerShape::Arrow => toren_gui_proto::PointerShape::Arrow,
+            PointerShape::Text => toren_gui_proto::PointerShape::Text,
+            PointerShape::Hand => toren_gui_proto::PointerShape::Hand,
+            PointerShape::Horizontal => toren_gui_proto::PointerShape::Horizontal,
+            PointerShape::Vertical => toren_gui_proto::PointerShape::Vertical,
+            PointerShape::Falling => toren_gui_proto::PointerShape::Falling,
+            PointerShape::Rising => toren_gui_proto::PointerShape::Rising,
+        };
+        if shape == self.shape {
+            return Ok(());
+        }
+        expect(
+            ask(self.endpoint.handle(), ClientEvent::SetPointer(shape), None)?,
+            CompositorEvent::StateRequested,
+        )?;
+        self.shape = shape;
+        Ok(())
     }
 
     /// The compositor refuses what does not follow on something that the user did. The answer comes with
@@ -591,7 +613,7 @@ impl ToplevelWindow {
                         _ => Picked::Failed,
                     });
                 }
-                Some(CompositorEvent::DrawNext) => (self.room, news.shown) = (true, true),
+                Some(CompositorEvent::DrawNext) => self.room = true,
                 Some(CompositorEvent::CloseRequested { serial }) => {
                     // The program decides, and may ask the user first. A second try offers to end it.
                     let decision = CloseDecision::Pending;

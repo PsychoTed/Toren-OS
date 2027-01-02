@@ -38,6 +38,8 @@ chacha20poly1305 = { version = "=0.11.0", default-features = false, features = [
 lz4_flex = { version = "=1.0.1", default-features = false }
 
 [target.'cfg(target_arch = "x86_64")'.dependencies]
+# Which card a guest has a driver for: reads the boot module `driver-list` (ADR-0071).
+toren-drivers = { path = "../user/toren-drivers" }
 x86_vcpu = { version = "=0.7.1", path = "third_party/x86_vcpu", optional = true }
 
 [build-dependencies]

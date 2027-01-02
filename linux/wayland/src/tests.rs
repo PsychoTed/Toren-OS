@@ -86,6 +86,11 @@ impl Host for Log {
         self.lines.push(format!("{wish:?}"));
     }
 
+    fn set_pointer(&mut self, window: Window, shape: PointerShape) {
+        self.known(window);
+        self.lines.push(format!("mouse {shape:?}"));
+    }
+
     fn copy(&mut self, types: Option<Types>) {
         self.lines.push(format!("copy {types:?}"));
     }
@@ -710,6 +715,51 @@ fn how_far_the_mouse_moved() {
     s.send(MOVES, 0, &[]);
     s.send(FREE, 0, &[]);
     assert_eq!(s.events(), [(1, 1, vec![MOVES]), (1, 1, vec![FREE])]);
+}
+
+#[test]
+fn what_the_mouse_looks_like() {
+    const SHAPES: u32 = 42;
+    const DEVICE: u32 = 43;
+    let mut s = Session::with_window();
+    s.bind(15, "wp_cursor_shape_manager_v1", SHAPES);
+    s.send(SHAPES, 1, &[DEVICE, POINTER]);
+    s.show(SURFACE, BUFFER);
+    s.lines();
+    // Not over the window yet.
+    s.send(DEVICE, 1, &[0, 9]);
+    assert!(s.lines().is_empty());
+    s.client
+        .pointer(SURFACE, [256, 256], PointerEvent::Motion, 1);
+    for (number, name) in [
+        (9, "Text"),
+        (4, "Hand"),
+        (30, "Horizontal"),
+        (31, "Vertical"),
+        (29, "Falling"),
+        (28, "Rising"),
+        (6, "Arrow"),
+    ] {
+        s.send(DEVICE, 1, &[0, number]);
+        assert_eq!(s.lines(), [format!("mouse {name}")]);
+    }
+    // Hidden, or a picture of the program's own: neither is shown.
+    s.send(POINTER, 0, &[0, 0, 0, 0]);
+    assert_eq!(s.lines(), ["mouse Arrow"]);
+    s.client.pointer(SURFACE, [0, 0], PointerEvent::Leave, 2);
+    s.send(DEVICE, 1, &[0, 9]);
+    assert!(s.lines().is_empty());
+    s.send(DEVICE, 0, &[]);
+    assert_eq!(s.refused(SHAPES, 1, &[FREE, SURFACE]), (1, 0));
+    let new = || {
+        let mut s = Session::with_window();
+        s.bind(15, "wp_cursor_shape_manager_v1", SHAPES);
+        s.send(SHAPES, 1, &[DEVICE, POINTER]);
+        s
+    };
+    assert_eq!(new().refused(DEVICE, 1, &[0, 0]), (DEVICE, 1));
+    assert_eq!(new().refused(DEVICE, 1, &[0, 35]), (DEVICE, 1));
+    assert_eq!(new().refused(SHAPES, 2, &[FREE, POINTER]), (SHAPES, 1));
 }
 
 #[test]
@@ -1943,7 +1993,7 @@ fn without_a_graphics_card() {
     };
     s.send(1, 1, &[REGISTRY]);
     let names: Vec<u32> = s.events().iter().map(|(_, _, words)| words[0]).collect();
-    assert_eq!(names, Vec::from_iter((1..=12).chain([14])));
+    assert_eq!(names, Vec::from_iter((1..=12).chain([14, 15])));
     let bind = |e: &mut Event<'_>| {
         e.uint(13);
         e.string("zwp_linux_dmabuf_v1");

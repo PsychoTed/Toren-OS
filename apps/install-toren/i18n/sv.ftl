@@ -141,6 +141,9 @@ program-games = Windows-spel
 program-games-hint = Proton, som många Windows-spel behöver. Ungefär 700 MB att hämta.
 program-browser = Webbläsare
 program-browser-hint = Firefox. Ungefär 300 MB att hämta.
+# On the same page, ticked from the start (ADR-0058).
+updates = Leta efter uppdateringar av sig själv
+updates-hint = Toren frågar GitHub en gång om dagen vilken version som är den senaste, och säger till när det finns en nyare. Inget installeras av sig självt. Du kan ändra det i Inställningar.
 password-page = Lösenord
 encrypted = Krypterad (rekommenderas)
 not-encrypted = Inte krypterad

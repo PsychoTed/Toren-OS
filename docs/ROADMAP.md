@@ -41,6 +41,9 @@ None of this was in the roadmap of 0.4:
 * **Chromium's sandbox on Toren** ([ADR-0063](adr/0063-confining-chromiums-processes.md)), and the first part of the protection against
   fingerprints ([ADR-0068](adr/0068-protection-against-browser-fingerprints.md)).
 * **Touchpads on I2C**, with an interpreter for ACPI's AML in user mode ([ADR-0035](adr/0035-acpi-aml-in-user-space.md)).
+  Since 2027-01-01 a precision touchpad says where each finger is, and `i2c-hid-driver` makes tap to click, right click and
+  two-finger scrolling of it. Not tried on a real pad yet ([#733](https://github.com/PsychoTed/Toren-OS/issues/733)). Left: smooth and sideways
+  scrolling (the kernel takes whole steps of a wheel), a setting for speed and taps, and ignoring the pad while somebody types.
 * **A hardware test image** for outside testers ([HWTEST.md](HWTEST.md)), and logs of crashes, the system and the hardware
   ([ADR-0046](adr/0046-logs-for-crashes-the-system-and-the-hardware.md)).
 * **Import and export of themes** ([THEMES.md](THEMES.md)), time zones, the clock from the network, and a weather app.
@@ -149,6 +152,19 @@ From the old 0.5 and 0.6, scheduled when they are needed: the per-process capabi
 real-time work from ADR-0018 (scheduling classes, priority inheritance,
 affinity, locked memory). ADR-0018 wanted that before audio. Sound came first, with one part of it: the kernel gives the
 threads of sound priority, with a limit. The rest is needed for the 64 samples of 0.11.
+
+### Decided, but later
+
+John, 2027-01-01: drivers and performance come first. These stay open until then, each in its issue.
+
+* **One well-thought-out library for the apps** instead of a copy of the toolkit and the font in each, or a solution per app
+  ([#920](https://github.com/PsychoTed/Toren-OS/issues/920)).
+* **Less writing in TFS:** small commits must not rewrite more than they have to. SSDs wear, and on ARM Toren may run from an SD
+  card. The design and its crash tests come before the change ([#272](https://github.com/PsychoTed/Toren-OS/issues/272)).
+* **Own themes:** colours, and a background that is one colour or a picture, in one controlled format, with names and a graphical
+  editor. One design for both issues ([#694](https://github.com/PsychoTed/Toren-OS/issues/694),
+  [#695](https://github.com/PsychoTed/Toren-OS/issues/695)).
+* **Choosing the screen's real mode** with a restart and a safe way back ([#953](https://github.com/PsychoTed/Toren-OS/issues/953)).
 
 ## Parallel tracks (outside the kernel, can be done at any time)
 

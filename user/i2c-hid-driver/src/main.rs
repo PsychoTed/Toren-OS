@@ -13,9 +13,12 @@
 //! where firmware describes that line as an I/O APIC pin (an ACPI `Interrupt` descriptor,
 //! bound with `irq_line`); otherwise, or when the line turns out not to work
 //! (`touchpad::LineWatch`), the input register is sampled. `GpioInt` lines need a GPIO
-//! driver and are sampled for now. The touchpad stays in its default mouse mode: relative motion and buttons through its
-//! mouse collection, parsed with the USB driver's HID report parser. Precision touchpad
-//! (multi-touch) mode comes later.
+//! driver and are sampled for now.
+//!
+//! A precision touchpad is asked to say where each finger is (`precision.rs`), and `gesture.rs` makes the pointer, clicks,
+//! taps and scrolling of it. One that is no such touchpad, or refuses, stays in the mouse mode that it starts in: relative
+//! motion and buttons through its mouse collection, parsed with the USB driver's HID report parser. Reports of both kinds
+//! are understood at any time, so a device that only seems to obey still moves the pointer.
 #![cfg_attr(target_os = "none", no_std)]
 #![cfg_attr(target_os = "none", no_main)]
 
@@ -24,11 +27,15 @@ fn main() {}
 
 #[cfg(any(test, target_os = "none"))]
 mod dw;
+#[cfg(any(test, target_os = "none"))]
+mod gesture;
 // The USB driver's HID types and report descriptor parser, shared as source.
 #[cfg(any(test, target_os = "none"))]
 #[allow(dead_code)]
 #[path = "../../xhci-driver/src/hid.rs"]
 mod hid;
+#[cfg(any(test, target_os = "none"))]
+mod precision;
 #[cfg(any(test, target_os = "none"))]
 mod protocol;
 #[cfg(any(test, target_os = "none"))]
@@ -47,6 +54,8 @@ mod acpi;
 mod target {
     use crate::acpi;
     use crate::dw::{self, Bus, Controller};
+    use crate::gesture::Gestures;
+    use crate::precision::{self, Frames};
     use crate::protocol::{Input, MAX_INPUT, MAX_REPORT_DESCRIPTOR};
     use crate::touchpad::{self, Device};
     use core::fmt::{self, Write};
@@ -71,6 +80,11 @@ mod target {
     const MAX_ERRORS: u32 = 100;
     /// The bit `irq_line` raises in the line's notification.
     const LINE_BIT: u64 = 1;
+
+    /// The hardware log has the report descriptor, this many bytes a line, and the first reports: enough to see why a
+    /// touchpad that nobody here has does something else than it should.
+    const ROW: usize = 32;
+    const LOGGED_REPORTS: u32 = 64;
 
     struct Line<const N: usize> {
         bytes: [u8; N],
@@ -317,6 +331,9 @@ mod target {
             .report_descriptor(&mut c, report_buffer)
             .map_err(|_| "report descriptor")?;
         hwlog!("powered on, reset answered: {acked}, report descriptor {length} bytes");
+        for (row, bytes) in report_buffer[..length].chunks(ROW).enumerate() {
+            hwlog!("descriptor {:#05x}: {:02x?}", row * ROW, bytes);
+        }
         let layouts = crate::report::layouts(&report_buffer[..length]);
         let mouse = layouts.and_then(|l| l.mouse);
         say(format_args!(
@@ -340,14 +357,40 @@ mod target {
                 ));
             }
         }
-        let Some(mouse) = mouse else {
-            return Err("no mouse collection in the report descriptor");
-        };
+        let fingers = precision::layout(&report_buffer[..length]).filter(|layout| {
+            let mut settings = layout.settings.iter().flatten();
+            let refused = settings.find_map(|s| {
+                let mut out = [0; precision::MAX_FEATURE];
+                let done = device.set_feature(&mut c, s.id, s.data(&mut out));
+                done.err().map(|error| (s.id, error))
+            });
+            match refused {
+                None => say(format_args!(
+                    "i2c-hid: precision touchpad {} x {} mm, report {}: tap, right click and scrolling on\n",
+                    layout.width / 1000,
+                    layout.height / 1000,
+                    layout.id
+                )),
+                Some((id, error)) => say(format_args!(
+                    "i2c-hid: setting {id} refused ({error:?}): the touchpad stays a mouse\n"
+                )),
+            }
+            refused.is_none()
+        });
+        if mouse.is_none() && fingers.is_none() {
+            return Err("neither a mouse nor a precision touchpad in the report descriptor");
+        }
         let mut pointer = Pointer {
             mouse,
+            fingers: fingers.map(|layout| Fingers {
+                layout,
+                frames: Frames::default(),
+                gestures: Gestures::new(layout.width, layout.height),
+            }),
             input,
             buttons: 0,
             hold: touchpad::ClickHold::new(),
+            logged: 0,
         };
         match line(pci, target) {
             Ok(line) => {
@@ -392,32 +435,61 @@ mod target {
         sample(&mut c, &device, &mut pointer, input_buffer)
     }
 
+    struct Fingers {
+        layout: precision::Layout,
+        frames: Frames,
+        gestures: Gestures,
+    }
+
     struct Pointer {
-        mouse: crate::report::MouseLayout,
+        mouse: Option<crate::report::MouseLayout>,
+        fingers: Option<Fingers>,
         input: Handle,
         buttons: u8,
         hold: touchpad::ClickHold,
+        logged: u32,
     }
 
     impl Pointer {
         fn apply(&mut self, report: &[u8]) {
-            if let Some((m, wheel)) = self.mouse.extract(report) {
-                let changed = (m.buttons ^ self.buttons) & 7;
-                self.buttons = m.buttons & 7;
-                let now = clock_get().unwrap_or(0);
+            let now = clock_get().unwrap_or(0);
+            if self.logged < LOGGED_REPORTS {
+                self.logged += 1;
+                hwlog!("report {:02x?}", &report[..report.len().min(ROW)]);
+            }
+            if let Some(fingers) = &mut self.fingers
+                && let Some(frame) = fingers.frames.report(&fingers.layout, report)
+            {
+                let events = fingers.gestures.frame(&frame, now);
+                for e in events.into_iter().flatten() {
+                    self.push(e.x, e.y, e.wheel, e.buttons);
+                }
+            } else if let Some((m, wheel)) = self.mouse.as_ref().and_then(|m| m.extract(report)) {
+                let buttons = m.buttons & 7;
                 let (x, y) = self
                     .hold
-                    .filter(self.buttons, i32::from(m.x), i32::from(m.y), now);
-                if x != 0 || y != 0 || wheel != 0 || changed != 0 {
-                    let _ = libtoren::pointer_push(
-                        self.input,
-                        x,
-                        y,
-                        i32::from(wheel),
-                        changed,
-                        self.buttons,
-                    );
-                }
+                    .filter(buttons, i32::from(m.x), i32::from(m.y), now);
+                self.push(x, y, i32::from(wheel), buttons);
+            }
+        }
+
+        fn push(&mut self, x: i32, y: i32, wheel: i32, buttons: u8) {
+            let changed = buttons ^ self.buttons;
+            self.buttons = buttons;
+            if x != 0 || y != 0 || wheel != 0 || changed != 0 {
+                let _ = libtoren::pointer_push(self.input, x, y, wheel, changed, buttons);
+            }
+        }
+
+        /// When [`Self::tick`] has to run, if nothing is reported before.
+        fn deadline(&self) -> u64 {
+            let at = self.fingers.as_ref().and_then(|f| f.gestures.deadline());
+            at.unwrap_or(u64::MAX)
+        }
+
+        fn tick(&mut self, now: u64) {
+            if let Some(e) = self.fingers.as_mut().and_then(|f| f.gestures.tick(now)) {
+                self.push(e.x, e.y, e.wheel, e.buttons);
             }
         }
     }
@@ -463,7 +535,11 @@ mod target {
         loop {
             let now = clock_get().unwrap_or(0);
             libtoren::hwlog::refresh(now);
-            let until = now.saturating_add(touchpad::WATCHDOG_NS);
+            pointer.tick(now);
+            // The button of a tap is let go in time, and the line is not judged by that.
+            let until = now
+                .saturating_add(touchpad::WATCHDOG_NS)
+                .min(pointer.deadline());
             let fired = match Notification(line.handle()).wait(Deadline::At(until.max(1))) {
                 Ok(bits) => bits & LINE_BIT != 0,
                 Err(libtoren::Error::TimedOut) => false,
@@ -534,7 +610,9 @@ mod target {
                     }
                 }
             }
-            libtoren::hwlog::refresh(c.bus.now());
+            let now = c.bus.now();
+            pointer.tick(now);
+            libtoren::hwlog::refresh(now);
             c.bus.sleep(touchpad::interval(empty));
         }
     }

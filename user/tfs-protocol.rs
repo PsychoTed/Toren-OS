@@ -71,6 +71,10 @@ pub const TREE: u32 = 14;
 /// As `TREE`, but the client changes nothing: tree ops that would get `ERR_DENIED`. For programs and what they share
 /// (ADR-0065).
 pub const TREE_TO_READ: u32 = 70;
+/// `u8` length and the path of the own folder of the app that gets the tree, `u8` 1 if it is only to be read, else 0, and the path: as `TREE`
+/// or `TREE_TO_READ`. What the app reads stays in memory when it ends, until somebody else needs the memory, and the next tree for it gets
+/// that from there. Two apps never have the same own folder, or one could find out what the other reads (ADR-0066).
+pub const TREE_FOR_APP: u32 = 82;
 /// 16 bytes, chosen at random by the client, and `u8` 1 if the tree is only to be read, else 0: as `TREE`, for the user's home. The settings, the apps' own folders and the trash
 /// are not in it, and nothing can get their names there. It is closed at first: until `OPEN_HOME` every request but
 /// `TREE_RELEASE` gets `ERR_DENIED`. `ERR_EXISTS`: another tree has that key.
@@ -208,6 +212,11 @@ pub const SYSTEM_CHECK: u32 = 80;
 /// Only through `tfs-apps` as `updater`. Empty. Reply: `u32`, the highest security version that has worked on this
 /// computer, 0 if there is none yet: a system with a lower one is not installed (ADR-0058). `ERR_LOCKED`, `ERR_NOT_KEPT`.
 pub const LOWEST_SECURITY: u32 = 81;
+/// Only through `tfs-apps` as the program that looks for updates, which has nothing else. Empty: what it has kept
+/// (ADR-0058, `toren_update::watch`), [`UPDATE_NOTES_LEN`] bytes that are 0 if there is none. With so many bytes: keep them
+/// instead. Reply: empty. `ERR_LOCKED`, `ERR_NOT_KEPT`.
+pub const UPDATE_NOTES: u32 = 83;
+pub const UPDATE_NOTES_LEN: usize = 16;
 /// Path op on the `tfs` endpoint, for the desktop's start. Path of a file in `/system/assets`. Reply: `u64`, the
 /// size of the user's file that is shown there, or 0: the original is.
 pub const SYSTEM_OWN: u32 = 74;

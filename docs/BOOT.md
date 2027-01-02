@@ -47,9 +47,9 @@ Without a key the ISO is the same as before.
 - **Never sign a Limine without the hash of its configuration.** With Secure Boot on, such a Limine starts any kernel from any
   `limine.conf` (tried). The signature would then be a way past Secure Boot on every computer that trusts the key. The tool cannot
   make one, and stops at every option in `limine.conf` that it does not know.
-- **Signed images use Limine 12.12.0,** fixed by its SHA-256. Limine 11.4.1, which all other images still use, leaves a module with a hash
-  in memory that it hands back to the system. The kernel then rightly refuses the module, and Toren has no shell. Limine 12 also refuses
-  every file without a hash when Secure Boot is on.
+- **Limine 12 refuses every file without a hash** when Secure Boot is on and it has the hash of its configuration. All images, signed or
+  not, have the same Limine, fixed by its SHA-256 (`LIMINE_SHA256` in the `Makefile`). `tools/secure_boot.py` signs that version and no other:
+  whoever changes it reads first how the new one handles hashes.
 - **An old signed ISO stays valid.** Nothing yet refuses a version with a known hole (see "Anti-rollback").
 - **The key** is any RSA-2048 key with its certificate, which is what firmware in general accepts. Who keeps Toren's own is not
   decided. Toren has none, and no computer's firmware has been changed.
@@ -285,7 +285,7 @@ other cores and taken ownership of the console.
 
 ### Diagnosing an x86 boot stall
 
-The Limine menu includes **boot trace**, **boot trace, PCI off** and
+The folder **More** in the start menu has **boot trace**, **boot trace, PCI off** and
 **boot trace, BSP only**. These entries boot the built-in console without
 loading the optional user program modules. Use the full trace first and
 record the last line, then try the relevant bypass independently.
@@ -295,10 +295,14 @@ record the last line, then try the relevant bypass independently.
   config-space access for a BDF and the BAR inventory of each function.
 - `original` (the entry **without my changes**, a normal boot to the desktop) shows and uses the system's own files instead of the ones the
   user has put in their place ([ADR-0064](adr/0064-changing-system-files.md)). The changes stay on the disk.
-- `hwlog` (the entry **hardware log**, a normal boot) shows the lines of the hardware log on the
+- `hwlog` (in the entry **Log issues**, a normal boot to the shell) shows the lines of the hardware log on the
   screen, each beginning with `hw`. The log itself (`log hw`) is on in every boot unless
   it is turned off in Settings, and here always: what the kernel and the drivers do with the hardware, step by step
   ([ADR-0046](adr/0046-logs-for-crashes-the-system-and-the-hardware.md)).
+- `log-start` (the entry **Log issues**) makes the first shell do `log save` by itself, 15 seconds after it started, and once more
+  before `shutdown` and `reboot`. The file goes to the partition `TOREN-LOGS` of the USB stick, which `make iso` puts behind the
+  system (`tools/iso-logs.sh`) and which is only there if the stick was written as an image. A start that stops before the shell
+  writes nothing: then the last lines on the screen are what there is.
 - `pci=off` skips enumeration and BAR inventory. Devices are unavailable
   through the PCI driver interface in this mode.
 - `iommu=off` leaves the IOMMUs off, for a computer whose firmware describes them wrongly. `security` and `hwinfo` show it.
@@ -331,8 +335,8 @@ when PS/2 is disabled.
 
 ### USB keyboard boot probe
 
-On x86, choose **Toren OS (USB keyboard test)** with the USB receiver
-connected before power-on. When Toren displays **press and release a key
+On x86, put `usb-keyboard-probe` last on the `cmdline` line of **Toren OS (boot trace)** (E in the start
+menu edits an entry for one start, F10 starts it), with the USB receiver connected before power-on. When Toren displays **press and release a key
 now**, use the keyboard during the ten-second window. **USB probe:
 keyboard input confirmed** verifies a boot keyboard report through the
 first enumerated xHCI controller. The probe prints device and endpoint

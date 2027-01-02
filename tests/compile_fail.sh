@@ -19,6 +19,10 @@ WORK=build/compile-fail
 rm -rf "$WORK" && mkdir -p "$WORK"
 cp -r kernel "$WORK/kernel"
 rm -rf "$WORK/kernel/target"
+# The crates beside it that it is built with.
+for crate in $(sed -n 's/.*path = "\.\.\/\([^"]*\)".*/\1/p' kernel/Cargo.toml); do
+    mkdir -p "$WORK/$(dirname "$crate")" && cp -r "$crate" "$WORK/$crate" || exit 1
+done
 cp rust-toolchain.toml "$WORK/"
 # Own target directory reused between runs (dependencies are built once).
 export CARGO_TARGET_DIR="$PWD/build/compile-fail-target"

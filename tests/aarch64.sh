@@ -12,7 +12,7 @@ set -u
 cd "$(dirname "$0")/.."
 
 AAVMF=${AAVMF:-/usr/share/qemu-efi-aarch64/QEMU_EFI.fd}
-LIMINE_DIR=${LIMINE_DIR:-vendor/limine}
+LIMINE_DIR=${LIMINE_DIR:-vendor/limine-12.13.0}
 TIMEOUT=${TEST_TIMEOUT:-90}
 JOBS=${TEST_JOBS:-$(nproc 2>/dev/null || echo 2)}
 FILTER=${TEST_FILTER:-}

@@ -97,7 +97,8 @@ through `settings-read`; importing a theme will go to a worker that can only sav
 service, never the general `settings` endpoint. The pages Appearance, Display, Date and time, and Logs are in `apps/settings`:
 Logs asks a log worker to turn the hardware log on or off and to save the logs on a USB stick, and
 never sees what is in them ([ADR-0046](adr/0046-logs-for-crashes-the-system-and-the-hardware.md)).
-Date and time asks the same worker to save the user's time zone ([ADR-0057](adr/0057-time-zones-in-the-programs.md)).
+Date and time asks the same worker to save the user's time zone ([ADR-0057](adr/0057-time-zones-in-the-programs.md)),
+and Updates whether Toren looks for a newer version by itself ([ADR-0058](adr/0058-updates-without-erasing-the-disk.md)).
 
 ### Files
 

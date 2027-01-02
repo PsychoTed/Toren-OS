@@ -83,6 +83,7 @@ pub enum Key {
     SecurityThreads = 48,
     SecurityBarrier = 49,
     SecurityBranches = 50,
+    UpdatesCheck = 51,
 }
 
 /// A movable desktop component (ADR-0028 section 6).
@@ -351,6 +352,8 @@ pub enum Value {
     Threads(Threads),
     Barrier(Barrier),
     Branches(Branches),
+    /// Whether Toren looks for updates by itself (ADR-0058).
+    UpdatesCheck(bool),
     /// `sound.volume`, in percent: how loud sound is after a start (docs/SOUND.md).
     SoundVolume(u8),
     /// `sound.muted`: whether it is off after a start.
@@ -482,7 +485,7 @@ pub fn auto_scale(width: u32, height: u32, (width_cm, height_cm): (u8, u8)) -> u
 }
 
 impl Key {
-    pub const ALL: [Self; 51] = [
+    pub const ALL: [Self; 52] = [
         Self::Language,
         Self::Theme,
         Self::LayoutLocked,
@@ -534,6 +537,7 @@ impl Key {
         Self::SecurityThreads,
         Self::SecurityBarrier,
         Self::SecurityBranches,
+        Self::UpdatesCheck,
     ];
 
     /// The component whose placement this key stores.
@@ -560,6 +564,7 @@ impl Key {
             Self::SecurityThreads => "security.threads",
             Self::SecurityBarrier => "security.barrier",
             Self::SecurityBranches => "security.branches",
+            Self::UpdatesCheck => "updates.check",
             Self::SoundVolume => "sound.volume",
             Self::SoundMuted => "sound.muted",
             Self::Keymap => "input.keymap",
@@ -612,6 +617,7 @@ impl Key {
             self,
             Self::LayoutLocked
                 | Self::HardwareLog
+                | Self::UpdatesCheck
                 | Self::SoundVolume
                 | Self::SoundMuted
                 | Self::RepeatDelay
@@ -631,6 +637,7 @@ impl Key {
         match self {
             Self::Language
             | Self::HardwareLog
+            | Self::UpdatesCheck
             | Self::TimeZone
             | Self::HardwareClock
             | Self::NetworkCards
@@ -664,6 +671,8 @@ impl Key {
             Self::SecurityThreads => Value::Threads(Threads::Unknown),
             Self::SecurityBarrier => Value::Barrier(Barrier::Unknown),
             Self::SecurityBranches => Value::Branches(Branches::Unknown),
+            // The installer asks.
+            Self::UpdatesCheck => Value::UpdatesCheck(false),
             Self::SoundVolume => Value::SoundVolume(60),
             Self::SoundMuted => Value::SoundMuted(false),
             Self::DockPins => Value::DockPins(Pins::DEFAULT),
@@ -711,6 +720,7 @@ impl Key {
             (Self::SecurityBarrier, 0) => Value::Barrier(Barrier::Unknown),
             (Self::SecurityBarrier, 1) => Value::Barrier(Barrier::On),
             (Self::SecurityBarrier, 2) => Value::Barrier(Barrier::Off),
+            (Self::UpdatesCheck, 0 | 1) => Value::UpdatesCheck(raw == 1),
             (Self::SecurityBranches, 0) => Value::Branches(Branches::Unknown),
             (Self::SecurityBranches, 1) => Value::Branches(Branches::All),
             (Self::SecurityBranches, 2) => Value::Branches(Branches::Guard),
@@ -743,8 +753,14 @@ impl Key {
         let raw = match (self, text) {
             (Self::Language, "en") | (Self::Theme, "night") => 0,
             (Self::Language, "sv") | (Self::Theme, "day") => 1,
-            (Self::LayoutLocked | Self::HardwareLog | Self::SoundMuted, "false") => 0,
-            (Self::LayoutLocked | Self::HardwareLog | Self::SoundMuted, "true") => 1,
+            (
+                Self::LayoutLocked | Self::HardwareLog | Self::SoundMuted | Self::UpdatesCheck,
+                "false",
+            ) => 0,
+            (
+                Self::LayoutLocked | Self::HardwareLog | Self::SoundMuted | Self::UpdatesCheck,
+                "true",
+            ) => 1,
             (Self::Theme, "high-contrast") | (Self::Language, "auto") => 2,
             (Self::Keymap, name) => Keymap::ALL
                 .iter()
@@ -796,6 +812,7 @@ impl Value {
             Self::Threads(_) => Key::SecurityThreads,
             Self::Barrier(_) => Key::SecurityBarrier,
             Self::Branches(_) => Key::SecurityBranches,
+            Self::UpdatesCheck(_) => Key::UpdatesCheck,
             Self::SoundVolume(_) => Key::SoundVolume,
             Self::SoundMuted(_) => Key::SoundMuted,
             Self::Keymap(_) => Key::Keymap,
@@ -815,7 +832,10 @@ impl Value {
         match self {
             Self::Language(language) => language as u32,
             Self::Theme(theme) => theme as u32,
-            Self::LayoutLocked(on) | Self::HardwareLog(on) | Self::SoundMuted(on) => u32::from(on),
+            Self::LayoutLocked(on)
+            | Self::HardwareLog(on)
+            | Self::SoundMuted(on)
+            | Self::UpdatesCheck(on) => u32::from(on),
             Self::TimeZone(zone) => zone.raw().into(),
             Self::HardwareClock(clock) => clock as u32,
             Self::NetworkCards(cards) => cards as u32,
@@ -848,9 +868,10 @@ impl fmt::Display for Value {
             Self::Theme(Theme::Night) => text.write_str("night"),
             Self::Theme(Theme::Day) => text.write_str("day"),
             Self::Theme(Theme::HighContrast) => text.write_str("high-contrast"),
-            Self::LayoutLocked(value) | Self::HardwareLog(value) | Self::SoundMuted(value) => {
-                value.fmt(text)
-            }
+            Self::LayoutLocked(value)
+            | Self::HardwareLog(value)
+            | Self::SoundMuted(value)
+            | Self::UpdatesCheck(value) => value.fmt(text),
             Self::TimeZone(zone) => text.write_str(zone.name()),
             Self::HardwareClock(HardwareClock::Utc) => text.write_str("utc"),
             Self::HardwareClock(HardwareClock::Local) => text.write_str("local"),

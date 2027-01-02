@@ -770,6 +770,161 @@ fn the_server_can_hang_up_at_any_file() {
     }
 }
 
+/// Every file that an installation asks for after the lists.
+fn fetched(asked: Vec<String>) -> Vec<String> {
+    let is_list = |path: &String| path.starts_with("summary");
+    asked.into_iter().filter(|path| !is_list(path)).collect()
+}
+
+/// Nothing that came whole is fetched again, except the file that says what there is.
+#[test]
+fn an_attempt_goes_on_where_the_last_one_ended() {
+    let mut whole = Memory::new();
+    let (_, all) = with(&mut whole, Files::default(), |p| {
+        p.install(HELLO, &mut |_| ()).unwrap()
+    });
+    let all = fetched(all);
+    let mut kept = 0;
+    for ends in 0.. {
+        let mut disk = Memory::new();
+        let server = Files {
+            ends: Some(ends),
+            ..Files::default()
+        };
+        let (result, before) = with(&mut disk, server, |p| p.install(HELLO, &mut |_| ()));
+        if result.is_ok() {
+            break;
+        }
+        // The service does this after each failure.
+        with(&mut disk, Files::default(), |p| p.clean()).0.unwrap();
+        let (result, after) = with(&mut disk, Files::default(), |p| {
+            p.install(HELLO, &mut |_| ())
+        });
+        assert_eq!(result, Ok(true));
+        let (before, after) = (fetched(before), fetched(after));
+        for path in &all {
+            let times = before.iter().chain(&after).filter(|p| *p == path).count();
+            assert!(
+                times == 1 || times == 2 && path.ends_with("superblock"),
+                "{path} after {ends}"
+            );
+        }
+        kept += usize::from(before.len() + after.len() > all.len());
+        assert_eq!(disk.show(), whole.show(), "after {ends}");
+    }
+    assert!(kept > 1, "{kept}");
+}
+
+/// What an interrupted attempt left, and the files that it had asked for.
+fn interrupted() -> (Memory, Vec<String>) {
+    let (_, all) = with(&mut Memory::new(), Files::default(), |p| {
+        p.install(HELLO, &mut |_| ()).unwrap()
+    });
+    for ends in (0..all.len()).rev() {
+        let mut disk = Memory::new();
+        let server = Files {
+            ends: Some(ends),
+            ..Files::default()
+        };
+        let (result, asked) = with(&mut disk, server, |p| p.install(HELLO, &mut |_| ()));
+        assert_eq!(result, Err(Error::Server(1)));
+        if below(&disk, "/.new").iter().any(|l| l.ends_with("/came")) {
+            return (disk, asked);
+        }
+    }
+    panic!("nothing was kept");
+}
+
+#[test]
+fn what_came_stays_three_days() {
+    let day = 24 * 60 * 60;
+    for (now, stays) in [
+        (NOW + 2 * day, true),
+        (0, true),
+        (NOW + 4 * day, false),
+        (NOW - 1, false),
+    ] {
+        let (mut disk, _) = interrupted();
+        let cleaned = with(&mut disk, Files::default(), |p| {
+            p.now = now;
+            p.clean()
+        });
+        cleaned.0.unwrap();
+        assert_eq!(!below(&disk, "/.new").is_empty(), stays, "{now}");
+    }
+    // At once if the user does not want it, or if something needs the room.
+    let (mut disk, _) = interrupted();
+    with(&mut disk, Files::default(), |p| p.forget()).0.unwrap();
+    assert!(below(&disk, "/.new").is_empty());
+    let (mut disk, _) = interrupted();
+    disk.free = 0;
+    let result = install(&mut disk, HELLO);
+    assert!(matches!(result, Err(Error::NoSpace(1..))));
+    assert!(below(&disk, "/.new").is_empty());
+}
+
+/// Another app can be installed in between. It goes on with what came of the runtime that they share.
+#[test]
+fn what_came_is_for_every_app() {
+    let (mut disk, before) = interrupted();
+    let (result, after) = with(&mut disk, Files::default(), |p| {
+        p.install(OTHER, &mut |_| ())
+    });
+    assert_eq!(result, Ok(true));
+    assert!(below(&disk, "/.new").is_empty());
+    for path in fetched(after) {
+        let is_new = path.ends_with("superblock") || !before.contains(&path);
+        assert!(is_new, "{path}");
+    }
+
+    // What came of something that it does not need stays.
+    let (mut disk, _) = interrupted();
+    let new = (&mut disk).lookup(0, ".new").unwrap().unwrap();
+    let name = (&mut disk).list(new).unwrap().remove(0).0;
+    (&mut disk).rename(new, &name, new, "0123").unwrap();
+    let left = below(&disk, "/.new");
+    assert_eq!(install(&mut disk, OTHER), Ok(true));
+    assert_eq!(below(&disk, "/.new"), left);
+}
+
+/// A record or a file that is not what it was is not gone on with.
+#[test]
+fn what_came_is_used_only_if_it_is_whole() {
+    let mut whole = Memory::new();
+    assert_eq!(install(&mut whole, HELLO), Ok(true));
+    let (disk, _) = interrupted();
+    let files: Vec<_> = below(&disk, "/.new")
+        .into_iter()
+        .filter(|line| !line.starts_with('d'))
+        .map(|line| line.split(' ').nth(1).unwrap().to_string())
+        .collect();
+    assert!(files.len() > 1, "{files:?}");
+    for file in files {
+        for is_gone in [false, true] {
+            let (mut disk, _) = interrupted();
+            let (place, name) = file.rsplit_once('/').unwrap();
+            let mut folder = (&mut disk).lookup(0, ".new").unwrap().unwrap();
+            for part in place.split('/').skip(1) {
+                folder = (&mut disk).lookup(folder, part).unwrap().unwrap();
+            }
+            if is_gone {
+                (&mut disk).remove(folder, name).unwrap();
+            } else if place.ends_with("/came") {
+                let record = (&mut disk).lookup(folder, name).unwrap().unwrap();
+                let Thing::File(_, data) = disk.thing(record) else {
+                    panic!("not a file");
+                };
+                let middle = data.len() / 2;
+                data[middle] ^= 4;
+            } else {
+                continue;
+            }
+            assert_eq!(install(&mut disk, HELLO), Ok(true), "{file}");
+            assert_eq!(disk.show(), whole.show(), "{file}");
+        }
+    }
+}
+
 #[test]
 fn nothing_that_was_changed_is_installed() {
     let (_, asked) = with(&mut Memory::new(), Files::default(), |p| {

@@ -148,6 +148,10 @@ linux-file-no-libraries = { $app } behöver bibliotek som inte finns här. De f�
 # Användarens egna systemfiler används inte: skrivbordet varade två gånger inte en minut med dem (ADR-0064).
 system-files-skipped = Dina egna systemfiler används inte: skrivbordet stannade två gånger. Se System i Filer.
 
+# Toren looks for updates by itself (ADR-0058). { $app } is the version, and then a number of days over 30.
+update-found = Toren OS { $app } finns att hämta. Se Uppdateringar i Inställningar.
+update-blind = Toren har inte kunnat leta efter uppdateringar på { $app } dagar. Se Uppdateringar i Inställningar.
+
 # The Wi-Fi panel under the tray's network icon. The name of the network comes after wifi-joined and wifi-joining, and under wifi-password.
 wifi-no-service = Wi-Fi finns inte på den här datorn
 wifi-broken = Wi-Fi-tjänsten svarar inte

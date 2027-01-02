@@ -25,11 +25,13 @@ cargo install --quiet --locked --root "$tools" bindgen-cli@0.73.2 cbindgen@0.29.
 PATH=$tools/python/bin:$tools/bin:/usr/lib/llvm-19/bin:$PATH
 export PATH SOURCE_DATE_EPOCH=1767225600 LC_ALL=C
 
+# Without valgrind and libunwind, which Mesa otherwise takes when they are installed: the driver must not depend on the computer.
 # Mesa's build fetches the crates that NVK's compiler uses, with the checksums in its own source.
 map="-ffile-prefix-map=$src=. -ffile-prefix-map=$build=."
 rust="--remap-path-prefix=$src=.,--remap-path-prefix=$build=."
 if ! { meson setup "$build" "$src" --buildtype=release -Dc_args="$map" -Dcpp_args="$map" -Drust_args="$rust" \
     -Dvulkan-drivers=nouveau -Dgallium-drivers= -Dplatforms= -Dglx=disabled -Degl=disabled -Dgbm=disabled -Dopengl=false \
+    -Dvalgrind=disabled -Dlibunwind=disabled \
     -Dgles1=disabled -Dgles2=disabled -Dllvm=enabled -Dshared-llvm=enabled -Dvideo-codecs= -Dvulkan-layers= -Dtools= &&
     ninja -C "$build" -j"${JOBS:-$(nproc)}" src/nouveau/vulkan/libvulkan_nouveau.so; } >"$out/build.log" 2>&1; then
     tail -40 "$out/build.log"

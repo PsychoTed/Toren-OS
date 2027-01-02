@@ -20,8 +20,8 @@ use libtoren::{
 use noto_sans_mono_bitmap::{FontWeight, RasterHeight, get_raster};
 use toren_gui::{CloseDecision, WindowControl};
 use toren_gui_proto::{
-    ClientEvent, ClientMessage, CompositorEvent, CompositorMessage, Damage, MAX_ENCODED, Rejection,
-    toolkit::WindowEndpoint,
+    ClientEvent, ClientMessage, CompositorEvent, CompositorMessage, Damage, MAX_ENCODED,
+    PointerShape, Rejection, toolkit::WindowEndpoint,
 };
 use toren_keymap::Layout;
 
@@ -389,6 +389,11 @@ fn run_window(
 ) -> Result<(), Error> {
     let mut window = WindowEndpoint::new(ep, 0);
     window.set_title("Terminal").map_err(window_error)?;
+    // All of it is text.
+    if request(ep, ClientEvent::SetPointer(PointerShape::Text))? != CompositorEvent::StateRequested
+    {
+        return Err(Error::InvalidArgument);
+    }
     active.register(ep)?;
     if request(ep, ClientEvent::ReadKey)? != CompositorEvent::Rejected(Rejection::NoEvent) {
         return Err(Error::InvalidArgument);

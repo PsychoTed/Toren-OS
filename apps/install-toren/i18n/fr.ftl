@@ -141,6 +141,9 @@ program-games = Jeux Windows
 program-games-hint = Proton, dont beaucoup de jeux Windows ont besoin. Environ 700 Mo à récupérer.
 program-browser = Navigateur web
 program-browser-hint = Firefox. Environ 300 Mo à récupérer.
+# On the same page, ticked from the start (ADR-0058).
+updates = Chercher les mises à jour tout seul
+updates-hint = Toren demande à GitHub une fois par jour quelle est la dernière version, et le dit s’il y en a une plus récente. Rien n’est installé tout seul. Vous pouvez changer cela dans les Paramètres.
 password-page = Mot de passe
 encrypted = Chiffré (recommandé)
 not-encrypted = Non chiffré

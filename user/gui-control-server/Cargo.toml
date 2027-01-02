@@ -36,6 +36,7 @@ skrifa = { version = "=0.50.0", default-features = false, features = ["std"] }
 libtoren = { path = "../libtoren" }
 toren-ask = { path = "../toren-ask" }
 toren-settings = { path = "../toren-settings" }
+toren-update = { path = "../toren-update" }
 toren-gui-proto = { path = "../../gui/proto" }
 toren-keymap = { path = "../../gui/keymap" }
 [target.'cfg(target_os = "none")'.dependencies]

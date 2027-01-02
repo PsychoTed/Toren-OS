@@ -21,6 +21,7 @@
 pub mod notice;
 #[cfg(feature = "sign")]
 mod sign;
+pub mod watch;
 #[cfg(feature = "sign")]
 pub use sign::{NoticeSecret, SecretKey};
 

@@ -116,6 +116,9 @@ mod secure_places;
 mod unlock_view;
 #[cfg(target_os = "none")]
 mod unlock_worker;
+#[cfg(any(target_os = "none", test))]
+#[cfg_attr(test, allow(dead_code))]
+mod update_note;
 #[cfg(target_os = "none")]
 mod volume_paint;
 #[cfg(any(target_os = "none", test))]
@@ -243,7 +246,7 @@ mod target {
     };
     use toren_gui_proto::{
         ClientEvent, ClientMessage, CompositorEvent, Damage, Output, PickKind, PointerButton,
-        Rejection, SizeSpec, Title, WindowAction, WindowState,
+        PointerShape, Rejection, SizeSpec, Title, WindowAction, WindowState,
     };
     use toren_keymap::Layout;
     use toren_settings::AutoHide as AutoHideMode;
@@ -422,12 +425,18 @@ mod target {
             .is_some()
             .then(|| start.capability("sound"))
             .flatten();
+        // What there is to say about updates (ADR-0058 section 8).
+        let updates = pixels
+            .managed
+            .is_some()
+            .then(|| start.capability("updates"))
+            .flatten();
         serve(
             connections,
             input,
             (launcher, installed),
             (power, files, layout),
-            [settings, wifi, sound],
+            [settings, wifi, sound, updates],
             [powerbox, windows],
             &mut pixels,
         )
@@ -517,6 +526,7 @@ mod target {
             drawn_pointer: None,
             desktop,
             titles: Slots::new(),
+            shapes: Slots::new(),
             pending_titles: Slots::new(),
             title_after: Slots::new(),
             menu: launcher.map(|_| {
@@ -695,7 +705,7 @@ mod target {
         input: Option<Handle>,
         (launcher, installed): (Option<Endpoint>, Option<Handle>),
         (power, files, layout): (Option<Handle>, Option<UnlockWays>, Layout),
-        [settings, wifi, sound]: [Option<Handle>; 3],
+        [settings, wifi, sound, updates]: [Option<Handle>; 4],
         [powerbox, windows]: [Option<OwnedHandle>; 2],
         pixels: &mut NativePixels<'_>,
     ) -> Result<(), SessionError> {
@@ -765,6 +775,11 @@ mod target {
             }
             worker.ok()
         });
+        if let Some(service) = updates
+            && super::update_note::start(service, notification).is_err()
+        {
+            let _ = debug_write("gui-control-server: no word about updates (worker)\n");
+        }
         if wifi.is_none()
             && let Some(managed) = pixels.managed.as_deref_mut()
         {
@@ -880,7 +895,12 @@ mod target {
                 let notice_deadline = if trusted.get() {
                     None
                 } else {
-                    pixels.expire_notice()?
+                    let deadline = pixels.expire_notice()?;
+                    if pixels.say_update()? {
+                        pixels.expire_notice()?
+                    } else {
+                        deadline
+                    }
                 };
                 let trial_deadline = if trusted.get() {
                     None
@@ -4637,6 +4657,8 @@ mod target {
         drawn_pointer: Option<(Point, Shape)>,
         desktop: super::desktop::Desktop,
         titles: Slots<Option<Title>>,
+        /// What each window wants the pointer to look like over its content.
+        shapes: Slots<PointerShape>,
         pending_titles: Slots<Option<Title>>,
         title_after: Slots<u64>,
         menu: Option<Menu>,
@@ -4737,6 +4759,7 @@ mod target {
         /// The layout is last, as `make_tables` says, and the desktop's tables after those that they are filled from.
         fn make_room(&mut self, windows: usize) -> Result<(), NoRoom> {
             self.titles.make_room(windows)?;
+            self.shapes.make_room(windows)?;
             self.pending_titles.make_room(windows)?;
             self.title_after.make_room(windows)?;
             self.started_from.make_room(windows)?;
@@ -5116,15 +5139,7 @@ mod target {
                 self.pointer.reset();
             }
             let at = |slot: usize| self.layout.relative(slot).map(|(x, y)| At { slot, x, y });
-            let menu_open = self.wifi.is_open()
-                || self.volume.is_open()
-                || self.popup.is_open()
-                || self.menu.as_ref().is_some_and(|menu| menu.visible);
-            let under = self
-                .layout
-                .content_under()
-                .filter(|_| !menu_open)
-                .and_then(at);
+            let under = self.content_under().and_then(at);
             let grabbed = self.pointer.grabbed().and_then(at);
             for (target, event) in route(&mut self.pointer, under, grabbed)
                 .into_iter()
@@ -5136,6 +5151,15 @@ mod target {
                     connection.client.pointer(x, y, event);
                 }
             }
+        }
+
+        /// The window whose content hears the pointer where it is.
+        fn content_under(&self) -> Option<usize> {
+            let menu_open = self.wifi.is_open()
+                || self.volume.is_open()
+                || self.popup.is_open()
+                || self.menu.as_ref().is_some_and(|menu| menu.visible);
+            self.layout.content_under().filter(|_| !menu_open)
         }
 
         /// Desktop component rects whose move needs a repaint, including
@@ -5397,8 +5421,16 @@ mod target {
         }
 
         fn pointer(&self) -> (Point, Shape) {
-            let shape = Shape::new(self.layout.resize_cursor());
-            (self.layout.cursor(), shape)
+            let cursor = self.layout.cursor();
+            let shape = match Shape::new(self.layout.resize_cursor()) {
+                // Only over its own content does a window have a say: never over the dock or a dialog of Toren.
+                Shape::Arrow if self.trial.is_none() && !self.desktop.over_dock(cursor) => {
+                    let over = self.content_under();
+                    over.map_or(Shape::Arrow, |slot| self.shapes[slot].into())
+                }
+                shape => shape,
+            };
+            (cursor, shape)
         }
     }
 
@@ -6500,6 +6532,40 @@ mod target {
             Ok(())
         }
 
+        /// Say what there is to say about updates, when nothing else is in the way: not over a film. Returns whether it did.
+        fn say_update(&mut self) -> Result<bool, Error> {
+            use super::update_note::{BLIND, NEWER, SHOW_NS, waiting};
+            use core::fmt::Write;
+            use toren_update::watch::Status;
+            let status = waiting(false);
+            let is_free = |managed: &Managed| {
+                managed.notice.is_none() && managed.layout.fullscreen_top().is_none()
+            };
+            if status == Status::Quiet || !self.managed.as_deref().is_some_and(is_free) {
+                return Ok(false);
+            }
+            let mut what = TextLine {
+                bytes: [0; 64],
+                len: 0,
+            };
+            let message = match waiting(true) {
+                Status::Quiet => return Ok(false),
+                Status::Newer(version) => {
+                    let _ = write!(what, "{version}");
+                    NEWER
+                }
+                Status::Blind(days) => {
+                    let _ = write!(what, "{days}");
+                    BLIND
+                }
+            };
+            self.show_notice(message, what.as_str(), SHOW_NS, true)?;
+            let _ = debug_write("gui-desktop: says ");
+            let _ = debug_write(message);
+            let _ = debug_write("\n");
+            Ok(true)
+        }
+
         /// Hide the notice once its time is up, and say that an app starts when no other notice is in the way. Returns when
         /// to look again.
         fn expire_notice(&mut self) -> Result<Option<u64>, Error> {
@@ -6622,6 +6688,7 @@ mod target {
                     }
                     managed.started.closed(slot);
                     managed.titles[slot] = None;
+                    managed.shapes[slot] = PointerShape::Arrow;
                     managed.pending_titles[slot] = None;
                     managed.title_after[slot] = 0;
                     managed.trusted[slot] = false;
@@ -6668,6 +6735,13 @@ mod target {
 
         fn output(&self, index: usize) -> Option<Output> {
             self.displays.get(index).map(Display::output)
+        }
+
+        fn set_pointer(&mut self, client: u64, shape: PointerShape) -> Result<(), Error> {
+            if let Some(managed) = self.managed.as_mut() {
+                managed.shapes[client as usize] = shape;
+            }
+            self.sync_pointer()
         }
 
         fn set_title(&mut self, client: u64, title: Title) -> Result<(), Error> {

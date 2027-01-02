@@ -131,6 +131,7 @@ pub enum Msg {
     Join,
     /// [`GAMES`] or [`BROWSER`].
     Program(u8),
+    Updates,
     Next,
     Back,
     Again,
@@ -211,6 +212,8 @@ pub struct Setup<S> {
     pub network: Network,
     pub devices: Vec<Device>,
     pub programs: u8,
+    /// Look for a newer version by itself.
+    pub updates: bool,
     pub secrets: Option<Secrets>,
     /// Which words are asked for, from 0.
     pub asked_words: [usize; WORDS],
@@ -255,6 +258,8 @@ impl<S: System> Setup<S> {
             network: Network::default(),
             devices: Vec::new(),
             programs: 0,
+            // Ticked from the start (John, 2027-01-01): who does not want it unticks it.
+            updates: true,
             secrets: None,
             asked_words: [0; WORDS],
             state: State::default(),
@@ -980,6 +985,7 @@ impl<S: System> Setup<S> {
             zone: self.zone.name().into(),
             network: self.network.kept(),
             programs: self.programs,
+            updates: self.updates,
             code,
         };
         self.ask(Asked::Begin, Request::Start(order));
@@ -1118,6 +1124,10 @@ impl<S: System> App for Setup<S> {
             Msg::Join => self.join(),
             Msg::Program(which) => {
                 self.programs ^= which;
+                return Task::None;
+            }
+            Msg::Updates => {
+                self.updates = !self.updates;
                 return Task::None;
             }
             Msg::Next => self.next(),

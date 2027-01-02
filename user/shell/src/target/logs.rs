@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! The shell without a console: the log worker (ADR-0046 section 5, `kernel/src/log_worker.rs`).
 //! It turns the hardware log on or off, saves the logs and saves the settings of the clock
-//! (ADR-0057), the language and the keyboard layout for the Settings app, which can do none of it and gets no line of the logs. A file it saves is the one of `log save`.
+//! (ADR-0057), the language, the keyboard layout and the look for updates (ADR-0058) for the Settings app, which can do none of it and gets no line of the logs. A file it saves is the one of `log save`.
 
 use super::{Shell, arg};
 use libtoren::{Deadline, Endpoint, Error, Handle, Message, Notification, startup::Startup};
@@ -127,6 +127,7 @@ impl Shell {
             Request::Protection(threads, barrier, branches, cards) => {
                 Answer::Protection(self.protect(threads, barrier, branches, cards))
             }
+            Request::Updates(on) => Answer::Setting(self.keep(Value::UpdatesCheck(on))),
             Request::Security => Answer::Security(self.security_bits()),
             Request::Save => Answer::Save(match self.launcher.map(|l| self.write_log(l)) {
                 Some(Ok((Ok(()), name))) => Name::new(name.bytes()).ok_or(Trouble::Other),

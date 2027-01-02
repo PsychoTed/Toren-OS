@@ -17,12 +17,13 @@ mkdir -p "$src" "$out/root/usr/bin" "$out/root/usr/lib" "$out/root/etc"
 tar -xjf "$out/virglrenderer.tar.bz2" -C "$src" --strip-components=1
 patch -d "$src" -p1 --quiet <"$here/virglrenderer.patch"
 map="-ffile-prefix-map=$src=. -ffile-prefix-map=$out=."
-if ! { meson setup "$out/build" "$src" --prefix="$out/install" --libdir=lib --buildtype=release -Dvenus=true -Dplatforms=egl -Dc_args="$map" &&
-    ninja -C "$out/build" -j"${JOBS:-$(nproc)}" install; } >"$out/build.log" 2>&1; then
+# The library has the prefix in it, so that is the same everywhere.
+if ! { meson setup "$out/build" "$src" --prefix=/usr --libdir=lib --buildtype=release -Dvenus=true -Dplatforms=egl -Dc_args="$map" &&
+    DESTDIR=$out/install ninja -C "$out/build" -j"${JOBS:-$(nproc)}" install; } >"$out/build.log" 2>&1; then
     tail -20 "$out/build.log"
     exit 1
 fi
-install=$out/install
+install=$out/install/usr
 cc -O2 -I"$install/include/virgl" -o "$out/capset" "$here/capset.c" -L"$install/lib" -lvirglrenderer
 LD_LIBRARY_PATH=$install/lib "$out/capset" >"$out/root/etc/venus.capset"
 cp "$install/libexec/virgl_render_server" "$out/root/usr/bin/"

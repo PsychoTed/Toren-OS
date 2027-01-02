@@ -5,7 +5,7 @@ third-party components are used:
 
 |Component|Version|License|How it is used|
 |-|-|-|-|
-|[Limine](https://github.com/limine-bootloader/limine)|11.x (branch `v11.x-binary`)|BSD-2-Clause|Bootloader. Fetched during build to `vendor/limine` and placed in the ISO file. An ISO for Secure Boot has the binary release 12.12.0 instead (`vendor/limine-12.12.0`)|
+|[Limine](https://github.com/limine-bootloader/limine)|12.13.0 (binary release, fixed by its SHA-256)|BSD-2-Clause|Bootloader. Fetched during build to `vendor/limine-12.13.0` and placed in the ISO file|
 |[uefi](https://crates.io/crates/uefi) (rust-osdev, with `uefi-raw`, `uefi-macros`, `uguid`, `ptr_meta`, `bitflags`, `bit_field`, `log`, [`ucs2`](https://crates.io/crates/ucs2) 0.3.3)|0.42.0|MIT OR Apache-2.0, `ptr_meta` MIT, `ucs2` MPL-2.0 (used unchanged; its source is at the link)|UEFI calls in the program that starts a disk with Secure Boot, and in "Start Toren OS from the disk" on every ISO (`boot/selector`)|
 |[noto-sans-mono-bitmap](https://crates.io/crates/noto-sans-mono-bitmap)|0.4.0|The crate: MIT OR Apache-2.0. The font Noto Sans Mono: SIL Open Font License 1.1|Console font, baked into the kernel, and deterministic text in the GUI toolkit|
 |[linked\_list\_allocator](https://crates.io/crates/linked_list_allocator)|0.10.6|Apache-2.0 OR MIT|Heap allocator in the kernel|
@@ -40,6 +40,8 @@ third-party components are used:
 An image also carries the driver VM's guest: Linux, `wpa_supplicant` with its libraries and firmware from Marvell, Realtek, MediaTek, Qualcomm Atheros, Broadcom, Cypress and Intel, programs of their
 own that are not part of Toren. Their licenses are in `licenses/driver-vm.txt` on the image, and their source is published with
 them ([tools/driver-vm/licenses.txt](tools/driver-vm/licenses.txt)).
+The driver package for NVIDIA's cards is not in an image. It is published beside Toren in the same way, with Linux, Mesa, virglrenderer, libraries of Ubuntu's and NVIDIA's firmware
+([tools/driver-vm/licenses-graphics.txt](tools/driver-vm/licenses-graphics.txt)).
 
 `tools/x11` builds the X server for apps ([ADR-0077](docs/adr/0077-windows-of-x11-programs.md)): Xwayland (MIT) and
 xwayland-satellite (MPL-2.0), unchanged programs of their own. An image carries both. Their licenses are in `licenses/x11.txt` on the image, and

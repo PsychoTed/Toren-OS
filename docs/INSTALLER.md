@@ -45,6 +45,12 @@ runs" below, which gives whole-disk writes only to the install boot
 ([#646](https://github.com/PsychoTed/Toren-OS/issues/646)). The first entry is the
 desktop since 2027-01-01, with a graphical unlock screen ([user/README.md](../user/README.md), "Unlocking the disk at boot").
 
+**The start menu of the stick** (John, 2027-01-01) has five lines: Toren OS (the desktop, which starts by itself after 5 seconds),
+Toren OS (text), Log issues, and two folders that Enter opens. **Log issues** is the shell, and the whole start is written to the stick
+by itself ([BOOT.md](BOOT.md), `log-start`). **Install or update** has every entry of this document. **More** has the
+desktop in Swedish, the start without the user's changes to the system, and the entries for a computer where something does not
+work ([BOOT.md](BOOT.md), "Diagnosing an x86 boot stall"). An installed disk has the same menu without "Install or update".
+
 ## The EFI system partition
 
 (Since 2026-12-23 an installed disk also has two partitions for the system, see "Two system slots" below. What this
@@ -430,11 +436,12 @@ in the installer. `make update-file` makes it unsigned. The person with the key 
 are the files in [`user/updater/keys`](../user/updater/keys/README.md) when it was built: one since 2026-12-30.
 An older Toren has none and refuses every file, so the first one with the key is installed from a stick (`update` in the boot entry "Update Toren OS").
 
-**Is there a newer version?** `update check` in an ordinary boot asks GitHub, only when it is typed ([ADR-0058](adr/0058-updates-without-erasing-the-disk.md)
-section 8). `update-check` has the network and nothing else. It fetches one file of 72 KiB, the same for everybody, and believes it only if the
+**Is there a newer version?** With the setting `updates.check` on, Toren asks by itself once a day beside the desktop, and is
+silent when there is none. `update check` in an ordinary boot asks GitHub at once
+([ADR-0058](adr/0058-updates-without-erasing-the-disk.md) section 8). `update-check` then has the network and nothing else. It fetches one file of 72 KiB, the same for everybody, and believes it only if the
 notice key signed the notice and the main key the version that it names. It follows GitHub's redirection only to GitHub's own servers over HTTPS.
 There is no notice key yet ([`user/updater/notice-keys`](../user/updater/notice-keys/README.md)), so today it says that it cannot check.
-The newest notice so far is not remembered yet.
+Beside the desktop it remembers the newest notice so far and believes no older one; `update check` does not yet.
 
 `update get` asks the same, downloads the newer version's update file into memory, and hands that to the kernel, which gives `updater` a copy that no
 program can write. What the shell or `update-check` writes afterwards changes nothing, so what was checked is what is installed. From there it goes the way of a
@@ -625,6 +632,8 @@ sections above describe. Both use the same installer, `user/installer`, with the
   does not answer. The list of apps comes first, so that the app library has something to show meanwhile, and Proton, by far the largest, last. Until a program is here, the Apps menu has it with "(being fetched)"
   after its name, and a click opens the app library, which says how far it is. The last page of the installer tells about this. What the user installs or removes meanwhile goes first. One that the user stops, or that
   does not exist any more, is not tried again.
+* **Updates:** on the same page is a box that is ticked from the start: whether the installed Toren looks for a newer version by itself, once a day (John, 2027-01-01; [ADR-0058](adr/0058-updates-without-erasing-the-disk.md) section 8).
+  The installer writes it as `updates.check` with the other settings. An installation by commands does not ask, and leaves it off; Settings has the switch.
 * **A USB disk and the stick itself:** "Install Toren OS on a USB disk" and "Set up Toren OS on this stick" open the same window, with one disk to choose and no driver for
   the disks inside the computer (the two sections below). The same entries with "(text)" have the commands. On the stick only the whole of it can be chosen, and the window says that the installer on it is erased.
 * Left to do: an account with a name; driver packages; updating is still text.
@@ -760,7 +769,10 @@ later without touching either.
    computer has at boot (the pool, and with it the saved layout, is still locked then).
 4. **Argon2id cost:** the kernel passes `argon2-kib` (half the free RAM, at most 1 GiB) and raises
    the installer's page limit as for `tfs-server`; the password slot uses the largest power of two
-   that fits, at most 1 GiB with 3 passes (at least 64 MiB, else the installer stops).
+   that fits, at most 1 GiB with 3 passes (at least 64 MiB, else the installer stops). On a USB disk or stick it is at most
+   256 MiB (John, 2027-01-01): such a disk is moved between computers, and one with less memory could not check the password at
+   all. Somebody who has the disk can therefore try passwords about four times faster than on a disk inside a computer with much
+   memory, so its password should be a long one, as the five suggested words are.
 5. **Console:** the shell lends its console to the installer (launcher op 8, ABI 0.31); the
    kernel puts the shell's binding back when the installer ends. The words and the password are
    wiped from the installer's memory after use; note that on a machine with a serial console

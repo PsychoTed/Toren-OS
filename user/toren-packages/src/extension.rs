@@ -95,7 +95,7 @@ impl<S: Server, D: Disk> Packages<'_, S, D> {
         new: &App<'_>,
         show: &mut dyn FnMut(Progress<'_>),
     ) -> Result<()> {
-        self.fetch_new(new, show)?;
+        let fetched = self.fetch_new(new, show)?;
         let kept = [APPS, id, own, EXTENSIONS, &extension.id];
         self.keep_only(&kept, "")?;
 
@@ -109,9 +109,9 @@ impl<S: Server, D: Disk> Packages<'_, S, D> {
             // An older one, or an empty folder that shows where it belongs.
             self.discard(&above, name)?;
         }
-        let (from, to) = (self.folder(&[NEW, TREE])?, self.folder(&above)?);
+        let (from, to) = (self.folder(&[NEW, &fetched, TREE])?, self.folder(&above)?);
         self.disk.rename(from, FILES, to, name)?;
-        let (from, to) = (self.folder(&[NEW])?, self.folder(&kept)?);
+        let (from, to) = (self.folder(&[NEW, &fetched])?, self.folder(&kept)?);
         self.disk.rename(from, TREE, to, &version(&new.commit))?;
         self.disk.save()
     }

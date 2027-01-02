@@ -14,7 +14,7 @@ use super::ranges::Range;
 use super::service::{SERVICE, Service, start_thread};
 use super::window::{Picked, ToplevelWindow, Wanted};
 use crate::app;
-use crate::pace::{self, PACE};
+use crate::pace::{PACE, REFRESH, Steps};
 use crate::picks::{self, Pick};
 use alloc::format;
 use alloc::string::String;
@@ -24,7 +24,7 @@ use toren_bus::portal::Answer;
 use toren_gui_proto::windows::{MAX_ENCODED, Request, Screen};
 use toren_linux::Server;
 use toren_linux::shared::{FromProgram, SentFile, Served};
-use toren_wayland::{Client, Content, Host, Rect, States, Types, Window, Wish};
+use toren_wayland::{Client, Content, Host, PointerShape, Rect, States, Types, Window, Wish};
 
 /// In the notification that the thread waits for: a program did something.
 pub const PROGRAMS: u64 = 1;
@@ -32,8 +32,6 @@ pub const PROGRAMS: u64 = 1;
 const DESKTOP: u64 = 2;
 /// So often in a row a program is read before the others get their turn.
 const TURNS: usize = 16;
-/// The refresh rate that programs are told, in thousandths of a hertz.
-const REFRESH: i32 = 60_000;
 
 libtoren::thread_entry!("linux_windows_entry", serve);
 
@@ -375,7 +373,7 @@ impl Program {
             log(&format!("a window was lost ({e:?})"));
             Gone
         };
-        let (mut was_shown, mut is_hidden) = (false, false);
+        let mut is_hidden = false;
         if let Some(window) = &mut open.window {
             let news = window.look(now).map_err(lost)?;
             let has_focus = window.has_focus();
@@ -405,7 +403,6 @@ impl Program {
             if news.close {
                 self.client.ask_to_close(name);
             }
-            was_shown = news.shown;
         }
         // The menus that closed with the focus have changed the window.
         let Some((_, open)) = self.desk.open.get_mut(i) else {
@@ -419,23 +416,20 @@ impl Program {
             }
             again = again.into_iter().chain(window.owes()).min();
             if !window.is_idle() {
-                open.waits = None;
+                open.steps.stop();
                 return Ok(again);
             }
         }
         if !self.client.wants_drawn(name) {
-            open.waits = None;
+            open.steps.stop();
             return Ok(again);
         }
         // Nothing of it is on its way to the screen.
-        let due = pace::due(open.waits, now, is_hidden, was_shown);
-        open.waits = Some(due);
-        if due <= now {
-            open.waits = None;
+        let due = open.steps.next(now, is_hidden);
+        if due.is_none() {
             self.client.drawn(name, (now / 1_000_000) as u32);
-            return Ok(again);
         }
-        Ok(again.into_iter().chain([due]).min())
+        Ok(again.into_iter().chain(due).min())
     }
 
     /// Returns what that does to the clipboard.
@@ -467,7 +461,7 @@ struct Open {
     refused: bool,
     was_refused: bool,
     /// When the program is told to draw its next picture.
-    waits: Option<u64>,
+    steps: Steps,
     /// The dialog over it is over.
     picked: Option<Picked>,
 }
@@ -600,6 +594,12 @@ impl Host for Desk {
         // If the window is lost, the next look says so.
         let now = clock_get().unwrap_or(0);
         let _ = window.map(|window| window.ask_for(wish, now));
+    }
+
+    fn set_pointer(&mut self, window: Window, shape: PointerShape) {
+        let window = self.get(window).and_then(|open| open.window.as_mut());
+        // If the window is lost, the next look says so.
+        let _ = window.map(|window| window.set_pointer(shape));
     }
 
     fn copy(&mut self, types: Option<Types>) {

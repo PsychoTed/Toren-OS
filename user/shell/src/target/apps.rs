@@ -8,7 +8,7 @@
 use super::launch::program_and_args;
 use super::linux::{
     Arguments, Desktop, Failed, Folder, Home, Keyboard, Program, Programs, ask, make_folder,
-    needs_libraries, open_folder, open_tree, protocol, reach, read_given, starter,
+    needs_libraries, open_folder, open_for_app, open_tree, protocol, reach, read_given, starter,
 };
 use super::{NORMAL, RED, Shell, app_rights};
 use crate::downloads;
@@ -155,7 +155,7 @@ fn metadata<'b>(
 
 /// What draws with the graphics card for apps on this `runtime`, if it is installed.
 #[inline(never)]
-fn driver(tfs: Handle, runtime: &str) -> Result<Folder, Failed> {
+fn driver(tfs: Handle, own: &str, runtime: &str) -> Result<Folder, Failed> {
     let mut buf = [0; MAX_MESSAGE];
     let about = metadata(tfs, runtime, &mut buf)?;
     let mut branches = about.list(DRIVERS_HEADING, "versions");
@@ -164,6 +164,7 @@ fn driver(tfs: Handle, runtime: &str) -> Result<Folder, Failed> {
     let files = installed(tfs, text(format_args!("{DRIVERS}/{branch}"))?)?;
     folder(
         tfs,
+        own,
         GRAPHICS,
         format_args!("{}/files", files.as_str()),
         true,
@@ -337,7 +338,8 @@ pub(super) fn own_folder(id: &str) -> Result<Arguments, Failed> {
 #[inline(never)]
 fn folders(tfs: Handle, own: &str, app: &str, runtime: &str) -> Result<[Folder; 4], Failed> {
     make_folders(tfs, format_args!("{own}"))?;
-    let folder = |name, path: core::fmt::Arguments<'_>, to_read| folder(tfs, name, path, to_read);
+    let folder =
+        |name, path: core::fmt::Arguments<'_>, to_read| folder(tfs, own, name, path, to_read);
     Ok([
         // What the app can make again, and what is made for it at every start.
         folder("", format_args!("{own}/cache"), false)?,
@@ -369,7 +371,15 @@ fn downloads(tfs: Handle, id: &str, name: &str, keyboard: &Keyboard) -> Result<F
         if is_own || !is_there(tfs, place.as_str())? && make_new(tfs, owner.as_str())? {
             make_folder(tfs, own.as_str())?;
             keyboard.set_downloads(label);
-            return folder(tfs, DOWNLOADS, format_args!("{}", place.as_str()), false);
+            let app = own_folder(id)?;
+            make_folders(tfs, format_args!("{}", app.as_str()))?;
+            return folder(
+                tfs,
+                app.as_str(),
+                DOWNLOADS,
+                format_args!("{}", place.as_str()),
+                false,
+            );
         }
     }
     Err(Failed::File(protocol::ERR_EXISTS))
@@ -454,19 +464,21 @@ pub(super) fn make_folders(tfs: Handle, path: core::fmt::Arguments<'_>) -> Resul
     make_folder(tfs, path)
 }
 
-/// A folder of a program's files, which is made if the program may change it.
+/// A folder of a program's files, which is made if the program may change it. `own` is the app's own folder, which no two
+/// apps share: with it the file service knows whose what stays in memory is.
 #[inline(never)]
 fn folder(
     tfs: Handle,
+    own: &str,
     name: &'static str,
     path: core::fmt::Arguments<'_>,
     to_read: bool,
 ) -> Result<Folder, Failed> {
     let path = text(path)?;
-    let (handle, root) = match to_read {
-        true => open_tree(tfs, path.as_str(), true)?,
-        false => open_folder(tfs, path.as_str())?,
-    };
+    if !to_read {
+        make_folder(tfs, path.as_str())?;
+    }
+    let (handle, root) = open_for_app(tfs, own, path.as_str(), to_read)?;
     Ok(Folder {
         name,
         handle,
@@ -773,9 +785,9 @@ impl Shell {
         draws &= desktop.is_some() || self.windows.is_some();
         if about.needs_driver {
             // The package service has it for Wine at once. Without it only programs that draw with OpenGL or Direct3D notice.
-            driver_folder = driver(tfs, about.runtime.as_str()).ok();
+            driver_folder = driver(tfs, own, about.runtime.as_str()).ok();
         } else if draws && !about.has_driver {
-            driver_folder = driver(tfs, about.runtime.as_str()).ok();
+            driver_folder = driver(tfs, own, about.runtime.as_str()).ok();
             draws = driver_folder.is_some();
             if !draws {
                 // The app library fetches it. Until then the processor draws.
@@ -834,7 +846,7 @@ impl Shell {
         let own = own.as_str();
         while !clear(tfs, own)? {}
         make_folders(tfs, format_args!("{own}"))?;
-        let root = folder(tfs, "", format_args!("{own}/files"), false)?;
+        let root = folder(tfs, own, "", format_args!("{own}/files"), false)?;
         let (alone, with_libraries);
         let folders: &[Option<Folder>] = match runtime {
             None => {
@@ -842,9 +854,9 @@ impl Shell {
                 &alone
             }
             Some(runtime) => {
-                let home = folder(tfs, HOME, format_args!("{own}/home"), false)?;
+                let home = folder(tfs, own, HOME, format_args!("{own}/home"), false)?;
                 let files = format_args!("{}/files", runtime.as_str());
-                let runtime = folder(tfs, RUNTIME, files, true)?;
+                let runtime = folder(tfs, own, RUNTIME, files, true)?;
                 with_libraries = [Some(root), Some(home), Some(runtime)];
                 &with_libraries
             }

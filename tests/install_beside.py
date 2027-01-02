@@ -211,7 +211,7 @@ def main():
     out, iso = Path(sys.argv[1]), Path(sys.argv[2])
     qemu = sys.argv[3:]
     config = hand.menu(iso, out)
-    names = [line[1:].strip() for line in config.splitlines() if line.startswith("/")]
+    names = hand.entries(config)
     disk, before = out / "disk.raw", out / "before.raw"
     gpt_disk.windows_room(disk)
     put_windows(disk)

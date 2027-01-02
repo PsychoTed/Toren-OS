@@ -28,6 +28,7 @@ import time
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))  # `python3 -I` leaves it out
 import gpt_disk  # noqa: E402
+import install_by_hand as hand  # noqa: E402
 
 CODE = os.environ.get("OVMF_SECURE", "/usr/share/OVMF/OVMF_CODE_4M.secboot.fd")
 VARS = os.environ.get("OVMF_VARS", "/usr/share/OVMF/OVMF_VARS_4M.fd")
@@ -136,7 +137,7 @@ class Disks:
             f"SELECTOR_IMAGE={WORK / 'selector.img'}", f"SELECTOR_SPARSE={self.selector}")
         self.unsigned, self.changed = WORK / "unsigned-slot.img", WORK / "changed-slot.img"
         shutil.copyfile(self.system, self.unsigned)
-        run("mcopy", "-o", "-i", self.unsigned, "vendor/limine/BOOTX64.EFI", "::/EFI/BOOT/BOOTX64.EFI")
+        run("mcopy", "-o", "-i", self.unsigned, "vendor/limine-12.13.0/BOOTX64.EFI", "::/EFI/BOOT/BOOTX64.EFI")
         kernel = subprocess.run(["mcopy", "-i", self.system, "::/boot/kernel", "-"], check=True, stdout=subprocess.PIPE)
         shutil.copyfile(self.system, self.changed)
         changed_kernel = WORK / "changed-kernel"
@@ -192,9 +193,11 @@ def main(root, unsigned):
          "CHECKSUM MISMATCH FOR CONFIG FILE"),
     ]
     disks = Disks(key, cert)
-    names = [line for line in config.read_text().splitlines() if line.startswith("/")]
-    # Down to it, and Enter: the menu takes one digit only, and it is not among the first nine.
-    start_disk = "\x1b[B" * names.index("/Start Toren OS from the disk") + "\r"
+    # Down to the folder that it is in, Enter to open that, down to it, and Enter.
+    menu = hand.entries(config.read_text())
+    folder, down = "Install or update", "\x1b[B"
+    start_disk = (down * list(menu).index(folder) + "\r"
+                  + down * (menu[folder].index("Start Toren OS from the disk") + 1) + "\r")
     good, bad = disks.system, disks.unsigned
     refused, one = "refused by Secure Boot", "# TOREN-SLOTS-1 a none"
     ask, nothing = "Press a number", "No Toren OS on this disk can start"

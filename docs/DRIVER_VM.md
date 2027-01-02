@@ -214,7 +214,15 @@ A card is lent also where nothing shields it fully (ADR-0067, the amendment). Th
 Linux's build leaves, and GitHub checks that they are what the built guest says. So a card is added by adding its driver to the guest's configuration, never by writing its number. `rules.txt`
 holds the exceptions with their reasons: cards whose firmware the guest lacks, for example.
 
-`user/toren-drivers` looks a device up in them. **Nothing in Toren uses them yet:** the kernel still has rules of its own for what it lends, by class and maker.
+`user/toren-drivers` looks a device up in them. The system has all three
+lists as the boot module `driver-list`, and the kernel looks each network card, sound controller and graphics card up in it once, when it starts. **Only a card in the
+list goes to a guest.** One that is not in it shows as a device without a driver. Without a list that can be read, no card goes to any guest, and the kernel says so.
+
+The list decides what would work, never what is safe. That stays in the kernel: which kinds of devices can be lent at all, the resets and the shielding
+([ADR-0067](adr/0067-lending-a-network-card-to-the-driver-vm.md)), which sound controllers it can stop itself, and up to which NVIDIA card it knows the registers that no guest may reach.
+
+The list is the one of the sources, and the guest the one that `image.txt` names. When a new guest gets or loses a driver, the two differ until `image.txt` has the
+new guest. Then a card is lent in vain, or not yet, and nothing worse.
 
 ### Which cards
 
@@ -439,7 +447,7 @@ From the source of Linux 6.18.70's `nouveau` and of Toren. **Built** means tried
 | All functions of the card | Sound over HDMI and USB-C share its slot, and reset together with it. **Built:** when the image has a graphics guest and the card can be lent, nothing gets the other functions. The USB-C port of such a card then does not work in Toren. `xhci-driver` tried it before, and failed (#333) | kernel |
 | 14 to 30 MB of firmware, 24 MB of Mesa | More than the guest's RAM disk should carry. The archive that Linux asks for files (`firmware`) exists. The guest that tries the card has everything in its RAM disk, 22 MB packed | `vm-host` |
 
-**Which cards:** NVIDIA's from Turing (GTX 16, RTX 20) to the RTX 40 series, and only when all of this holds: the firmware's picture, which Toren draws in, is
+**Which cards:** NVIDIA's GTX 16 and RTX 20 series, those that the guest has firmware for (`devices/graphics.txt`), and only when all of this holds: the firmware's picture, which Toren draws in, is
 on another unit; the card can reset itself (Function Level Reset); and the IOMMU shields it. There is no way around it for a computer without an IOMMU.
 
 **To try one:** `tools/driver-vm/try-graphics-guest.sh` makes a RAM disk whose program draws with the card and then lets the guest crash in the middle of a drawing. Toren takes
@@ -651,6 +659,16 @@ without hardware virtualization, 4.4 s on an i5-3230M with Toren in KVM.
   MediaTek adds: not as part of the kernel. Broadcom and the newer Qualcomm terms want the agreement itself
   to come along, and Broadcom's names countries that it may not be exported to. Every file is listed in
   [THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md). (Read by an engineer, not a lawyer.)
+
+### The driver package for NVIDIA's cards
+
+The graphics guest is not in an image. It is a package of its own, to be fetched by computers that have such a card (ADR-0071, section 3): 26 MB, with the
+firmware for the GTX 16 and RTX 20 series. `tools/driver-vm/build-graphics-release.sh` builds it in nine minutes on four cores, with its licenses and the source of every part, also of the
+libraries that come from Ubuntu. `.github/workflows/driver-package.yml` does that, starts it in QEMU until its program is ready, and on main publishes what
+`packages/graphics-nvidia.txt` names. Two builds give the same bytes. **Toren does not fetch it yet.**
+
+NVIDIA's terms allow its firmware to be passed on "solely for use on operating systems distributed under the terms of an OSI-approved open source license", unmodified and with
+the terms (`LICENCE.nvidia`, 2.1.2). The owner has agreed to publish it (2027-01-01).
 
 ## What the guest can and cannot do
 

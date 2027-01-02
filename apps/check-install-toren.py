@@ -72,9 +72,10 @@ def first_choice(iso, entry, to):
     data = iso.read_bytes()
     start = data.index(b"# Limine configuration\n")
     head = data.index(b"\ntimeout: 5\n", start)
-    number = re.findall(rb"^/(.*)$", data[head:head + 65536], re.M).index(entry.encode()) + 1
+    if b"\n//%b\n" % entry.encode() not in data[head:head + 65536]:
+        raise SystemExit(f"FAIL {iso}: no {entry} in the menu")
     # In the place of comments, so that the file is as long as it was.
-    new = b"timeout: 0\ndefault_entry: %d\n" % number
+    new = b"timeout: 0\ndefault_entry: Install or update/%b\n" % entry.encode()
     data = bytearray(data)
     data[start:head + 12] = new + b"#" * (head + 11 - start - len(new)) + b"\n"
     to.write_bytes(data)
@@ -404,11 +405,11 @@ def check(iso, pictures=None):
         beside.hand.text_first(disk)
         with beside.Machine(out, "disk", qemu, virtio(disk) + ADAPTER + ["-device", "VGA"]) as pc:
             pc.unlock()
-            for key, value in (("locale.language", b"sv"), ("input.keymap", b"se"), ("locale.timezone", b"Europe/Stockholm")):
+            for key, value in (("locale.language", b"sv"), ("input.keymap", b"se"), ("locale.timezone", b"Europe/Stockholm"), ("updates.check", b"true")):
                 pc.type(f"settings get {key}")
                 pc.wait(rb"\n" + value + rb"\n")
                 pc.wait(PROMPT)
-            print("ok: the disk starts alone, and has the language, the keyboard and the time zone", flush=True)
+            print("ok: the disk starts alone, and has the language, the keyboard, the time zone and the look for updates", flush=True)
             pc.type(DESKTOP)
             is_asked_for(pc)
         for used in (disk, before, blank):

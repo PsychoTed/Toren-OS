@@ -3511,3 +3511,24 @@ fn names_of_folders_in_memory() {
     first.remove(b, b"0").unwrap();
     Files::create(&mut first, run, b"0", Kind::File, 0o755).unwrap();
 }
+
+/// A program that asks whether something has changed since some time asks about another count each time. What the group has to
+/// look at with each change does not grow with that.
+#[test]
+fn what_has_changed_is_not_looked_at_for_ever() {
+    let near = group();
+    let mut reader = Member::new(near.clone(), PID);
+    let counter = reader.create_counter(0).unwrap();
+    reader.look(&[Source::CounterChanged(counter, 0)]);
+    let mut most = 0;
+    for _ in 0..200 {
+        let seen = reader.counter(counter).changes;
+        assert!(reader.add(counter, 1));
+        assert!(reader.add(counter, 1));
+        let sources = [0, 1].map(|more| Source::CounterChanged(counter, seen + more));
+        reader.look(&sources);
+        assert_eq!(reader.are_ready(&sources), [true; 2]);
+        most = most.max(near.0.borrow().told_to(0));
+    }
+    assert!(most < 8, "{most}");
+}

@@ -1,4 +1,5 @@
 # The PCI devices of the graphics guest. Made by tools/driver-vm/device-list.py, not by hand.
+guest graphics
 driver nouveau
 10de:1e00-1fff@03
 10de:2180-21ff@03

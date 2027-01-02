@@ -502,6 +502,11 @@ impl<D: BlockDevice> Pool<D> {
         self.required |= bits;
     }
 
+    /// Whether [`recover`](Self::recover) would change anything.
+    pub(crate) fn needs_recovery(&self) -> bool {
+        self.failed || self.unsure || self.required != 0
+    }
+
     /// Numret som nästa bekräftade transaktion får.
     pub fn next_txg(&self) -> u64 {
         self.max_txg.saturating_add(1)

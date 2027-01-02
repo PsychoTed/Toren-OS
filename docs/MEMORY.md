@@ -7,7 +7,9 @@ The first part describes what is actually built (from 0.2 on; each section says 
 1. Limine loads the kernel at a **randomized address** (KASLR). The kernel is built as relocatable
    (static PIE) and `limine.conf` has `kaslr: yes`. Without both parts there is no KASLR. The
    relocations are packed (`DT_RELR`, `-z pack-relative-relocs`): about 0.5 KiB instead of 35 KiB
-   of RELA entries; Limine applies them.
+   of RELA entries; Limine applies them. The direct map of all memory begins at a
+   random address too, in steps of 1 GiB. The kernel makes top-level entries for the RAM and for devices
+   below 4 TiB (ARM: 1 TiB), or what the CPU can address (DOS-371).
 2. Own GDT and TSS (Limine's reside in memory that shall be reclaimable).
 3. **The buddy allocator** is built from Limine's memory map: blocks of 4 KiB to 4 MiB, one byte
    of metadata per page, free lists stored in the free pages themselves. Blocks are handed out as owned
@@ -104,6 +106,11 @@ and returns `Result`:
   allocation, also `alloc_dma32`, fails as if they were gone. Only single pages can be promised, so
   fragmentation cannot break a promise. Dropping it gives back the rest. Used by memory that is mapped on
   demand (below). Self-test `frame_promise`.
+- **Banks (DOS-118):** the metadata covers the stretches of memory that there are (`frame::Banks`), and not the holes between
+  them. Holes under 64 MiB get bytes too, so that the many small ones of firmware share a bank. There are at most 16 banks; with
+  more stretches than that, the two with the smallest hole between them become one. Banks begin and end at whole 4 MiB blocks,
+  so a block and its buddy are always in the same one. A page between two banks is unmanaged, and a search through all
+  memory skips the holes. Self-test `frame_banks`, with a bank at 1 TiB and with 40 stretches.
 - **Accounts (ADR-0039, section 1):** every allocated and every promised page is counted for the kernel, for the
   trusted programs (`programs::TRUSTED`: the compositor, input, the way to the disk) or for the other programs
   (`frame::Account`). The page's metadata byte says which, so it leaves the right account whoever frees it. An
@@ -523,12 +530,6 @@ memory heaps/types. In v0.2 `Pool` has the fields `kind`, `base`, `size`, `flags
 
 The request becomes e.g. "CPU-writable, GPU-readable, preferably device-local, under 4 GiB for DMA". The allocator
 chooses pool. Open question: how is "preferably" (requirement vs. preference) expressed in the ABI.
-
-## Open memory-management findings
-
-- **DOS-118** tracks sparse buddy metadata. The current byte-per-frame
-  table is indexed up to the highest managed physical address, so it
-  includes holes between RAM banks. See [issue #215](https://github.com/PsychoTed/Toren-OS/issues/215).
 
 ## Efficiency
 

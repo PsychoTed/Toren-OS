@@ -9,7 +9,7 @@ mod host;
 
 use host::{Running, SCREEN, Shown};
 use std::path::Path;
-use toren_wayland::{Button, PIXEL, PointerEvent, Screen};
+use toren_wayland::{Button, PIXEL, PointerEvent, PointerShape, Screen};
 
 fn start(program: &str, args: &[&str]) -> Running {
     Running::start(program, args)
@@ -270,6 +270,12 @@ fn a_terminal_on(scale: u32) {
     let (window, shown) = running.windows.open[0].clone();
     save(&format!("foot-{scale}"), &shown);
     assert!(shown.is_exact, "not drawn for a scale of {scale}");
+    // It names what the mouse looks like over its text.
+    let place = [40 * 256, 40 * 256];
+    running
+        .client
+        .pointer(window, place, PointerEvent::Motion, 1);
+    assert!(running.run(|w| w.open[0].1.pointer == Some(PointerShape::Text)));
     running.client.focus(&mut running.windows, window, true);
     for code in [0x23, 0x12, 0x17, 0x1c] {
         running.client.key(window, code, true, 1);

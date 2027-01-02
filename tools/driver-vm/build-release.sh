@@ -30,25 +30,9 @@ ln "$work/guest/.config" "$sources/linux.config"
 ln "$work/sound-guest/.config" "$sources/linux-sound.config"
 mkdir "$sources/driver-vm"
 (cd "$here" && tar -c --exclude=target .) | tar -x -C "$sources/driver-vm"
-# Lists of source packages, apart from this machine's own. apt checks Ubuntu's signature.
-apt=$work/apt
-mkdir -p "$apt/lists/partial"
-# shellcheck disable=SC1091
-. /etc/os-release
-for suite in "$VERSION_CODENAME" "$VERSION_CODENAME-updates" "$VERSION_CODENAME-security"; do
-    echo "deb-src [signed-by=/usr/share/keyrings/ubuntu-archive-keyring.gpg] http://archive.ubuntu.com/ubuntu $suite main"
-done >"$apt/sources.list"
-from_ubuntu() {
-    apt-get -q -o "Dir::Etc::SourceList=$apt/sources.list" -o Dir::Etc::SourceParts=/dev/null \
-        -o "Dir::State::Lists=$apt/lists" -o "Dir::Cache=$apt" -o APT::Sandbox::User=root "$@"
-}
-from_ubuntu update
 libraries="libnl-3-dev libssl-dev libc6-dev"
-for library in $libraries; do
-    # shellcheck disable=SC2016
-    package=$(dpkg-query --show --showformat='${source:Package}=${source:Version}' "$library")
-    (cd "$sources/libraries" && from_ubuntu source --download-only --only-source "$package")
-done
+# shellcheck disable=SC2086
+"$here/fetch-library-sources.sh" "$work/apt" "$sources/libraries" $libraries
 tar --sort=name --owner=0 --group=0 --numeric-owner --mtime=@1767225600 -cf "$out/driver-vm-sources.tar" \
     -C "$sources" --transform='s,^\.,driver-vm-sources,' .
 

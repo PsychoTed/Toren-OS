@@ -336,8 +336,14 @@ impl Process {
     /// Its program knows from an answer whether `source` is ready.
     fn told(&mut self, source: Source, ready: bool) {
         if let Some(asked) = &mut self.asked {
-            asked.answers.insert(source, ready);
             asked.changed.remove(&source);
+            if ready && source.stays_ready() {
+                // Nothing about it can be new any more. There is another one for each change of a pipe, and kept they
+                // would all be looked at with each change.
+                asked.answers.remove(&source);
+            } else {
+                asked.answers.insert(source, ready);
+            }
         }
     }
 
@@ -829,6 +835,14 @@ impl<F: HasOpenFiles, M: Memory> Group<F, M> {
         programs
             .filter_map(|pid| self.places.get(&pid).copied())
             .collect()
+    }
+
+    /// How much the group looks at for `process` when everything is touched.
+    #[cfg(test)]
+    pub fn told_to(&self, process: u32) -> usize {
+        let process = self.processes.get(&process);
+        let asked = process.and_then(|process| process.asked.as_ref());
+        asked.map_or(0, |asked| asked.answers.len())
     }
 
     /// How many programs run.

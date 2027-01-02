@@ -186,3 +186,13 @@ permissions-hint = Jedem Programm kann erlaubt werden, das Internet, Ihr Heimnet
 show-rights = Alle Apps anzeigen
 show-rights-hint = Was jedes Programm darf, in einem eigenen Fenster
 error-permissions = Das Fenster konnte nicht geöffnet werden. Versuchen Sie es erneut.
+
+# The page about updates (ADR-0058). It is also the button that opens it.
+updates = Updates
+updates-hint = Toren kann GitHub einmal am Tag fragen, welche Version die neueste ist. Über Sie sagt es nichts, aber GitHub sieht Ihre Internetadresse, wie jede Website.
+updates-check = Selbst nach Updates suchen
+updates-quiet = Sie hören nichts, solange Sie die neueste Version haben. Gibt es eine neuere, steht es in einer Zeile oben auf dem Desktop. Auch, wenn Toren 30 Tage lang nicht suchen konnte.
+# "update get" is what the user types, in every language.
+updates-install = Nichts wird von selbst geladen oder installiert. Für eine neue Version geben Sie im Terminal "update get" ein. Sie stimmen zu, bevor etwas geändert wird.
+updates-no-key = Diese Version von Toren hat keinen Schlüssel, um die Antworten zu prüfen, und fragt noch niemanden. Ihre Wahl gilt für die Versionen, die es können.
+updates-not-saved = Die Wahl konnte nicht gespeichert werden. Versuchen Sie es noch einmal.

@@ -51,8 +51,11 @@ KERNEL_CASES := kernel/target/test-cases/$(TARGET)/release/kernel
 ISO        := build/toren-$(ARCH).iso
 ISO_ROOT   ?= build/iso_root
 ISO_SELFTEST := build/toren-$(ARCH)-selftest.iso
-LIMINE_DIR ?= vendor/limine
-LIMINE_TAG := v11.x-binary
+# One Limine for every image, fixed by its SHA-256. A new version gets a new directory, so that no old one stays in
+# use. tools/secure_boot.py names the version that it signs too.
+LIMINE_DIR ?= vendor/limine-12.13.0
+LIMINE_URL := https://github.com/limine-bootloader/limine/releases/download/v12.13.0/limine-binary.tar.xz
+LIMINE_SHA256 := c0cd09ab58756a1c905ef20343a34cf8d9f94e65d6bc4c6315b4b11f2c705a8b
 OVMF       ?= /usr/share/ovmf/OVMF.fd
 AAVMF      ?= /usr/share/qemu-efi-aarch64/QEMU_EFI.fd
 # User programs (user/<name>, static ELF), loaded as boot modules from
@@ -162,6 +165,7 @@ INSTALLED_SYSTEM := build/system.image
 # The kernel and the programs as they go on a disk or an ISO, without symbols, and the symbols of
 # each build (docs/TESTING.md, "Crash logs").
 PACKED := build/packed
+DRIVER_LISTS := $(patsubst %,tools/driver-vm/devices/%.txt,network sound graphics)
 # The files of a system slot, before they are an image.
 SLOT := build/slot
 SYMBOLS := build/symbols/$(or $(TOREN_COMMIT),unknown)
@@ -203,19 +207,6 @@ SECURE_BOOT_CERT ?=
 ifneq ($(if $(SECURE_BOOT_KEY),1),$(if $(SECURE_BOOT_CERT),1))
 $(error Set both SECURE_BOOT_KEY and SECURE_BOOT_CERT, or neither)
 endif
-# Limine 12 on those images: 11.4.1 gives the memory of a file with a hash back to the system, so
-# Toren loses its programs (docs/BOOT.md). The version is fixed by its SHA-256.
-SECURE_LIMINE_DIR := vendor/limine-12.12.0
-SECURE_LIMINE_URL := https://github.com/limine-bootloader/limine/releases/download/v12.12.0/limine-binary.tar.xz
-SECURE_LIMINE_SHA256 := 112c67884dcd7c9d3c2305fa039776915ac1bd7d3eb971cb3e744ebb9218ad30
-ISO_LIMINE := $(if $(SECURE_BOOT_KEY),$(SECURE_LIMINE_DIR),$(LIMINE_DIR))
-$(SECURE_LIMINE_DIR):
-	rm -rf $@.part
-	mkdir -p $@.part
-	curl -fsSL --retry 3 --retry-all-errors -o $@.part/binary.tar.xz $(SECURE_LIMINE_URL)
-	echo "$(SECURE_LIMINE_SHA256)  $@.part/binary.tar.xz" | sha256sum -c -
-	tar -xf $@.part/binary.tar.xz -C $@.part --strip-components=1
-	mv $@.part $@
 
 # The first program on a disk that is made with a key, instead of a Limine (ADR-0058).
 SELECTOR := boot/selector/target/x86_64-unknown-uefi/release/selector.efi
@@ -231,13 +222,13 @@ selector:
 # small slots of a converted disk as long as it fits there, and then for the large ones
 # (LARGE_SLOT=1: at once, to try it). The selector, for the EFI system partition: Limine, the menu that starts a slot, and boot.conf. The
 # installer replaces both of those files, so the menu here is only a place of the right size.
-esp-image: kernel user driver-vm-guest x-server $(ISO_LIMINE) $(if $(SECURE_BOOT_KEY),selector)
+esp-image: kernel user driver-vm-guest x-server $(LIMINE_DIR) $(if $(SECURE_BOOT_KEY),selector)
 	mkdir -p build
 	python3 -I tests/check-shipped-kernel.py $(KERNEL)
 	python3 -I tests/check-kernel-stack.py $(KERNEL)
 	rm -rf $(SLOT) && mkdir -p $(SLOT)/EFI/BOOT $(SLOT)/boot/limine $(SLOT)/boot/user $(if $(DRIVER_VM)$(X11),$(SLOT)/licenses)
-	cp $(ISO_LIMINE)/BOOTX64.EFI $(SLOT)/EFI/BOOT/BOOTX64.EFI
-	awk '/^\//{ skip = ($$0 ~ /^\/(Install|Update|Set up|Start) /) } !skip' "$(LIMINE_CONFIG)" | $(wallpaper_config) | $(apps_config) | $(boot_conf_config) | $(quiet_config) > build/limine-disk.conf
+	cp $(LIMINE_DIR)/BOOTX64.EFI $(SLOT)/EFI/BOOT/BOOTX64.EFI
+	awk '/^\/[^\/]/{ skip = ($$0 == "/Install or update") } !skip' "$(LIMINE_CONFIG)" | $(wallpaper_config) | $(apps_config) | $(boot_conf_config) | $(quiet_config) > build/limine-disk.conf
 	cp build/limine-disk.conf $(SLOT)/boot/limine/limine.conf
 	rm -rf $(PACKED)
 	tools/strip-programs.sh $(PACKED) $(SYMBOLS) $(KERNEL)
@@ -245,6 +236,8 @@ esp-image: kernel user driver-vm-guest x-server $(ISO_LIMINE) $(if $(SECURE_BOOT
 		$(foreach p,$(USER_PROGRAMS),user/$p/target/$(USER_TARGET)/release/$p) \
 		$(foreach p,$(USER_WORKSPACE_PROGRAMS),$(call user_program,$p)) \
 		$(foreach p,$(APP_PROGRAMS) $(APP_SERVICES),$(call app_program,$p))
+	# Which cards the guests have drivers for (ADR-0071).
+	cat $(DRIVER_LISTS) > $(PACKED)/user/driver-list
 	cp $(PACKED)/kernel $(SLOT)/boot/kernel
 	cp $(PACKED)/user/* $(SLOT)/boot/user/
 	cp $(FONT_REGULAR) $(SLOT)/boot/user/font-regular.ttf
@@ -340,20 +333,25 @@ kernel-cases:
 	cd kernel && $(KERNEL_CARGO_ENV) cargo build --locked --release --target $(TARGET) --features test-cases --target-dir target/test-cases
 
 $(LIMINE_DIR):
-	git clone --depth 1 -b $(LIMINE_TAG) https://github.com/limine-bootloader/limine.git $(LIMINE_DIR)
+	rm -rf $@.part
+	mkdir -p $@.part
+	curl -fsSL --retry 3 --retry-all-errors -o $@.part/binary.tar.xz $(LIMINE_URL)
+	echo "$(LIMINE_SHA256)  $@.part/binary.tar.xz" | sha256sum -c -
+	tar -xf $@.part/binary.tar.xz -C $@.part --strip-components=1
+	mv $@.part $@
 
 LIMINE_CONFIG ?= limine.conf
 
 # pack_iso <iso root directory> <ISO file>: adds Limine, signs it if there is a key, and makes the ISO.
 define pack_iso
-	cp $(addprefix $(ISO_LIMINE)/,limine-bios.sys limine-bios-cd.bin limine-uefi-cd.bin) $(1)/boot/limine/
-	cp $(ISO_LIMINE)/BOOTX64.EFI $(ISO_LIMINE)/BOOTAA64.EFI $(1)/EFI/BOOT/
+	cp $(addprefix $(LIMINE_DIR)/,limine-bios.sys limine-bios-cd.bin limine-uefi-cd.bin) $(1)/boot/limine/
+	cp $(LIMINE_DIR)/BOOTX64.EFI $(LIMINE_DIR)/BOOTAA64.EFI $(1)/EFI/BOOT/
 	$(if $(SECURE_BOOT_KEY),python3 -I tools/secure_boot.py iso $(1) "$(SECURE_BOOT_KEY)" "$(SECURE_BOOT_CERT)")
 	xorriso -as mkisofs -R -r -J \
 	   -b boot/limine/limine-bios-cd.bin -no-emul-boot -boot-load-size 4 -boot-info-table \
-	   -hfsplus -apm-block-size 2048 \
 	   --efi-boot boot/limine/limine-uefi-cd.bin -efi-boot-part --efi-boot-image \
 	   --protective-msdos-label $(1) -o $(2) 2>/dev/null
+	tools/iso-logs.sh $(2)
 endef
 
 # What the programs on an ISO are built from: their licenses are on it as licenses/toren.txt.
@@ -375,7 +373,7 @@ define make_iso
 	$(if $(WALLPAPER_PNG),cp "assets/wallpaper/$(WALLPAPER_PNG)" $(2)/boot/user/wallpaper.png)
 	$(if $(WALLPAPER_OVERLAY),cp "assets/logo/$(WALLPAPER_OVERLAY)" $(2)/boot/user/overlay.png)
 	mkdir -p $(2)/licenses
-	python3 -I tools/licenses.py $(2)/licenses/toren.txt $(ISO_LIMINE) $(LICENSED)
+	python3 -I tools/licenses.py $(2)/licenses/toren.txt $(LIMINE_DIR) $(LICENSED)
 	$(if $(DRIVER_VM),cp $(addprefix $(DRIVER_VM)/,$(DRIVER_VM_GUEST)) $(2)/boot/user/)
 	$(if $(DRIVER_VM),cp $(DRIVER_VM)/driver-vm-licenses.txt $(2)/licenses/driver-vm.txt)
 	$(if $(X11),cp $(addprefix $(X11)/,$(X11_PROGRAMS)) $(2)/boot/user/)
@@ -389,18 +387,18 @@ define make_iso
 	@echo "Done: $(3)"
 endef
 
-iso: kernel user installer selector driver-vm-guest x-server linux-apps $(ISO_LIMINE)
+iso: kernel user installer selector driver-vm-guest x-server linux-apps $(LIMINE_DIR)
 	$(call make_iso,$(KERNEL),$(ISO_ROOT),$(ISO),$(SYMBOLS))
 
 # An ISO of the folder ISO_ROOT as it is, for tests that change what is in it.
-pack-iso: $(ISO_LIMINE)
+pack-iso: $(LIMINE_DIR)
 	$(call pack_iso,$(ISO_ROOT),$(ISO))
 
 # Starts signed and unsigned ISOs in QEMU with Secure Boot on (tests/secure_boot.py).
 test-secure-boot: iso
 	python3 -I tests/secure_boot.py $(ISO_ROOT) $(ISO)
 
-iso-selftest: kernel-selftest user installer selector $(ISO_LIMINE)
+iso-selftest: kernel-selftest user installer selector $(LIMINE_DIR)
 	$(call make_iso,$(KERNEL_SELFTEST),build/iso_root_selftest,$(ISO_SELFTEST),$(SYMBOLS)/selftest)
 
 # The hardware test ISO (docs/HWTEST.md): the self-test kernel, booting straight into
@@ -410,7 +408,7 @@ iso-selftest: kernel-selftest user installer selector $(ISO_LIMINE)
 ISO_HWTEST := build/toren-$(ARCH)-hwtest.iso
 IMG_HWTEST := build/toren-$(ARCH)-hwtest.img
 iso-hwtest: LIMINE_CONFIG := build/limine-hwtest.conf
-iso-hwtest: kernel-selftest user installer selector $(ISO_LIMINE)
+iso-hwtest: kernel-selftest user installer selector $(LIMINE_DIR)
 	python3 -I tests/check-shipped-kernel.py --hwtest $(KERNEL_SELFTEST)
 	mkdir -p build
 	awk '/^\//{ n = ($$0 == "/Toren OS (text)") ? 1 : 2 } !n { print; next } n == 1 && !/^\// && !/\/(settings-server|net-service)$$/ { body = body $$0 "\n" } \
@@ -429,7 +427,7 @@ iso-hwtest: kernel-selftest user installer selector $(ISO_LIMINE)
 # Written to a stick whole (dd, Rufus in DD mode). 197 MiB in all: docs/HWTEST.md promises that a
 # 256 MB stick is enough.
 img-hwtest: iso-hwtest
-	$(MAKE) -C $(ISO_LIMINE) limine
+	$(MAKE) -C $(LIMINE_DIR) limine
 	rm -f $(IMG_HWTEST) build/hwtest-boot.img build/hwtest-logs.img
 	mformat -C -i build/hwtest-boot.img -T 262144 -h 64 -s 32 -F -v TOREN-TEST ::
 	mcopy -s -i build/hwtest-boot.img build/iso_root_hwtest/boot build/iso_root_hwtest/EFI ::/
@@ -443,7 +441,7 @@ img-hwtest: iso-hwtest
 	dd if=build/hwtest-boot.img of=$(IMG_HWTEST) bs=1M seek=2 conv=notrunc status=none
 	dd if=build/hwtest-logs.img of=$(IMG_HWTEST) bs=1M seek=130 conv=notrunc status=none
 	rm -f build/hwtest-boot.img build/hwtest-logs.img
-	$(ISO_LIMINE)/limine bios-install $(IMG_HWTEST)
+	$(LIMINE_DIR)/limine bios-install $(IMG_HWTEST)
 	@echo "Done: $(IMG_HWTEST)"
 
 # The internal guest test requires nested KVM.

@@ -43,6 +43,7 @@ pub const TESTS: &[Test] = &[
     Test { id: "smbios_parse", run: crate::smbios::test_parse },
     Test { id: "irq_nesting", run: test_irq_nesting },
     Test { id: "frame_ownership", run: test_frame_ownership },
+    Test { id: "frame_banks", run: crate::mm::frame::test_banks },
     Test { id: "frame_promise", run: crate::mm::frame::test_promise },
     Test { id: "memory_accounts", run: crate::mm::account_test::test_accounts },
     Test { id: "memory_reserve", run: crate::mm::account_test::test_reserve },
@@ -652,6 +653,9 @@ fn test_map_phys() -> bool {
     ok &= matches!(map_phys(1 << 52, PAGE_SIZE, MapFlags::READ), Err(MapError::InvalidRange));
     ok &= matches!(map_phys(page(0), PAGE_SIZE, MapFlags::RX), Err(MapError::InvalidFlags));
     ok &= matches!(map_phys(page(0), PAGE_SIZE, MapFlags { user: true, ..MapFlags::READ }), Err(MapError::InvalidFlags));
+    // 7. The last page that a device can have: the direct map can begin anywhere in a top-level entry (DOS-371).
+    let last = arch::paging::device_limit() - PAGE_SIZE;
+    ok &= map_phys(last, PAGE_SIZE, MapFlags::MMIO).is_ok() && arch::paging::unmap(last + hhdm_offset()) == Some(last);
     // Städa: sida 1 är den enda som ska finnas kvar.
     ok &= arch::paging::unmap(page(1) + hhdm_offset()) == Some(page(1));
     ok && (0..8).all(|i| mapped(page(i)).is_none())
