@@ -877,6 +877,8 @@ mod log_worker;
 mod installed_apps;
 #[path = "app_library.rs"]
 mod app_library;
+#[path = "update_watch.rs"]
+mod update_watch;
 #[path = "spawn.rs"]
 pub(crate) mod spawn;
 

@@ -436,11 +436,12 @@ in the installer. `make update-file` makes it unsigned. The person with the key 
 are the files in [`user/updater/keys`](../user/updater/keys/README.md) when it was built: one since 2026-12-30.
 An older Toren has none and refuses every file, so the first one with the key is installed from a stick (`update` in the boot entry "Update Toren OS").
 
-**Is there a newer version?** `update check` in an ordinary boot asks GitHub, only when it is typed ([ADR-0058](adr/0058-updates-without-erasing-the-disk.md)
-section 8). `update-check` has the network and nothing else. It fetches one file of 72 KiB, the same for everybody, and believes it only if the
+**Is there a newer version?** With the setting `updates.check` on, Toren asks by itself once a day beside the desktop, and is
+silent when there is none. `update check` in an ordinary boot asks GitHub at once
+([ADR-0058](adr/0058-updates-without-erasing-the-disk.md) section 8). `update-check` then has the network and nothing else. It fetches one file of 72 KiB, the same for everybody, and believes it only if the
 notice key signed the notice and the main key the version that it names. It follows GitHub's redirection only to GitHub's own servers over HTTPS.
 There is no notice key yet ([`user/updater/notice-keys`](../user/updater/notice-keys/README.md)), so today it says that it cannot check.
-The newest notice so far is not remembered yet.
+Beside the desktop it remembers the newest notice so far and believes no older one; `update check` does not yet.
 
 `update get` asks the same, downloads the newer version's update file into memory, and hands that to the kernel, which gives `updater` a copy that no
 program can write. What the shell or `update-check` writes afterwards changes nothing, so what was checked is what is installed. From there it goes the way of a

@@ -54,6 +54,8 @@ pub const KEYS_ROOT: &[u8] = b"/config/keys";
 pub const SECRETS_KEY: &[u8] = b"/config/keys/secrets";
 /// The lowest security version for updates (`lowest.rs`).
 pub const LOWEST_SECURITY: &[u8] = b"/config/keys/lowest-security";
+/// What the program that looks for updates remembers (`lowest.rs`).
+pub const UPDATE_NOTES: &[u8] = b"/config/keys/update-notes";
 
 /// Every protected directory, for checks that only ask "protected or not" (`OPEN`, `CREATE`
 /// and `GRANT` below a folder never reach any of them).
@@ -135,10 +137,14 @@ pub enum Access {
     Packages,
     /// `tfs-apps` with [`UPDATES_BADGE`]: `updater`, which gets one number (`lowest.rs`) and no file.
     Updates,
+    /// `tfs-apps` with [`NOTES_BADGE`]: the program that looks for updates, which keeps its notes (`lowest.rs`) and has no file.
+    Notes,
 }
 
 /// The kernel gives it to `updater` alone (`kernel/src/fs.rs`).
 pub const UPDATES_BADGE: u64 = 2;
+/// The kernel gives it to `update-check` alone, when that runs with the desktop (`kernel/src/fs.rs`).
+pub const NOTES_BADGE: u64 = 4;
 /// The kernel gives it to the package service alone (`kernel/src/fs.rs`).
 pub const PACKAGES_BADGE: u64 = 1;
 
@@ -148,6 +154,7 @@ impl Access {
         match (self, badge) {
             (Access::Apps, PACKAGES_BADGE) => Access::Packages,
             (Access::Apps, UPDATES_BADGE) => Access::Updates,
+            (Access::Apps, NOTES_BADGE) => Access::Notes,
             _ => self,
         }
     }
@@ -361,7 +368,9 @@ pub fn check_open_tree(access: Access, op: u32, path: &[u8]) -> Result<(), u32> 
         Access::General => true,
         Access::Apps => check_apps(op, path).unwrap_or(false),
         Access::Packages => op == TREE && is_installed_root(path),
-        Access::Settings | Access::Powerbox | Access::Secrets | Access::Updates => false,
+        Access::Settings | Access::Powerbox | Access::Secrets | Access::Updates | Access::Notes => {
+            false
+        }
     };
     if allowed { Ok(()) } else { Err(ERR_DENIED) }
 }
@@ -376,7 +385,7 @@ pub fn check(access: Access, op: u32, paths: &[&[u8]]) -> Result<(), u32> {
             _ => Err(ERR_DENIED),
         };
     }
-    if access == Access::Updates {
+    if matches!(access, Access::Updates | Access::Notes) {
         return Err(ERR_DENIED);
     }
     if access == Access::Packages {
@@ -412,7 +421,10 @@ pub fn check(access: Access, op: u32, paths: &[&[u8]]) -> Result<(), u32> {
             (Access::Secrets, Place::Secret) => true,
             (Access::Secrets, Place::Above) => op == MKDIR,
             (_, Place::Secret)
-            | (Access::Secrets | Access::Apps | Access::Packages | Access::Updates, _) => false,
+            | (
+                Access::Secrets | Access::Apps | Access::Packages | Access::Updates | Access::Notes,
+                _,
+            ) => false,
         };
     }
     // The disk list is not these services' business.

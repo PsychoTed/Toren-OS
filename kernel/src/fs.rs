@@ -60,8 +60,11 @@ const APPS_CAP: &str = "tfs-apps";
 const PACKAGES_BADGE: u64 = 1;
 /// `updater`'s there: it gets the lowest security version that may be installed, and nothing else.
 const UPDATES_BADGE: u64 = 2;
+/// That of the program that looks for updates: it keeps its notes there, and gets nothing else.
+const NOTES_BADGE: u64 = 4;
 /// Its name for that sender.
 const LOWEST_CAP: &str = "lowest-security";
+const NOTES_CAP: &str = "update-notes";
 /// The partition server's block service endpoint (the Toren partition), in its
 /// and the file server's startup blocks.
 const BLOCK_CAP: &str = "block";
@@ -482,6 +485,8 @@ struct Service {
     packages_send: u32,
     /// The same with [`UPDATES_BADGE`].
     updates_send: u32,
+    /// ... and with [`NOTES_BADGE`].
+    notes_send: u32,
     /// The unlock endpoint and the kernel's sender on it ([`unlock_grant`]).
     unlock: TryArc<Endpoint>,
     unlock_send: u32,
@@ -609,6 +614,7 @@ fn create(disk: Option<(TryArc<Endpoint>, Table)>) -> Result<Service, Error> {
     let apps_root = holder.insert_root(Object::Endpoint(apps.clone()), rights::SEND | rights::RECEIVE, 0).map_err(|_| Error::NoMemory)?;
     let packages_send = holder.mint_badge(apps_root, rights::SEND, 0, PACKAGES_BADGE).map_err(|_| Error::NoMemory)?;
     let updates_send = holder.mint_badge(apps_root, rights::SEND, 0, UPDATES_BADGE).map_err(|_| Error::NoMemory)?;
+    let notes_send = holder.mint_badge(apps_root, rights::SEND, 0, NOTES_BADGE).map_err(|_| Error::NoMemory)?;
     holder.close(apps_root).map_err(|_| Error::NoMemory)?;
     let apps_grant = Grant { name: APPS_CAP, object: Object::Endpoint(apps.clone()), rights: rights::RECEIVE, under: None, flags: 0 };
     let works = Notification::create().ok_or(Error::NoMemory)?;
@@ -651,7 +657,7 @@ fn create(disk: Option<(TryArc<Endpoint>, Table)>) -> Result<Service, Error> {
     }
     // Lives as long as the kernel: the service is never torn down.
     let holder = Box::leak(Box::new(holder));
-    Ok(Service { endpoint, holder, send, settings, settings_send, secrets, secrets_send, apps, apps_send, packages_send, updates_send, unlock, unlock_send, powerbox, powerbox_send, server })
+    Ok(Service { endpoint, holder, send, settings, settings_send, secrets, secrets_send, apps, apps_send, packages_send, updates_send, notes_send, unlock, unlock_send, powerbox, powerbox_send, server })
 }
 
 /// What the heap of `tfs-server` maps at a time (user/tfs-server/src/heap.rs).
@@ -1158,6 +1164,14 @@ pub fn packages_grant() -> Result<Grant<'static>, Error> {
     let guard = SERVICE.lock();
     let service = guard.as_ref().ok_or(Error::NoMemory)?;
     Ok(Grant { under: Some((service.holder, service.packages_send)), ..grant })
+}
+
+/// The same for the program that looks for updates (`crate::programs::update_watch`) and nobody else: 16 bytes of its own.
+pub fn notes_grant() -> Result<Grant<'static>, Error> {
+    let grant = apps_grant()?;
+    let guard = SERVICE.lock();
+    let service = guard.as_ref().ok_or(Error::NoMemory)?;
+    Ok(Grant { name: NOTES_CAP, under: Some((service.holder, service.notes_send)), ..grant })
 }
 
 /// A send-only grant on the unlock endpoint: for the boot module `unlock`

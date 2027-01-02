@@ -263,6 +263,7 @@ install-plain            uefi max     2 install_plain   cases
 install-refused          uefi max     2 install_refused cases
 update-refused           uefi max     2 update_refused  cases
 update-file              uefi max     2 update_file     release
+update-watch             uefi max     2 update_watch    release
 poweroff-tfs             uefi max     2 poweroff        cases
 reboot                   bios max     2 reboot          cases
 reboot-uefi              uefi max     2 reboot          cases
@@ -706,6 +707,17 @@ update_check() {
     echo pass
 }
 
+# `update-watch`: the desktop looks for updates by itself (ADR-0058 section 8), against a server of the test's own.
+update_watch_case() {
+    local name=$1 cpu=$2 smp=$3 dir="$OUT/$1" start=$SECONDS verdict=OK
+    rm -rf "$dir" && mkdir -p "$dir"
+    timeout $((3 * TIMEOUT)) python3 -I tests/update_watch.py "$dir" "$TEST_UPDATE_CHECK" "$NOTICES" \
+        qemu-system-x86_64 -M q35,i8042=off -cpu "$cpu" -m 1G -smp "$smp" -bios "$OVMF" -no-reboot -display none -vga std \
+        > "$OUT/$name.log" 2>&1 || verdict="FAIL (the end of $OUT/$name.log says where)"
+    rm -f "$dir"/*.raw "$dir"/*.img
+    echo "33 33" > "$OUT/$name.rc"
+    echo "$name|$verdict|$((SECONDS - start))" > "$OUT/$name.result"
+}
 # `update-file`: signed update files on USB sticks (ADR-0058 step 3). tests/update_file.py makes the
 # disk and the files, boots the disk by itself several times and judges it all.
 update_file_case() {
@@ -723,6 +735,7 @@ update_file_case() {
 }
 
 run_case_once() {
+    [[ "$1" = update-watch ]] && { update_watch_case "$1" "$3" "$4"; return; }
     [[ "$1" = update-file ]] && { update_file_case "$1" "$3" "$4"; return; }
     [[ "$1" = install-partitions ]] && { install_partitions_case "$1" "$3" "$4"; return; }
     [[ "$1" = install-disks ]] && { install_disks_case "$1" "$3" "$4"; return; }
@@ -2320,7 +2333,7 @@ update-file=412 install-beside=256 install-disks=208 install-by-hand-usb=169 ins
 install-partitions=151 linux-programs=139 usb-net=126 linux-shell=120 install-by-hand=105 linux-windows=102
 linux-confine=98 selftest-uefi-intel=96 linux-wine=92 selftest-uefi=86 high-memory=84 selftest-no-i8042=81
 hwtest-skipped-acpi=77 linux-filter=76 selftest-bios-intel=76 linux-gtk=72 selftest-bios-qemu64=72
-selftest-bios-smp1=70 selftest-bios=69 linux-libraries=67 core-threads-more=64 usb-log-save=64
+selftest-bios-smp1=70 selftest-bios=69 linux-libraries=67 core-threads-more=64 usb-log-save=64 update-watch=150
 parked-bios-smp20=63 memory-full=62 hwtest-usb-log=59 linux-many-windows=59 json-bios=56 ap-alloc-fail=52
 driver-vm-usb=52 swap=150 swap-nvme=155
 "
@@ -2379,7 +2392,7 @@ linux_programs() {
             { echo "A Linux test program failed to build (rustup target add x86_64-unknown-linux-musl)." >&2; exit 2; }
     done
 }
-if grep -qE '^(update-file|usb-net) ' <<< "$selected"; then
+if grep -qE '^(update-file|update-watch|usb-net) ' <<< "$selected"; then
     make --no-print-directory TEST_FETCH="$TEST_FETCH" test-fetch || { echo "The test's \`fetch\` failed to build." >&2; exit 2; }
     make --no-print-directory TEST_PACKAGES="$TEST_PACKAGES" TEST_SHELL="$TEST_SHELL" test-packages || { echo "The test's \`packages\` failed to build." >&2; exit 2; }
 fi
@@ -2405,12 +2418,13 @@ make_notices() {
             TOREN_NOTICE_KEY=$(< "$NOTICES/$key") "$SIGN_UPDATE" sign-notice "$UPDATE_KEYS/test.pub" "$NOTICES/$name" "$NOTICES/signed" > /dev/null || return
         rm "$NOTICES/signed" "$NOTICES/packed"
     done <<< "same 0.0.1 secret
+before 0.98.0 secret
 newer 0.99.0 secret
 forged 0.99.0 other-secret"
     # The notice of one and the head of the other.
     { head -c 36864 "$NOTICES/newer"; tail -c 36864 "$NOTICES/same"; } > "$NOTICES/changed"
 }
-if grep -qE '^(update-file|usb-net) ' <<< "$selected"; then
+if grep -qE '^(update-file|update-watch|usb-net) ' <<< "$selected"; then
     mkdir -p "$UPDATE_KEYS"
     cargo build --quiet --locked --release --manifest-path tools/sign-update/Cargo.toml &&
         for key in test other; do
@@ -2575,7 +2589,7 @@ fi
 
 # The install cases go on with an update (`update_check`), which boots ISOs of its own.
 {
-    awk '$1 != "update-file" && $1 !~ /^install-(by-hand|beside)/ {print $5, $6}' <<< "$selected"
+    awk '$1 !~ /^update-(file|watch)$/ && $1 !~ /^install-(by-hand|beside)/ {print $5, $6}' <<< "$selected"
     grep -qE '^install-(nvme|plain|virtio) ' <<< "$selected" && echo "update cases"
     grep -qE '^install-(nvme|virtio) ' <<< "$selected" && printf '%s cases\n' update_large update_damaged
     grep -q '^install-ahci ' <<< "$selected" && printf '%s cases\n' update_cancel update_refused
@@ -2625,7 +2639,7 @@ run_case() {
     echo "$n|$verdict|$secs|retried: QEMU crashed, code $rc/$first_boot" > "$OUT/$name.result"
 }
 
-export -f untouched_sum run_case_once run_case update_file_case install_by_hand_case install_beside_case install_disks_case install_partitions_case tfs_recovery_check extra_boot installed_sum same_files update_check update_refuses menu_of new_system new_selector
+export -f untouched_sum run_case_once run_case update_file_case update_watch_case install_by_hand_case install_beside_case install_disks_case install_partitions_case tfs_recovery_check extra_boot installed_sum same_files update_check update_refuses menu_of new_system new_selector
 export TEST_FILES TEST_UPDATE_CHECK NEXT_CHECK TEST_SHELL NOTICES ISO_ROOT TFS_RECOVERY SIGN_UPDATE UPDATE_KEYS TEST_UPDATER NEXT_UPDATER LINUX_PROGRAMS LINUX_DISK LINUX_SHELL LINUX_APPS LINUX_WINE LINUX_WINDOWS LINUX_WINDOWS_APPS LINUX_GTK LINUX_SOUND LINUX_SOUND_APPS OUT TIMEOUT OVMF ISO KERNEL KERNEL_SELFTEST KERNEL_CASES KERNEL_INSTALLED SELFTESTS VIRTUAL_GUEST VIRTUAL_GUEST_ACCEL
 # Keep the timer and 20-vCPU parking cases away from the parallel batch.
 # DOS-192: the parking case has aborted in QEMU's host RAM code under load.

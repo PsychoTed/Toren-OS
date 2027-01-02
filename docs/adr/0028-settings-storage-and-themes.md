@@ -310,6 +310,7 @@ and sees what each choice costs. They are four keys, kept only in `toren/boot.co
 | `security.threads` | `threads` | `one`, `apart`, `guard`, `shared`: what the two threads of a core may run at the same time. One thread rests; never two programs; a virtual machine, or a program that gave up system calls for good ([ADR-0063](0063-confining-chromiums-processes.md)), as Chromium does for web pages, never beside anything else; anything. `guard` is the default on every processor (John, 2026-12-29) |
 | `security.barrier` | `barrier` | `on`, `off`: IBPB when the processor goes from one program to another |
 | `security.branches` | `branches` | `all`, `guard`, `off`: from whom the kernel is protected against Spectre v2, on a processor that needs it done at each entry ([ADR-0076](0076-foreign-code-is-marked-by-toren.md)). `guard`, the default, means Linux and Windows programs and virtual machines |
+| `updates.check` | bool | Whether Toren asks GitHub once a day if there is a newer version ([ADR-0058](0058-updates-without-erasing-the-disk.md), section 8). `false` by default |
 | `network.cards` | `cards` | `shielded`, `all` |
 
 No line, or a value that the kernel does not know, is as if nobody had chosen: `guard`, `on`, `guard` and `all`. The page asks the kernel which choices matter
