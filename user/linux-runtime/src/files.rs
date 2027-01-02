@@ -87,6 +87,8 @@ struct Place<S> {
     name: Vec<u8>,
     /// The program changes nothing there. The service sees to that; here it gets the right answers.
     to_read: bool,
+    /// See [`Disk::hide_times`].
+    hides_times: bool,
     told: Told,
     /// Large writes go through shared memory.
     shares_writes: bool,
@@ -200,6 +202,7 @@ impl<S: Service> Disk<S> {
             root,
             name: Vec::new(),
             to_read: false,
+            hides_times: false,
             told: Told::new(),
             shares_writes: true,
         };
@@ -218,9 +221,20 @@ impl<S: Service> Disk<S> {
             root,
             name: name.into(),
             to_read,
+            hides_times: false,
             told: Told::new(),
             shares_writes: true,
         });
+    }
+
+    /// From now on everything in the place `name` was last changed in 1970, as with Flatpak, whose repositories have no times.
+    /// What an app brings along was made for that: a list of a folder's icons counts only if it is not older than the folder.
+    pub fn hide_times(&mut self, name: &[u8]) {
+        for place in self.places.iter_mut().filter(|place| place.name == name) {
+            place.hides_times = true;
+            // What was heard before has them.
+            place.told = Told::new();
+        }
     }
 
     /// The services take no memory from this program.
@@ -335,6 +349,9 @@ impl<S: Service> Disk<S> {
         let (node, mut metadata) = reply;
         if self.places[place].to_read && metadata.kind != Kind::Link {
             metadata.to_read = true;
+        }
+        if self.places[place].hides_times {
+            metadata.modified = 0;
         }
         Ok((join(place, node)?, metadata))
     }
