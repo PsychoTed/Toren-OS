@@ -40,6 +40,7 @@ Usage: sign-update [--secret-stdin] COMMAND
   new-notice-key SECRET PUB
                            make the weaker key that only says which version is the latest. SECRET is one
                            line of text for the secret TOREN_NOTICE_KEY on GitHub, PUB is public
+  check-notice-key PUB...  say whether the secret TOREN_NOTICE_KEY belongs to one of the public notice keys PUB
   sign-notice PUB OUT FILE...
                            what GitHub does every day: name the newest of the update files FILE that is
                            signed with the main key PUB, and write a notice of it, dated now, and its head to OUT
@@ -76,6 +77,7 @@ fn main() -> ExitCode {
         ["sign-notice", public, out, ref files @ ..] if !files.is_empty() => {
             sign_notice(public, out, files)
         }
+        ["check-notice-key", ref publics @ ..] if !publics.is_empty() => check_notice_key(publics),
         ["check-notice", public, file] => check_notice(public, file),
         ["pack", image, out, version, commit, time] => pack(image, out, version, commit, time),
         ["-h" | "--help"] => {
@@ -350,11 +352,31 @@ fn notice_secret(line: &str) -> Option<key::Secret> {
     Some(secret)
 }
 
-fn sign_notice(public: &str, out: &str, files: &[&str]) -> Result<()> {
-    nothing_there(&[out])?;
+fn secret_of_github() -> Result<key::Secret> {
     let secret = std::env::var(NOTICE_SECRET).map(Zeroizing::new);
     let secret = secret.ok().and_then(|line| notice_secret(&line));
-    let secret = secret.ok_or_else(|| format!("{NOTICE_SECRET} does not hold a notice key"))?;
+    secret.ok_or_else(|| format!("{NOTICE_SECRET} does not hold a notice key"))
+}
+
+/// Before a version that trusts the key is released: with another key it would never get an answer.
+fn check_notice_key(publics: &[&str]) -> Result<()> {
+    let secret = secret_of_github()?;
+    let own = NoticeSecret::from_secret(&secret).public();
+    let fingerprint = notice_fingerprint(&own)?;
+    for public in publics {
+        if read(public)?[..] == own[..] {
+            println!("{public}: {NOTICE_SECRET} is the other half of this key, {fingerprint}");
+            return Ok(());
+        }
+    }
+    Err(format!(
+        "{NOTICE_SECRET} is the other half of {fingerprint}, and none of the files has that key"
+    ))
+}
+
+fn sign_notice(public: &str, out: &str, files: &[&str]) -> Result<()> {
+    nothing_there(&[out])?;
+    let secret = secret_of_github()?;
     let (notice, head) = newest(public, files, now()?)?;
     let key = NoticeSecret::from_secret(&secret);
     let bytes = key.sign(&notice);

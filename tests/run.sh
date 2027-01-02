@@ -2465,6 +2465,8 @@ make_notices() {
     rm -rf "$NOTICES" && mkdir -p "$NOTICES" || return
     "$SIGN_UPDATE" new-notice-key "$NOTICES/secret" "$NOTICES/pub" > /dev/null &&
         "$SIGN_UPDATE" new-notice-key "$NOTICES/other-secret" "$NOTICES/other-pub" > /dev/null || return
+    TOREN_NOTICE_KEY=$(< "$NOTICES/secret") "$SIGN_UPDATE" check-notice-key "$NOTICES/other-pub" "$NOTICES/pub" > /dev/null || return
+    ! TOREN_NOTICE_KEY=$(< "$NOTICES/secret") "$SIGN_UPDATE" check-notice-key "$NOTICES/other-pub" 2> /dev/null || return
     while read -r name version key; do
         "$SIGN_UPDATE" pack build/system.sparse "$NOTICES/packed" "$version" abc 2000000000 > /dev/null &&
             "$SIGN_UPDATE" --secret-stdin sign "$UPDATE_KEYS/test.key" "$NOTICES/packed" "$NOTICES/signed" <<< "only for this test run" > /dev/null &&

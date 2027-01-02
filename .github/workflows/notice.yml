@@ -81,10 +81,12 @@ jobs:
           if [ -z "$TOREN_NOTICE_KEY" ]; then
             echo "::notice::There is no notice key yet, so nothing is signed."; exit 0
           fi
+          chmod +x tool/sign-update
+          # Also before there is anything to sign: a version that trusts another key would never get an answer.
+          tool/sign-update check-notice-key tool/notice-keys/*.pub
           if [ -z "$(ls heads)" ]; then
             echo "::notice::No release has an update file yet, so nothing is signed."; exit 0
           fi
-          chmod +x tool/sign-update
           tool/sign-update sign-notice tool/toren.pub toren-x86_64.notice heads/*
           echo "signed=yes" >> "$GITHUB_OUTPUT"
       - name: Check it with the public keys in the source
