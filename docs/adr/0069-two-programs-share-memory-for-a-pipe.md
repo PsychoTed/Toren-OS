@@ -128,6 +128,19 @@ to one brings up to 32 KiB of what waits after it, and the process gives the nex
 - If it reads more than came ahead, it asks. So a read that gives less than it was asked for still means that there is no more, which programs with `EPOLLET` rely on.
 - Whoever waits for room in the pipe hears of it when the bytes go ahead, not when they are read.
 
+### Measured (2027-01-02)
+
+Both changes together, Firefox on the ThinkPad (KVM, 4 processors), against the same version without them:
+
+| |without|with|
+|-|-|-|
+|Questions each second to the service while a page loads|3,031 and 3,398|2,394 and 2,542|
+|The service in a 1080p film, of the whole computer|9.3 and 8.9 %|7.8 and 7.7 %|
+|The page's process|9.9 and 10.7 %|8.5 and 7.8 %|
+|Idle|32.9 and 34.1 %|36.6 and 36.5 %|
+
+No gain is shown for Firefox's start (median 16.7 against 16.8 s until the page, five each) or for how many pictures a film loses (42 to 75 without, 44 and 53 with). **Not measured on real hardware.**
+
 ## Alternatives considered
 
 - **A kernel call that answers one request and waits for the next.** Saves a call for each message, for everything on Toren. But the four messages for each request and its answer would still be sent.
