@@ -324,6 +324,8 @@ driver-vm-lend-sound-iommu-intel bios max,+svm,+npt 2 driver_vm_lend_sound cases
 driver-vm-refused-sound-no-iommu bios max,+svm,+npt 2 driver_vm_refused_sound cases
 driver-vm-package-sound-iommu-intel bios max,+svm,+npt 2 driver_vm_package_sound cases
 "
+        # They play in real time on a processor that QEMU emulates: beside others a slow computer fails them (DOS-373).
+        JOBS=1
     elif [ "$VIRTUAL_GUEST_ACCEL" = tcg ]; then
         # Emulated AMD virtualization, so any machine can run it. Intel's is not emulated by QEMU.
         CASES="

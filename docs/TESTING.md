@@ -1155,7 +1155,7 @@ gets the card of the one before. `make test-driver-vm-attack` has a guest that t
 writes all over its configuration (`tools/driver-vm/try-lend`); the same orders must work inside its memory. Without an IOMMU (`driver-vm-attack-no-iommu`) the attack must succeed, so that what the user is told stays true. It needs a guest that is built first, so
 only the workflow `driver-vm` runs it on GitHub. QEMU does not show real resets or how long anything takes.
 
-`make test-driver-vm-sound` does the same for a sound controller and its guest (ADR-0071): `driver-vm-sound-*` listens to QEMU's recording of a tone and waits
+`make test-driver-vm-sound` does the same for a sound controller and its guest (ADR-0071), one case at a time, since they play in real time (DOS-373): `driver-vm-sound-*` listens to QEMU's recording of a tone and waits
 until Toren has the controller back, `driver-vm-sound-play-*` types `sound` into the shell, which plays through the sound service, `driver-vm-lend-sound-*` kills `vm-host` four times while it plays, and `driver-vm-refused-sound-no-iommu` checks that nobody gets
 the controller without an IOMMU. `driver-vm-package-sound-iommu-intel` starts the same guest as a driver package (ADR-0071): changed, too long and foreign files, too little
 memory, two starts at once, a caller that writes to the files meanwhile and one that is ended in the middle must be refused without losing a page, and the guest must come back three times and then count as failed.
