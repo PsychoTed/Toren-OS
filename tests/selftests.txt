@@ -29,6 +29,7 @@ endpoint_bind
 entropy
 events
 for_apps
+frame_banks
 frame_ownership
 frame_promise
 frames

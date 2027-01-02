@@ -291,8 +291,8 @@ run disabled transparent huge pages for the QEMU process
 (`PR_SET_THP_DISABLE`), while leaving the guest mappings unchanged.
 
 The serial logs report `boot_memory` counters. Buddy metadata is measured in
-allocated bytes and scales with the highest managed frame number, including
-holes. Direct-map table bytes count the table pages allocated to map the boot
+allocated bytes, without large holes; `with_holes` says what one table up to
+the highest page would take. Direct-map table bytes count the table pages allocated to map the boot
 memory map, excluding page tables created later for devices. Kernel boot time
 runs from kernel entry to self-test entry using the calibrated TSC and excludes
 firmware and bootloader time.
