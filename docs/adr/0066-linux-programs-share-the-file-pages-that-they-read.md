@@ -71,7 +71,8 @@ A program can then have old and new parts of a file that is written over while i
 ### Several parts for one question
 
 When Firefox starts for the third time, its main thread touches 1,800 parts of files that are all kept, one question and about 0.4 ms each (2027-01-02). So a program that
-maps a part to read or to run gets up to three after it with the same answer (`MORE_PAGES`). Measured: 978 questions instead of about 1,800, and 0.40 s in all instead of 0.62 to 0.74.
+maps a part to read or to run gets up to three after it with the same answer (`MORE_PAGES`). Measured up to the window: 978 such faults instead of about 1,800, and 0.40 s for them instead of 0.62 to 0.74. Each question takes longer, so the waiting
+for `tfs-server` alone did not get shorter.
 
 - **Only what is kept for the same reader.** Nothing is read from the disk for it, and a part that others have read counts as missing, as before.
 - **Not for what the program can write to.** It soon has copies of its own of the pages that it writes to.
