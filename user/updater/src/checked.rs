@@ -142,5 +142,10 @@ mod tests {
                 .iter()
                 .all(|file| PublicKey::parse(file).is_some())
         );
+        assert!(
+            built::NOTICE_KEYS
+                .iter()
+                .all(|file| toren_update::notice::NoticeKey::parse(file).is_some())
+        );
     }
 }

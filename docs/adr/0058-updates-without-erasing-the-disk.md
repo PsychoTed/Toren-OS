@@ -172,7 +172,7 @@ key signs every update, as in section 5. A second, weaker key on GitHub signs on
 since nothing can be installed without it. *Built so far (2026-12-31):* the notice and its rules (`user/toren-update/src/notice.rs`), making and
 checking one with `tools/sign-update`, the workflow that signs every day (`.github/workflows/notice.yml`), which waits for the key, and the shell
 commands `update check` and `update get` (`update-check`), which ask only when they are typed. Since 2027-01-02 also the daily check and what it
-remembers. *Not yet:* a notice key, the line in the desktop, the switch in Settings, and the box in the installer.
+remembers. The line in the desktop, the switch in Settings, the box in the installer and the notice key came on 2027-01-02.
 
 **Why a second key.** The signature on an update says that it is genuine, not that it is the newest. Somebody who controls what Toren gets can go on
 serving last year's version, whose holes are known. Only a statement that is renewed all the time shows that, and

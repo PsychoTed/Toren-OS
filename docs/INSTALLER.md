@@ -440,7 +440,8 @@ An older Toren has none and refuses every file, so the first one with the key is
 silent when there is none. `update check` in an ordinary boot asks GitHub at once
 ([ADR-0058](adr/0058-updates-without-erasing-the-disk.md) section 8). `update-check` then has the network and nothing else. It fetches one file of 72 KiB, the same for everybody, and believes it only if the
 notice key signed the notice and the main key the version that it names. It follows GitHub's redirection only to GitHub's own servers over HTTPS.
-There is no notice key yet ([`user/updater/notice-keys`](../user/updater/notice-keys/README.md)), so today it says that it cannot check.
+The notice key is in Toren since 2027-01-02 ([`user/updater/notice-keys`](../user/updater/notice-keys/README.md)); a version from before then says that it cannot check. GitHub signs
+the first notice when the first release has an update file. Until then no answer comes, and that too is said after 30 days.
 Beside the desktop it remembers the newest notice so far and believes no older one; `update check` does not yet.
 
 `update get` asks the same, downloads the newer version's update file into memory, and hands that to the kernel, which gives `updater` a copy that no
