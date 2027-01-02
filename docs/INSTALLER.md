@@ -633,7 +633,7 @@ sections above describe. Both use the same installer, `user/installer`, with the
   notes them as files in `/apps/.wanted` on the new disk, with the chosen language in them, and the package service of the installed Toren fetches them when it reaches the server
   ([ADR-0065](adr/0065-an-app-library-with-flathub.md)): the first attempt 15 seconds after the desktop has started, every 15 seconds until there is a network, and with longer pauses, at most 10 minutes, if the server
   does not answer. The list of apps comes first, so that the app library has something to show meanwhile, and Proton, by far the largest, last. Until a program is here, the Apps menu has it with "(being fetched)"
-  after its name, and a click opens the app library, which says how far it is. The last page of the installer tells about this. What the user installs or removes meanwhile goes first. One that the user stops, or that
+  after its name, and a click opens the app library, which says how far it is. The last page of the installer tells about this, and so does a notice on the desktop, once after each start as long as something waits. What the user installs or removes meanwhile goes first. One that the user stops, or that
   does not exist any more, is not tried again.
 * **Updates:** on the same page is a box that is ticked from the start: whether the installed Toren looks for a newer version by itself, once a day (John, 2027-01-01; [ADR-0058](adr/0058-updates-without-erasing-the-disk.md) section 8).
   The installer writes it as `updates.check` with the other settings. An installation by commands does not ask, and leaves it off; Settings has the switch.

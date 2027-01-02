@@ -199,10 +199,13 @@ impl List {
         self.docked = other.docked;
     }
 
-    /// Take over what `other` knows of the icons of the apps that are here too.
+    /// Take over what `other` knows of the icons of the apps that are here too. One that was still to be fetched there had none, and can
+    /// have one now.
     pub fn take_icons(&mut self, other: &Self) {
         for index in 0..self.len {
-            if let Some(same) = other.find(self.id(index)) {
+            if let Some(same) = other.find(self.id(index))
+                && (!other.waits(same) || self.waits(index))
+            {
                 self.apps[index].icon = other.icon(same);
             }
         }
@@ -246,6 +249,12 @@ impl List {
         self.apps[..self.len]
             .get(index)
             .is_some_and(|app| app.waits)
+    }
+
+    /// Whether any of them is still to be fetched.
+    #[cfg_attr(test, allow(dead_code))]
+    pub fn any_waits(&self) -> bool {
+        self.apps[..self.len].iter().any(|app| app.waits)
     }
 
     /// The one that was added last is still to be fetched, and says so after its name.
@@ -730,6 +739,27 @@ mod tests {
         new.add("windows.npp/b.lnk", &name("E"), false, [0; 2]);
         let found = ["windows.npp", "windows.npp/b.lnk", "windows.np"].map(|id| new.find(id));
         assert_eq!(found, [Some(3), Some(4), None]);
+    }
+
+    #[test]
+    fn an_app_gets_its_icon_when_it_has_been_fetched() {
+        let list = |waits: bool| {
+            let mut list = Box::new(List::EMPTY);
+            assert!(list.add("org.a", &name("A"), false, [0; 2]));
+            if waits {
+                list.last_waits();
+            }
+            assert_eq!(list.any_waits(), waits);
+            list
+        };
+        let mut old = list(true);
+        old.set_icon(0, Icon::Missing);
+        // It is not asked for again as long as the app waits, but when it is there.
+        for (waits, asks) in [(true, None), (false, Some(0))] {
+            let mut new = list(waits);
+            new.take_icons(&old);
+            assert_eq!(new.without_icon(), asks);
+        }
     }
 
     #[test]

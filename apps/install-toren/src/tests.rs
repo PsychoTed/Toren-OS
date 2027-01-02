@@ -89,7 +89,7 @@ fn beside_windows_with_a_shared_partition() {
     test.world.0.borrow_mut().state.phase = Phase::Done;
     test.wait();
     assert!(test.has("Toren is installed"));
-    assert!(test.has("The programs you chose are fetched when Toren has a network."));
+    assert!(test.has("The programs you chose are not here yet."));
 }
 
 #[test]

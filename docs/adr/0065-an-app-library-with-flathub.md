@@ -117,7 +117,7 @@ So one signature covers everything, and it does not matter which server or cache
 
 11. **The system's language: done.** Flathub keeps translations in extensions of their own (`<id>.Locale`), with a folder for each language. The library fetches the files of the chosen language only, one by one, and checks them like
     all others: 5 MB for GNOME's runtime in Swedish, instead of 390 MB for every language. Flathub sees which language that is, and the library says so. The files go where the app's own links to them lead (`share/runtime/locale/<language>`). An installed app without the chosen
-    language counts as having a newer version, so nothing is fetched unless the user asks. The app is started with `LANG` for the language only if its runtime has it, and in English otherwise.
+    language counts as having a newer version, so nothing is fetched unless the user asks. The app library says "Translation to fetch" when nothing else is missing. The app is started with `LANG` for the language only if its runtime has it, and in English otherwise.
 
 12. **What else an app has apart from itself: done.** Some apps name further packages that always belong to them, each with the folder that it looks in, such as Wine's for .NET programs
     (`[Extension …]` with a `directory`). They are fetched with the app into that folder, and `extensions/<id>/<version>/` beside the app's files says which version is there. A missing or older one counts as a newer version of the app.

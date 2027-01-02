@@ -298,7 +298,7 @@ impl<S: Server, D: Disk> Packages<'_, S, D> {
         let index = self.index()?;
         let list = self.list(&index, "")?;
         let mut apps = self.installed()?;
-        apps.retain(|app| newer(&list, app).is_ok_and(|bytes| bytes.is_some()));
+        apps.retain(|app| newer(&list, app).is_ok_and(|new| new.is_some()));
         Ok(apps.into_iter().map(|app| app.id).collect())
     }
 
@@ -501,9 +501,16 @@ fn append(all: &mut Vec<u8>, piece: &[u8]) -> Result<()> {
     Ok(())
 }
 
+/// What there is to fetch for an app that is installed.
+pub(crate) struct Newer {
+    pub bytes: u64,
+    /// The app and what it runs on are the newest, and only the user's language is missing.
+    pub is_only_language: bool,
+}
+
 /// How much there is to fetch if the list has a newer version of the app, of its parts, of its runtime or of what draws for it, or what one of them lacks in the
 /// user's language. One that is no longer in the list stays as it is.
-pub(crate) fn newer(list: &(Checksum, Vec<u8>), app: &Installed) -> Result<Option<u64>> {
+pub(crate) fn newer(list: &(Checksum, Vec<u8>), app: &Installed) -> Result<Option<Newer>> {
     let list = Summary::parse(&list.0, &list.1)?;
     let app_name = tool::full_name(&app.id);
     let is_new = list
@@ -521,12 +528,16 @@ pub(crate) fn newer(list: &(Checksum, Vec<u8>), app: &Installed) -> Result<Optio
             bytes = Some(found.download.saturating_add(bytes.unwrap_or(0)));
         }
     }
+    let is_only_language = bytes.is_none();
     for what in &app.untranslated {
         if let Some(all) = list.find(&what.name)? {
             bytes = Some(what.bytes(&all).saturating_add(bytes.unwrap_or(0)));
         }
     }
-    Ok(bytes)
+    Ok(bytes.map(|bytes| Newer {
+        bytes,
+        is_only_language,
+    }))
 }
 
 const BAD: Error = Error::Repository(toren_flatpak::Error::Malformed("runtime"));

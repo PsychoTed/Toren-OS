@@ -127,8 +127,11 @@ impl<S: Server, D: Disk> Packages<'_, S, D> {
             write(&mut out, toren_shelf::VERSION, &app.version);
             write(&mut out, toren_shelf::RUNTIME, &app.runtime);
             let bytes = list.as_ref().map(|list| newer(list, &app)).transpose()?;
-            if let Some(bytes) = bytes.flatten() {
-                write(&mut out, toren_shelf::OUTDATED, bytes);
+            if let Some(new) = bytes.flatten() {
+                write(&mut out, toren_shelf::OUTDATED, new.bytes);
+                if new.is_only_language {
+                    out.push_str(&format!("{}\n", toren_shelf::ONLY_LANGUAGE));
+                }
             }
         }
         Ok(out)

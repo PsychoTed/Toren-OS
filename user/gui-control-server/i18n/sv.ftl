@@ -148,6 +148,7 @@ linux-file-no-libraries = { $app } behöver bibliotek som inte finns här. De f�
 # Användarens egna systemfiler används inte: skrivbordet varade två gånger inte en minut med dem (ADR-0064).
 system-files-skipped = Dina egna systemfiler används inte: skrivbordet stannade två gånger. Se System i Filer.
 driver-fetched = Toren hämtar en drivrutin från GitHub. Stäng av det i Inställningar, Drivrutiner.
+programs-coming = Toren hämtar programmen du valde så snart det finns nätverk. Följ dem i Appbiblioteket.
 
 # Toren looks for updates by itself (ADR-0058). { $app } is the version, and then a number of days over 30.
 update-found = Toren OS { $app } finns att hämta. Se Uppdateringar i Inställningar.

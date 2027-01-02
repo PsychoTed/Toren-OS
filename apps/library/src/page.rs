@@ -79,8 +79,12 @@ pub fn lines(
     let fact = |id, name, value: &str| {
         Line::id(Text::id(id).with(name, String::from(value)), Role::TextDim)
     };
-    if let Some(bytes) = installed.and_then(About::outdated) {
-        let text = Text::id(ids::NEWER).with("fetch", mb(bytes));
+    if let Some((app, bytes)) = installed.and_then(|app| Some((app, app.outdated()?))) {
+        let what = match app.lacks_only_language() {
+            true => ids::TRANSLATION,
+            false => ids::NEWER,
+        };
+        let text = Text::id(what).with("fetch", mb(bytes));
         lines.push(Line::id(text, Role::Accent));
     }
     if app.is_incomplete() {

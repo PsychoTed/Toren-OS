@@ -395,7 +395,13 @@ impl<S: System> Library<S> {
             .is_some_and(|app| app.outdated().is_some())
     }
 
-    /// How many apps have a newer version.
+    /// Whether all that there is to fetch for the app is the user's language.
+    fn is_untranslated(&self, id: &str) -> bool {
+        self.installed(id)
+            .is_some_and(|app| app.lacks_only_language())
+    }
+
+    /// How many apps have a newer version, or a translation that is not here.
     fn outdated(&self) -> usize {
         let old = apps(&self.installed).filter(|app| app.outdated().is_some());
         old.count()
@@ -544,7 +550,12 @@ impl<S: System> Library<S> {
             if self.can_change() {
                 update = update.on_press(Msg::UpdateAll);
             }
-            let text = label(Text::id(ids::OUTDATED).with("n", count)).align(Align::Start);
+            let mut old = apps(&self.installed).filter(|app| app.outdated().is_some());
+            let what = match old.all(|app| app.lacks_only_language()) {
+                true => ids::UNTRANSLATED,
+                false => ids::OUTDATED,
+            };
+            let text = label(Text::id(what).with("n", count)).align(Align::Start);
             right.push(
                 row(vec![text.fill(), update.length(Length::Fixed(160))])
                     .spacing(8)
@@ -609,7 +620,9 @@ impl<S: System> Library<S> {
             return label(Text::data("")); // i18n: data (cannot happen)
         };
         let language = self.system.language();
-        let mark = if self.is_outdated(app.id) {
+        let mark = if self.is_untranslated(app.id) {
+            Some((ids::IS_UNTRANSLATED, Role::Accent))
+        } else if self.is_outdated(app.id) {
             Some((ids::IS_OUTDATED, Role::Accent))
         } else if self.installed(app.id).is_some() {
             Some((ids::IS_INSTALLED, Role::Ok))

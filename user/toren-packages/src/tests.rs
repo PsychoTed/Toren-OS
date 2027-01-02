@@ -480,7 +480,9 @@ fn an_older_version_is_replaced() {
         // The window learns it without a question to the server.
         let (shelf, asked) = with(disk, Files::default(), |p| p.installed_shelf().unwrap());
         assert!(asked.is_empty());
-        let bytes = toren_shelf::apps(&shelf).next().unwrap().outdated();
+        let app = toren_shelf::apps(&shelf).next().unwrap();
+        assert!(!app.lacks_only_language());
+        let bytes = app.outdated();
         let found = with(disk, Files::default(), |p| p.outdated()).0.unwrap();
         assert_eq!(found.is_empty(), bytes.is_none());
         bytes
@@ -1309,10 +1311,10 @@ fn another_language_is_something_to_update() {
     }
     disk.language = "sv";
     let shelf = with(&mut disk, Files::default(), |p| p.installed_shelf()).0;
-    let bytes = toren_shelf::apps(&shelf.unwrap())
-        .next()
-        .unwrap()
-        .outdated();
+    let shelf = shelf.unwrap();
+    let app = toren_shelf::apps(&shelf).next().unwrap();
+    let bytes = app.outdated();
+    assert!(app.lacks_only_language());
     assert!(
         bytes.is_some_and(|bytes| (1..100_000).contains(&bytes)),
         "{bytes:?}"

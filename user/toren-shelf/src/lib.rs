@@ -34,6 +34,8 @@ pub const DOWNLOAD: &str = "download";
 /// Of one that is installed.
 pub const VERSION: &str = "version";
 pub const OUTDATED: &str = "outdated";
+/// Besides [`OUTDATED`]: all there is to fetch is the user's language.
+pub const ONLY_LANGUAGE: &str = "only-language";
 pub const RUNTIME: &str = "runtime";
 /// Of one that is not installed yet, but will be by itself: why it did not come so far, as the service's state says it, or 0.
 pub const WAITS: &str = "waits";
@@ -228,6 +230,11 @@ impl<'a> About<'a> {
     /// Whether there is a newer version of an installed app or of what it runs on, and how much there is to fetch.
     pub fn outdated(&self) -> Option<u64> {
         self.text(OUTDATED, "")?.parse().ok()
+    }
+
+    /// Whether that is no newer version, but only what the app says in the user's language.
+    pub fn lacks_only_language(&self) -> bool {
+        self.has(ONLY_LANGUAGE)
     }
 
     /// Whether it is still to be installed by itself ([`WAITS`]).

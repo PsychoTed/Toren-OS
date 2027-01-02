@@ -149,6 +149,7 @@ linux-file-no-libraries = { $app } braucht Bibliotheken, die hier fehlen. Sie ko
 # Die eigenen Systemdateien werden weggelassen: Der Desktop hielt damit zweimal keine Minute (ADR-0064).
 system-files-skipped = Ihre eigenen Systemdateien sind außer Gebrauch: Der Desktop endete zweimal. Siehe System in Dateien.
 driver-fetched = Toren lädt einen Treiber von GitHub. Abschalten: Einstellungen, Treiber.
+programs-coming = Toren lädt die gewählten Programme, sobald es ein Netzwerk gibt. Siehe App-Bibliothek.
 
 # Toren looks for updates by itself (ADR-0058). { $app } is the version, and then a number of days over 30.
 update-found = Toren OS { $app } ist verfügbar. Siehe Updates in Einstellungen.
