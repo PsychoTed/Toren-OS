@@ -22,10 +22,15 @@ LOGS = 4
 DONE = rb"Do what goes wrong, and write 'log save'"
 
 
-def keyboard(pc):
-    """The keyboard and the mouse are back: they were away while the stick was written."""
-    for _ in range(2):
-        pc.wait(rb"report ring armed", 60)
+def result(pc, what):
+    """What came of the save is said at once, and again when the USB drivers are back, whose lines push it off the screen."""
+    pc.wait(rb"Saving\.", 90)
+    saving = pc.read
+    pc.wait(what, 90)
+    pc.wait(what, 60)
+    # The keyboard and the mouse were away while the stick was written.
+    if (back := pc.text()[saving:pc.read].count(b"report ring armed")) != 2:
+        raise SystemExit(f"FAIL {pc.name}: {back} of the keyboard and the mouse were back when the result was said again")
 
 
 def start(out, name, qemu, stick, names):
@@ -44,10 +49,9 @@ def main():
     before = gpt_disk.outside_sha(stick, LOGS)
 
     with start(out, "logs", qemu, stick, names) as pc:
-        pc.wait(rb"Saved: TOREN-LOGS", 90)
+        result(pc, rb"Saved: TOREN-LOGS")
         pc.wait(DONE)
         pc.wait(PROMPT)
-        keyboard(pc)
         pc.type("shutdown")
         pc.wait(rb"Saved: TOREN-LOGS", 90)
         if pc.qemu.wait(60) != 0:
@@ -71,9 +75,8 @@ def main():
 
     subprocess.run(["sgdisk", "-d", str(LOGS), stick], check=True, capture_output=True)
     with start(out, "no-partition", qemu, stick, names) as pc:
-        pc.wait(rb"Not saved: [^\n]+", 90)
+        result(pc, rb"Not saved")
         pc.wait(PROMPT)
-        keyboard(pc)
         pc.type("ver")
         pc.wait(rb"Toren OS")
     say("ok: without the partition it says so, and the shell works")
