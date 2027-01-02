@@ -140,6 +140,7 @@ extern "C" fn begin(startup: u64) -> ! {
     let folders = words.next().unwrap_or_default();
     let servers = number(words.next());
     let language = words.next().unwrap_or_default();
+    let zone = words.next().unwrap_or_default();
     let colours = words.next().unwrap_or_default();
     let ([Some(base), Some(from), Some(len)], Some(servers)) = (numbers, servers) else {
         fail("this program is started with the command `linux`");
@@ -221,7 +222,7 @@ extern "C" fn begin(startup: u64) -> ! {
         locale = app::locale(&mut files, language);
         let mut machine = [0; 16];
         let made = libtoren::random_fill(&mut machine).map_err(|_| HostError::Io);
-        if let Err(e) = made.and_then(|_| app::prepare(&mut files, machine, has_users)) {
+        if let Err(e) = made.and_then(|_| app::prepare(&mut files, machine, has_users, zone)) {
             fail(&format!("cannot prepare the app's folder ({e:?})"));
         }
         if let Some(kind) = drawing

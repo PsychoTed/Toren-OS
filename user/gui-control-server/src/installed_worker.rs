@@ -828,27 +828,32 @@ fn launch(apps: Endpoint, start: Start) -> (Outcome, AppId) {
         return (Outcome::Failed, AppId::EMPTY);
     };
     let colours = crate::theme::palette().to_bytes();
+    let zone = toren_settings::local_zone().raw();
     let request = match start.file {
         Some(_) if id.is_empty() => Request::StartFile {
             colours,
             language,
+            zone,
             layout,
         },
         Some(_) if id != WINE => Request::OpenWith {
             colours,
             language,
+            zone,
             layout,
             id,
         },
         Some(_) => Request::Open {
             colours,
             language,
+            zone,
             layout,
             name: start.name,
         },
         None => Request::Start {
             colours,
             language,
+            zone,
             engine: start.engine,
             layout,
             id,

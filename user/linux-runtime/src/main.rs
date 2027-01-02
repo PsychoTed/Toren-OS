@@ -10,7 +10,7 @@
 //! process for `fork`, ADR-0050), `service` (what the programs share) and `wake` (raised when something of that or the
 //! input changes; the runtime raises it too, to wake its own thread that waits for it). For an installed app that the desktop starts there is also `font-regular`, the system's font (`wine.rs`). The arguments are seven words: where in
 //! memory the program's code is, where its own file starts in the bundle, how long that is, the
-//! folders' object numbers, whether there is a desktop for windows, the user's language, and the colours of the desktop or `-`. Then come the program's name and its arguments.
+//! folders' object numbers, whether there is a desktop for windows, the user's language and time zone, and the colours of the desktop or `-`. Then come the program's name and its arguments.
 //!
 //! The program can overwrite everything here. That gains it nothing: the process has only the
 //! capabilities that the launcher gave it (ADR-0017 requirement 10).

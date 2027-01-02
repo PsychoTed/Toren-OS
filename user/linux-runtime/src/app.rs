@@ -34,6 +34,9 @@ const GROUP: &[u8] = b"user:x:1000:\nnogroup:x:65534:\n";
 /// network for it, and stands still when nobody answers there.
 const HOSTS: &[u8] = b"127.0.0.1 localhost toren\n";
 const MACHINE: &[u8] = b"machine-id";
+/// The user's time zone: a link to the rules for it, and its name.
+const LOCAL_TIME: &[u8] = b"localtime";
+const ZONE_NAME: &[u8] = b"timezone";
 /// Where Flatpak says what an app may see of the computer: a name in `/run`, which is only memory, and the folder of the
 /// app's own that it is a link to.
 pub const FROM_COMPUTER: (&[u8], &[u8]) = (b"host", b"/etc/host");
@@ -221,7 +224,13 @@ fn is_for_pages(entry: &[u8]) -> bool {
 
 /// Make what is missing in `/`. `random` is for the number of this machine, which is another one for each app, so that they
 /// cannot tell that they are on the same. `has_users`: [`USER`] is there, which may be closed now.
-pub fn prepare(files: &mut impl Files, random: [u8; 16], has_users: bool) -> Result<(), HostError> {
+/// `zone`: the user's time zone, such as `Europe/Stockholm`.
+pub fn prepare(
+    files: &mut impl Files,
+    random: [u8; 16],
+    has_users: bool,
+    zone: &str,
+) -> Result<(), HostError> {
     let root = files.root();
     let links: [(&[u8], &[u8]); 4] = [
         (b"bin", b"usr/bin"),
@@ -262,6 +271,7 @@ pub fn prepare(files: &mut impl Files, random: [u8; 16], has_users: bool) -> Res
         files.write_file(file, 0, text)?;
     }
     let runtime = files.lookup(root, RUNTIME.as_bytes())?.0;
+    set_zone(files, etc, runtime, zone)?;
     let shared = match files.lookup(runtime, SETTINGS) {
         Ok((shared, _)) => files.list(shared)?,
         Err(_) => Vec::new(),
@@ -274,6 +284,37 @@ pub fn prepare(files: &mut impl Files, random: [u8; 16], has_users: bool) -> Res
     own_folders(files)?;
     downloads(files)?;
     users(files, has_users)
+}
+
+/// Say which time zone the user has, at each start, where the C library and most programs look: a link to the runtime's rules for it, and
+/// its name. Without rules for it, which a runtime can lack, programs show UTC.
+fn set_zone(files: &mut impl Files, etc: Node, runtime: Node, zone: &str) -> Result<(), HostError> {
+    let parts = [&b"share"[..], b"zoneinfo"].into_iter();
+    let parts = parts.chain(zone.split('/').map(str::as_bytes));
+    let found = parts.into_iter().try_fold(runtime, |at, part| {
+        Ok::<_, HostError>(files.lookup(at, part)?.0)
+    });
+    let zone = if found.is_ok() { zone } else { "UTC" };
+    let target = ["/", RUNTIME, "/share/zoneinfo/", zone].concat();
+    let is_so = match files.lookup(etc, LOCAL_TIME) {
+        Ok((link, about)) => {
+            about.kind == Kind::Link && files.read_link(link)? == target.as_bytes()
+        }
+        Err(_) => false,
+    };
+    if is_so {
+        return Ok(());
+    }
+    for name in [LOCAL_TIME, ZONE_NAME] {
+        match files.remove(etc, name) {
+            Ok(()) | Err(HostError::NotFound) => {}
+            Err(why) => return Err(why),
+        }
+    }
+    let name = files.create(etc, ZONE_NAME, Kind::File, 0o644)?;
+    files.write_file(name, 0, [zone, "\n"].concat().as_bytes())?;
+    // Last: with it all is done.
+    files.create_link(etc, LOCAL_TIME, target.as_bytes())
 }
 
 /// The environment of an app. With `drawing`, [`GRAPHICS`] is there, and it was [prepared](prepare_driver) for that.
@@ -470,7 +511,7 @@ mod tests {
         for name in [&b"fonts"[..], b"passwd"] {
             files.create(shared, name, Kind::Folder, 0o755).unwrap();
         }
-        prepare(&mut files, [0x5a; 16], false).unwrap();
+        prepare(&mut files, [0x5a; 16], false, "UTC").unwrap();
         let etc = files.lookup(root, b"etc").unwrap().0;
         let fonts = files.lookup(etc, b"fonts").unwrap().0;
         assert_eq!(files.read_link(fonts).unwrap(), b"/usr/etc/fonts");
@@ -488,11 +529,41 @@ mod tests {
         let group = files.lookup(etc, b"group").unwrap().0;
         files.set_size(group, 0).unwrap();
         files.create(shared, b"new", Kind::File, 0o644).unwrap();
-        prepare(&mut files, [1; 16], false).unwrap();
+        prepare(&mut files, [1; 16], false, "UTC").unwrap();
         assert_eq!(text(&mut files, etc, MACHINE), machine);
         assert_eq!(text(&mut files, etc, b"group"), GROUP);
         assert!(files.lookup(etc, b"new").is_ok());
-        assert_eq!(files.list(etc).unwrap().len(), 7);
+        assert_eq!(files.list(etc).unwrap().len(), 9);
+    }
+
+    #[test]
+    fn an_app_has_the_users_time_zone() {
+        let mut files = Tree::new(|| 0);
+        let root = files.root();
+        let mut at = files.create(root, b"usr", Kind::Folder, 0o755).unwrap();
+        let shared = files.create(at, b"etc", Kind::Folder, 0o755).unwrap();
+        // The runtime's own does not count.
+        files.create_link(shared, LOCAL_TIME, b"UTC").unwrap();
+        for name in [&b"share"[..], b"zoneinfo", b"Europe"] {
+            at = files.create(at, name, Kind::Folder, 0o755).unwrap();
+        }
+        files.create(at, b"Stockholm", Kind::File, 0o644).unwrap();
+        for (zone, shown) in [
+            ("Europe/Stockholm", "Europe/Stockholm"),
+            ("Europe/Stockholm", "Europe/Stockholm"),
+            ("Europe/Paris", "UTC"),
+            ("", "UTC"),
+            ("Europe/Stockholm", "Europe/Stockholm"),
+            ("UTC", "UTC"),
+        ] {
+            prepare(&mut files, [1; 16], false, zone).unwrap();
+            let etc = files.lookup(root, b"etc").unwrap().0;
+            let link = files.lookup(etc, LOCAL_TIME).unwrap().0;
+            let target = ["/usr/share/zoneinfo/", shown].concat();
+            assert_eq!(files.read_link(link).unwrap(), target.as_bytes());
+            let name = text(&mut files, etc, ZONE_NAME);
+            assert_eq!(name, [shown, "\n"].concat().as_bytes());
+        }
     }
 
     #[test]
