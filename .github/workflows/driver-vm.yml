@@ -16,6 +16,7 @@ on:
       - "tools/driver-vm/**"
       - "user/driver-service/**"
       - "tests/driver_package.py"
+      - "tests/driver_vm_*.py"
       - ".github/workflows/driver-vm.yml"
 
 permissions:
