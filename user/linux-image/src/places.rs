@@ -25,6 +25,8 @@ pub const USER: &str = "user";
 /// The programs that draw with the graphics card (Mesa), if the app draws with it and has none of its own. Wine always has them, and draws
 /// with the processor.
 pub const GRAPHICS: &str = "graphics";
+/// The places with what came from a repository.
+pub const INSTALLED: [&str; 3] = [APP, RUNTIME, GRAPHICS];
 
 /// Where in the first folder is what an app wrote since its last start from the desktop, which shows nobody that text: a folder,
 /// one in it, and the file.

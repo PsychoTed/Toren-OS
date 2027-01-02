@@ -447,6 +447,9 @@ fn open_folders(word: &str, handles: [Option<Handle>; places::MOST]) -> Disk<Fil
         };
         files.add_place(place.name.as_bytes(), service, place.root, place.to_read);
     }
+    for installed in places::INSTALLED {
+        files.hide_times(installed.as_bytes());
+    }
     files
 }
 
