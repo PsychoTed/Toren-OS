@@ -62,7 +62,11 @@ def main():
     (work / "install.log").write_bytes(log)
     # What is installed is the system image that is in the installer, with the ordinary guest.
     slot = f"{disk}@@{gpt_disk.partition(disk, window['SLOT_A'])[0] * 512}"
-    for file, name in ((linux, "driver-vm-linux"), (ramdisk, "driver-vm-ramdisk")):
+    # The guest for tests is larger, and the image can be almost full. So first an empty archive in the place of the firmware for real cards, which the
+    # imitated one does not ask for.
+    nothing = work / "no-firmware"
+    nothing.write_bytes(subprocess.run(["cpio", "--quiet", "-o", "-H", "newc"], input=b"", check=True, capture_output=True).stdout.ljust(4096, b"\0"))
+    for file, name in ((nothing, "driver-vm-firmware"), (linux, "driver-vm-linux"), (ramdisk, "driver-vm-ramdisk")):
         subprocess.run(["mcopy", "-o", "-i", slot, file, f"::/boot/user/{name}"], check=True, env={**os.environ, "MTOOLS_SKIP_CHECK": "1"})
     qemu = ["qemu-system-x86_64", "-M", "q35", "-cpu", CPU, "-m", window["MEMORY"], "-smp", "2"]
     beside.hand.text_first(disk)
