@@ -216,6 +216,9 @@ as the runtime follows it and the file service never does.
 | nothing | `/user/apps/linux/<id>/rights` | what the user lets the app do ([ADR-0065](adr/0065-an-app-library-with-flathub.md#what-an-app-may-do)) |
 | `/` with the rest | `/user/apps/linux/<id>/cache` | what the app or Toren can make again: `/tmp`, `/var/cache`, `/etc` |
 
+**Times:** everything in `/app`, `/usr` and `/graphics` was last changed in 1970, as with Flatpak. The repository has no times, and what an app brings along counts on that:
+a list of a folder's icons is used only if it is not older than the folder. Toren itself keeps the time at which it put the files there.
+
 **What an app writes** to its output when it was started from the desktop is in `/var/log/app.txt` there, up to 256 KiB, until it starts the next time, together
 with how it ended if that was by a signal. `apps log` in a terminal says which apps and Windows programs have something, and `apps log <app>` shows it. A Windows program is there under the name of its
 installer, with its own after that, since both are in the same `C:`. Toren says there when each start began, how long it lasted, and how each Windows program that is not part of Wine ended. It is the first

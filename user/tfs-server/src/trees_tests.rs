@@ -2243,6 +2243,35 @@ fn several_places_in_one_root() {
     }
 }
 
+/// What an app brings along has no times, and the app's own files next to it do.
+#[test]
+fn a_place_without_times() {
+    let shared = service();
+    let root = open(&shared, 0).root();
+    let opened = shared.borrow_mut().0.open_tree(1, b"/linux", 5, true);
+    let mut files = Disk::new(Client(shared.clone(), 0), root);
+    files.add_place(b"usr", Client(shared.clone(), 1), opened.unwrap(), true);
+    let icons = files.create(root, b"icons", Kind::Folder, 0o755).unwrap();
+    let list = files.create(icons, b"list", Kind::File, 0o644).unwrap();
+    for (node, time) in [(list, 5_000_000_000), (icons, 9_000_000_000)] {
+        files.set_modified(node, time).unwrap();
+    }
+    let times = |files: &mut Disk<Client>| {
+        let (usr, about) = files.lookup(root, b"usr").unwrap();
+        let (icons, folder) = files.lookup(usr, b"icons").unwrap();
+        let (list, looked_up) = files.lookup(icons, b"list").unwrap();
+        let asked = files.metadata(list).unwrap();
+        [about, folder, looked_up, asked].map(|about| about.modified)
+    };
+    assert_eq!(
+        times(&mut files)[1..],
+        [9_000_000_000, 5_000_000_000, 5_000_000_000]
+    );
+    files.hide_times(b"usr");
+    assert_eq!(times(&mut files), [0; 4]);
+    assert_eq!(files.metadata(icons).unwrap().modified, 9_000_000_000);
+}
+
 /// A program that locks itself in has a door for each place, and none leads to a file of another.
 #[test]
 fn a_door_for_each_place() {

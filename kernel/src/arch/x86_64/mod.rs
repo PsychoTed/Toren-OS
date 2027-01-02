@@ -17,6 +17,8 @@ pub(crate) mod isolation;
 mod irq;
 mod keyboard;
 pub mod paging;
+#[cfg(feature = "selftest")]
+pub mod rest;
 pub mod smp;
 pub(super) mod irq_line;
 pub(super) mod msi;
@@ -147,6 +149,10 @@ pub fn wait_for_interrupt() {
         // SAFETY: `hlt` below turns them on again.
         unsafe { core::arch::asm!("cli", options(nomem, nostack)) };
         cpu::clear_buffers();
+    }
+    #[cfg(feature = "selftest")]
+    if rest::deep() {
+        return;
     }
     unsafe { core::arch::asm!("sti; hlt", options(nomem, nostack)) };
 }

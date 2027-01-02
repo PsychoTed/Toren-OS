@@ -787,6 +787,8 @@ fn hwtest_report(checks_ok: bool, passed: usize, total: usize) -> ! {
         "stress {} threads={} cpus={} cpus_used={} ops={}",
         if stress.ok { "pass" } else { "fail" }, stress.threads, arch::smp::online_count(), stress.cpus_used, stress.ops
     ));
+    #[cfg(target_arch = "x86_64")]
+    arch::rest::report();
     let id = crate::smbios::read();
     match &id {
         Some(i) => line(format_args!(
