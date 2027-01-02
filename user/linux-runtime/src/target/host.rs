@@ -13,8 +13,9 @@ use crate::files::{self, Service};
 use crate::pages::{FilePages, Pages, State};
 use crate::protocol::{
     self, COUNTS, ERR_GRANTS_FULL, ERR_MALFORMED, FAILURE, MAP_IF_WRITTEN, MAP_OR_COPY,
-    MAPPED_BYTES, PICKED_FILE, SHARED_BYTES, SHARED_PAGES, TREE_COUNTS, TREE_DOOR, TREE_MAP,
-    TREE_PAGES, TREE_PICKS, TREE_READ, TREE_READ_SHARED, TREE_SYNC, TREE_WRITE, TREE_WRITE_SHARED,
+    MAPPED_BYTES, MORE_PAGES, PICKED_FILE, SHARED_BYTES, SHARED_PAGES, TREE_COUNTS, TREE_DOOR,
+    TREE_MAP, TREE_PAGES, TREE_PICKS, TREE_READ, TREE_READ_SHARED, TREE_SYNC, TREE_WRITE,
+    TREE_WRITE_SHARED,
 };
 use crate::text::{Output, for_console};
 use crate::vectors::Vectors;
@@ -182,25 +183,38 @@ impl FileService {
         })
     }
 
-    /// Pages with the [`MAPPED_BYTES`] bytes of the file from `start`, and how many of them are the file's ([`TREE_PAGES`]).
-    fn pages(&self, file: Node, start: u64) -> Result<(OwnedHandle, u32), HostError> {
-        const REQUEST: usize = 16;
+    /// Pages with the [`MAPPED_BYTES`] bytes of the file from `start`, and how many of them are the file's ([`TREE_PAGES`]). And
+    /// those after them, if the service has them anyway, up to `more` times.
+    fn pages(
+        &self,
+        file: Node,
+        start: u64,
+        more: u8,
+    ) -> Result<Vec<(OwnedHandle, u32)>, HostError> {
+        const REQUEST: usize = 17;
         let mut bytes = [0; HEADER_SIZE + REQUEST];
         let size = protocol::encode(&mut bytes, TREE_PAGES, REQUEST).map_err(|_| HostError::Io)?;
         let payload = &mut bytes[HEADER_SIZE..size];
         payload[..8].copy_from_slice(&file.to_le_bytes());
-        payload[8..].copy_from_slice(&start.to_le_bytes());
+        payload[8..16].copy_from_slice(&start.to_le_bytes());
+        payload[16] = more;
         let mut message = Message::new(&mut bytes).map_err(host_error)?;
         message.set_len(size).map_err(host_error)?;
         self.0
             .call(&mut message, Deadline::Never)
             .map_err(host_error)?;
-        let pages = message.caps().next().map(OwnedHandle::from_received);
+        let pages: Vec<_> = message.caps().map(OwnedHandle::from_received).collect();
         let reply = protocol::decode(message.bytes()).map_err(|_| HostError::Io)?;
-        match (pages, reply.op, reply.payload.first_chunk()) {
-            (Some(pages), TREE_PAGES, Some(len)) => Ok((pages, u32::from_le_bytes(*len))),
-            _ => Err(HostError::Io),
+        let (lens, rest) = reply.payload.as_chunks();
+        if pages.is_empty()
+            || reply.op != TREE_PAGES
+            || lens.len() != pages.len()
+            || !rest.is_empty()
+        {
+            return Err(HostError::Io);
         }
+        let lens = lens.iter().map(|len| u32::from_le_bytes(*len));
+        Ok(pages.into_iter().zip(lens).collect())
     }
 
     /// Everything that was written is on the disk when this returns. Uses no heap.
@@ -1175,21 +1189,44 @@ impl Host for Toren {
         let within = offset % PART;
         let (service, node) = self.shared.files().service_of(file)?;
         let read_instead = |_| HostError::NotSupported;
-        let (pages, there) = service.pages(node, offset - within).map_err(read_instead)?;
-        let there = u64::from(there).saturating_sub(within).min(len);
+        let more = match prot {
+            // The program soon has copies of those that it writes to, and only of these.
+            Protection::ReadWrite => 0,
+            _ => ((within + len).div_ceil(PART) - 1).min(MORE_PAGES.into()),
+        };
+        let parts = service
+            .pages(node, offset - within, more as u8)
+            .map_err(read_instead)?;
+        let mut there = 0;
+        for (i, (pages, size)) in parts.into_iter().enumerate() {
+            let within = if i == 0 { within } else { 0 };
+            let size = u64::from(size).saturating_sub(within).min(len - there);
+            if size == 0 {
+                break;
+            }
+            let first = (within / PAGE) as u32;
+            let mapped = size.next_multiple_of(PAGE);
+            // SAFETY: as in `map_filled`.
+            let done = unsafe {
+                libtoren::mem_map_lent(addr + there, mapped, pages.handle(), first, code)
+            };
+            match done {
+                Ok(_) => there += size,
+                // The program gets the rest when it needs it.
+                Err(_) if i > 0 => break,
+                Err(Error::NoMemory) => return Err(HostError::NoMemory),
+                // The service may have taken the object back already.
+                Err(_) => return Err(HostError::NotSupported),
+            }
+            if (within + size) % PART != 0 {
+                // The end of the file, or of what the program wants.
+                break;
+            }
+        }
         if there == 0 {
             return Ok(0);
         }
         let mapped = there.next_multiple_of(PAGE);
-        let first = (within / PAGE) as u32;
-        // SAFETY: as in `map_filled`.
-        unsafe { libtoren::mem_map_lent(addr, mapped, pages.handle(), first, code) }.map_err(
-            // The service may have taken the object back already.
-            |e| match e {
-                Error::NoMemory => HostError::NoMemory,
-                _ => HostError::NotSupported,
-            },
-        )?;
         self.pages.insert(addr..addr + mapped, state);
         if prot.writable()
             && let Err(e) = self.protect(addr, mapped, prot)

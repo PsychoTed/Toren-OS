@@ -568,12 +568,22 @@ impl AddressSpace {
         let from = start.saturating_add(first.saturating_sub(file.offset));
         let len = PART.saturating_sub(first % PART);
         let len = len.min(area.end.saturating_sub(from));
-        let until = |there: u64| from.saturating_add(align_up(there).unwrap_or(len).min(len));
+        let pages =
+            |there: u64, most| from.saturating_add(align_up(there).unwrap_or(most).min(most));
+        let until = |there| pages(there, len);
         let all_of_file = file
             .zeros_from
             .is_none_or(|end| first.saturating_add(len) <= end);
+        // More at once if the host has it anyway.
+        let more = LARGE_PART.saturating_sub(first % PART);
+        let more = more.min(area.end.saturating_sub(from));
+        let has_more = |end| first.saturating_add(more) <= end;
+        let most = match file.zeros_from.is_none_or(has_more) {
+            true => more,
+            false => len,
+        };
         let same = if all_of_file {
-            host.map_same(from, len, access.now, file.node, first)
+            host.map_same(from, most, access.now, file.node, first)
         } else {
             Err(HostError::NotSupported)
         };
@@ -582,7 +592,7 @@ impl AddressSpace {
             && may_follow
             && host.map_changing(from, len, file.node, first).is_ok();
         let range = match same {
-            Ok(there) => from..until(there),
+            Ok(there) => from..pages(there, most),
             Err(HostError::NoMemory) => return Err(Missing::Memory),
             Err(_) if follows => {
                 let size = host.files().metadata(file.node).map_or(0, |m| m.size);
@@ -1471,6 +1481,52 @@ mod tests {
             "loaded twice"
         );
         m.unmap(&mut h, at, 100 * PAGE).unwrap();
+        assert!(h.pages.is_empty());
+    }
+
+    /// The host gives more than the part that the program touches, and that is not asked for again.
+    #[test]
+    fn several_parts_at_once() {
+        let (mut m, mut h) = space();
+        let node = file(&mut h, 100);
+        let len = 110 * PAGE;
+        m.map_later(
+            &mut h,
+            Place::Replace(LOW),
+            len,
+            Protection::Read,
+            whole(node),
+        )
+        .unwrap();
+        let is_loaded =
+            |m: &AddressSpace, page| m.is_loaded(LOW + page * PAGE, Protection::readable);
+        // Up to four, and no more than there are until something that is there already.
+        h.same = Some(3);
+        assert_eq!(m.load_part(&mut h, LOW + 33 * PAGE), Ok(()));
+        assert_eq!(h.pages.len(), 64);
+        assert!(!is_loaded(&m, 31) && is_loaded(&m, 32) && is_loaded(&m, 95) && !is_loaded(&m, 96));
+        h.same = Some(3);
+        assert_eq!(m.load_part(&mut h, LOW), Ok(()));
+        assert_eq!(h.pages.len(), 96);
+        // The end of the file.
+        h.same = Some(3);
+        assert_eq!(m.load_part(&mut h, LOW + 96 * PAGE), Ok(()));
+        assert_eq!(h.pages.len(), 100);
+        for page in [0, 31, 32, 99] {
+            assert_eq!(h.pages[&(LOW + page * PAGE)].data[0], page as u8);
+        }
+        m.unmap(&mut h, LOW, len).unwrap();
+        // Not over the end of what the file fills.
+        let zeros = Unloaded {
+            zeros_from: Some(40 * PAGE),
+            ..whole(node)
+        };
+        m.map_later(&mut h, Place::Replace(LOW), len, Protection::Read, zeros)
+            .unwrap();
+        h.same = Some(3);
+        assert_eq!(m.load_part(&mut h, LOW), Ok(()));
+        assert_eq!(h.pages.len(), 16);
+        m.unmap(&mut h, LOW, len).unwrap();
         assert!(h.pages.is_empty());
     }
 

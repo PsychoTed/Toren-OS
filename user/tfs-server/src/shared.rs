@@ -19,7 +19,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering, fence};
 use libtoren::{
-    Error, Handle, OwnedHandle, flags, mem_create, mem_create_for_apps, mem_lend,
+    Error, Handle, MAX_CAPS, OwnedHandle, flags, mem_create, mem_create_for_apps, mem_lend,
     mem_map_object_part, mem_map_to_lend, mem_map_to_lend_until_told, mem_unmap, rights, window,
 };
 
@@ -133,7 +133,7 @@ pub struct Buffers {
     objects: [Option<Memory>; OBJECTS],
     next: usize,
     /// Objects with pages that clients are about to map.
-    lent: [Option<OwnedHandle>; OBJECTS],
+    lent: [Option<OwnedHandle>; OBJECTS * MAX_CAPS],
     next_lent: usize,
 }
 
@@ -162,7 +162,7 @@ impl Buffers {
     /// The capability for the client, which works until so many others got theirs.
     pub fn lend(&mut self, object: OwnedHandle) -> Result<OwnedHandle, Error> {
         let i = self.next_lent;
-        self.next_lent = (i + 1) % OBJECTS;
+        self.next_lent = (i + 1) % self.lent.len();
         let old = self.lent[i].replace(object);
         if let Some(old) = old {
             old.handle().revoke()?;
