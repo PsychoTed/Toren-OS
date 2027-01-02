@@ -47,9 +47,10 @@ class Releases(BaseHTTPRequestHandler):
     def do_GET(self):
         self.asked.append(self.path)
         # GitHub sends everybody on to another place.
-        if self.path.startswith("/releases/"):
+        moved = next((name for name in self.files if self.path.endswith(f"/{name}")), None)
+        if self.path.startswith("/releases/") and moved is not None:
             self.send_response(302)
-            self.send_header("Location", f"http://{SERVER}/moved/{self.path.rsplit('/', 1)[1]}")
+            self.send_header("Location", f"http://{SERVER}/moved/{moved}")
             self.send_header("Content-Length", "0")
             self.end_headers()
             return
