@@ -170,14 +170,20 @@ fn serve_dialog(dialog: &mut Option<Dialog>, programs: &mut [Program]) {
     }
     while let Some(shown) = with_service(Service::shown) {
         // The user has no way to the others.
-        let is_fetched = shown.paths.iter().any(|path| app::is_fetched(path));
-        let name = with_service(|service| service.downloads.clone()).filter(|_| is_fetched);
+        let mut fetched = shown.paths.iter().filter_map(|path| app::fetched(path));
+        let fetched = fetched.next();
+        let name = with_service(|service| service.downloads.clone()).filter(|_| fetched.is_some());
         let does = name.is_some_and(|name| {
             // If the window is lost, the next look says so.
-            let window = in_front(programs).map(|(_, _, open)| open.window.as_mut());
-            window
-                .flatten()
-                .is_some_and(|w| w.show_folder(&name).unwrap_or(false))
+            let window = in_front(programs).and_then(|(_, _, open)| open.window.as_mut());
+            window.is_some_and(|window| {
+                let file = fetched.filter(|file| shown.opens && !file.is_empty());
+                let file = file.and_then(|file| core::str::from_utf8(file).ok());
+                let path = file.map(|file| format!("{name}/{file}"));
+                // One that no program is for is at least shown where it is.
+                path.is_some_and(|path| window.open_file(&path).unwrap_or(false))
+                    || window.show_folder(&name).unwrap_or(false)
+            })
         });
         with_service(|service| service.has_shown(shown, does));
     }

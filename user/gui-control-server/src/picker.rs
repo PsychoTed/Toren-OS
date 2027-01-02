@@ -17,7 +17,10 @@
 
 use crate::installed::AppId;
 use crate::slots::{NoRoom, Slots};
-use toren_gui_proto::pick::{MAX_FILTER_BYTES, MAX_FILTER_LABEL_BYTES, MAX_PICK_NAME_BYTES};
+use toren_gui_proto::installed::is_windows_program;
+use toren_gui_proto::pick::{
+    MAX_FILTER_BYTES, MAX_FILTER_LABEL_BYTES, MAX_PICK_NAME_BYTES, MAX_PICK_PATH_BYTES, valid_path,
+};
 use toren_gui_proto::{PickKind, PickRequest, PickTexts, Rejection};
 
 /// A pick's texts (suggested name, filter label, extension list), kept
@@ -130,6 +133,30 @@ fn folder_place<'a>(
         len = end;
     }
     core::str::from_utf8(&buf[..len]).ok()
+}
+
+/// The user's Downloads, below the home.
+const FETCHED: &str = "Downloads/";
+
+/// `parts` in a row, if they fit.
+fn join<'a>(parts: [&str; 2], buf: &'a mut [u8]) -> Option<&'a str> {
+    let [start, rest] = parts;
+    let len = start.len() + rest.len();
+    let (to, after) = buf.get_mut(..len)?.split_at_mut(start.len());
+    to.copy_from_slice(start.as_bytes());
+    after.copy_from_slice(rest.as_bytes());
+    core::str::from_utf8(&buf[..len]).ok()
+}
+
+/// Whether an installed app may have the file at `path` in [`FETCHED`] opened (`kind`): one in a folder there, and nothing that is hidden.
+/// A program for Windows can only start, which the powerbox asks about, and nothing else can: the app does not choose which of the two it is.
+fn may_open(kind: PickKind, path: &str) -> bool {
+    let is_program = is_windows_program(path);
+    valid_path(path)
+        && path.len() <= MAX_PICK_PATH_BYTES - FETCHED.len()
+        && path.contains('/')
+        && !path.split('/').any(|name| name.starts_with('.'))
+        && is_program == (kind == PickKind::StartFile)
 }
 
 /// What is next for a file to open.
@@ -527,6 +554,11 @@ impl Picker {
                 grants & GRANT_HOME != 0 || (one && app.is_some_and(|app| app.is_installed()))
             }
             PickKind::ShowRights => app.is_some_and(AppIdentity::is_settings),
+            // An installed app may have a file opened that it has fetched. The app for it gets the file, and the one that asked hears nothing.
+            PickKind::OpenInApp | PickKind::StartFile if grants & GRANT_HOME == 0 => {
+                app.is_some_and(|app| app.is_installed())
+                    && may_open(request.kind, self.staged.get().name)
+            }
             PickKind::Home
             | PickKind::StartProgram
             | PickKind::ChooseProgram
@@ -716,6 +748,19 @@ impl Picker {
     /// For `OpenInApp` and `OpenWith` the app for the file must be found and
     /// started first ([`Self::opening`]).
     pub fn start(&mut self, client: u64, app: AppIdentity, request: PickRequest) -> Option<u64> {
+        if app.grants & GRANT_HOME == 0
+            && matches!(request.kind, PickKind::OpenInApp | PickKind::StartFile)
+        {
+            let mut path = [0; MAX_PICK_PATH_BYTES];
+            let name = join([FETCHED, self.staged.get().name], &mut path)?;
+            let texts = PickTexts {
+                name,
+                ..PickTexts::NONE
+            };
+            let mut whole = Texts::NONE;
+            whole.store(&texts);
+            self.staged = whole;
+        }
         if matches!(request.kind, PickKind::OpenInApp | PickKind::OpenWith) {
             let texts = core::mem::replace(&mut self.staged, Texts::NONE);
             let step = match crate::apps::opener(texts.get().name) {
@@ -1287,6 +1332,65 @@ mod tests {
         assert!(picker.mark_chosen(job.serial) && !picker.mark_chosen(job.serial));
         picker.close_window(2);
         assert!(picker.job(own).is_none() && picker.job(job.serial).is_none());
+    }
+
+    #[test]
+    fn an_installed_app_opens_what_it_fetched() {
+        let mut picker = connected();
+        picker.set_can_start(true);
+        picker.set_has_openers(true);
+        let app = AppIdentity::installed(5);
+        let (open, start) = (PickRequest::open_in_app(), PickRequest::start_file());
+        let path = |name| PickTexts {
+            name,
+            ..PickTexts::NONE
+        };
+        let no = Err(Rejection::NotAllowed);
+        let most = MAX_PICK_PATH_BYTES - FETCHED.len();
+        let longest = format!("F/{}/", "x".repeat(200));
+        let longest = format!("{longest}{}", "y".repeat(most - longest.len()));
+        let too_long = format!("{longest}y");
+        for name in [
+            "",
+            "a.zip",
+            "/a.zip",
+            "Firefox/",
+            "Firefox/../../Documents/a.zip",
+            "Firefox/.hidden/a.zip",
+            "Firefox/a.exe",
+            &too_long,
+        ] {
+            picker.stage_texts(&path(name));
+            assert_eq!(picker.admit(1, Some(app), true, &open), no, "{name}");
+        }
+        picker.stage_texts(&path("Firefox/a.zip"));
+        // That it is a program is not the app's word.
+        assert_eq!(picker.admit(1, Some(app), true, &start), no);
+        assert_eq!(picker.admit(1, Some(app), false, &open), no);
+        assert_eq!(picker.admit(1, Some(EDITOR), true, &open), no);
+        let with = PickRequest::open_with();
+        assert_eq!(picker.admit(1, Some(app), true, &with), no);
+        assert!(picker.admit(1, Some(app), true, &open).is_ok());
+        assert_eq!(picker.start(1, app, open), None);
+        let opening = picker.opening().unwrap();
+        assert_eq!(opening, (Step::Look, "Downloads/Firefox/a.zip"));
+        picker.cancel_opening();
+
+        picker.stage_texts(&path("Firefox/a.EXE"));
+        assert_eq!(picker.admit(1, Some(app), false, &start), no);
+        assert!(picker.admit(1, Some(app), true, &start).is_ok());
+        let serial = picker.start(1, app, start).unwrap();
+        let texts = picker.texts(serial).unwrap();
+        assert_eq!((texts.name, texts.label), ("Downloads/Firefox/a.EXE", ""));
+        // One question at a time.
+        let busy = Err(Rejection::PickerBusy);
+        picker.stage_texts(&path("Firefox/b.exe"));
+        assert_eq!(picker.admit(1, Some(app), true, &start), busy);
+
+        picker.stage_texts(&path(&longest));
+        assert!(picker.admit(2, Some(app), true, &open).is_ok());
+        picker.start(2, app, open);
+        assert!(picker.opening().unwrap().1.ends_with(&longest));
     }
 
     #[test]

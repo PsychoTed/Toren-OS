@@ -161,6 +161,17 @@ fn a_program_shows_its_files() {
 
 /// As [`show`], at the portal. `path`: of the file that comes with it.
 fn open(bus: &mut Bus, portal: &mut Portal, app: &mut App, path: Option<&[u8]>, index: u32) {
+    open_by(bus, portal, app, "OpenDirectory", path, index);
+}
+
+fn open_by(
+    bus: &mut Bus,
+    portal: &mut Portal,
+    app: &mut App,
+    member: &str,
+    path: Option<&[u8]>,
+    index: u32,
+) {
     let mut values = Values::text("wayland:1");
     values.types.push_str("ha{sv}");
     values.values.u32(index);
@@ -173,7 +184,7 @@ fn open(bus: &mut Bus, portal: &mut Portal, app: &mut App, path: Option<&[u8]>, 
         serial: app.serial,
         path: Some(PLACE.into()),
         interface: Some(OPENER.into()),
-        member: Some("OpenDirectory".into()),
+        member: Some(member.into()),
         destination: Some(NAME.into()),
         signature: values.types.clone(),
         ..Header::default()
@@ -221,6 +232,45 @@ fn a_program_shows_an_open_file() {
     let mut how = Reader::new(how, told.big);
     assert_eq!(how.u32(), Some(Answer::DONE));
     assert!(how.array(8).unwrap().is_empty());
+}
+
+#[test]
+fn a_program_has_a_file_opened() {
+    let (mut bus, mut portal, mut app) = start();
+    let file = Some(&b"/a"[..]);
+    open_by(&mut bus, &mut portal, &mut app, "OpenFile", file, 0);
+    let shown = portal.shown().unwrap();
+    assert!(shown.opens && shown.paths == [b"/a"]);
+    portal.has_shown(&mut bus, shown, true);
+    assert_eq!(app.messages(&mut bus).len(), 2);
+    open(&mut bus, &mut portal, &mut app, file, 0);
+    assert!(!portal.shown().unwrap().opens);
+    open_by(&mut bus, &mut portal, &mut app, "OpenURI", file, 0);
+    assert!(portal.shown().is_none());
+    app.messages(&mut bus);
+
+    // GLib's way, for what a desktop file says that it opens.
+    let place = (HANDLER_PLACE, APPLICATION, "Open");
+    let mut values = Values::default();
+    values.types.push_str("as");
+    values
+        .values
+        .array(4, |list| list.string("file:///home/Downloads/a%20b.exe"));
+    app.call(&mut bus, HANDLER, place, &values);
+    portal.serve(&mut bus);
+    assert_eq!(answered(&mut bus, &app), Some(ERROR));
+    values.types.push_str("a{sv}");
+    values.values.array(8, |_| {});
+    for does in [true, false] {
+        app.call(&mut bus, HANDLER, place, &values);
+        portal.serve(&mut bus);
+        let shown = portal.shown().unwrap();
+        assert!(shown.opens && shown.paths == [b"/home/Downloads/a b.exe"]);
+        assert_eq!(answered(&mut bus, &app), None);
+        portal.has_shown(&mut bus, shown, does);
+        let answer = if does { RETURN } else { ERROR };
+        assert_eq!(answered(&mut bus, &app), Some(answer));
+    }
 }
 
 #[test]

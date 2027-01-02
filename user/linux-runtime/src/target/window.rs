@@ -12,6 +12,7 @@ use libtoren::{
     Deadline, Endpoint, Error, Handle, Message, Notification, OwnedHandle, flags, mem_create,
     rights,
 };
+use toren_gui_proto::installed::is_windows_program;
 use toren_gui_proto::{
     ClientEvent, ClientMessage, CloseDecision, CompositorEvent, CompositorMessage, Damage,
     LogicalSize, MAX_ENCODED, MAX_TITLE_BYTES, PickEnd, PickRequest, PickTexts, Rejection,
@@ -486,13 +487,28 @@ impl ToplevelWindow {
 
     /// Show the user this folder in Downloads. Returns whether the desktop does.
     pub fn show_folder(&mut self, name: &str) -> Result<bool, Error> {
+        self.ask(PickRequest::show_folder(), name)
+    }
+
+    /// Open this file, a path in Downloads, in the program for its kind. One that is a program for Windows starts, if the user says yes
+    /// to it. Returns whether the desktop goes on with it.
+    pub fn open_file(&mut self, path: &str) -> Result<bool, Error> {
+        let request = match is_windows_program(path) {
+            true => PickRequest::start_file(),
+            false => PickRequest::open_in_app(),
+        };
+        self.ask(request, path)
+    }
+
+    /// Something that the desktop does without an answer.
+    fn ask(&mut self, request: PickRequest, name: &str) -> Result<bool, Error> {
         let mut storage = [0; MAX_ENCODED];
         let mut message = Message::new(&mut storage)?;
         let texts = PickTexts {
             name,
             ..PickTexts::NONE
         };
-        ClientMessage::write_pick(&mut message, 0, PickRequest::show_folder(), &texts)
+        ClientMessage::write_pick(&mut message, 0, request, &texts)
             .map_err(|_| Error::InvalidArgument)?;
         let (answer, _) = call(self.endpoint.handle(), message)?;
         Ok(matches!(answer, Some(CompositorEvent::StateRequested)))

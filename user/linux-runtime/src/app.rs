@@ -41,6 +41,76 @@ pub const FROM_COMPUTER: (&[u8], &[u8]) = (b"host", b"/etc/host");
 /// Which fonts of the computer an app may see: `font-dirs.xml` there. The runtimes' settings for fonts ask for it.
 const FONTS: &[u8] = b"<?xml version=\"1.0\"?>\n<!DOCTYPE fontconfig SYSTEM \"urn:fontconfig:fonts.dtd\">\n<fontconfig/>\n";
 
+/// In `share/applications` in [`FROM_COMPUTER`]: that Toren opens files of all kinds, when a program asks GLib for somebody else who does
+/// (`toren_bus::portal::HANDLER`, on the app's bus). Last in `XDG_DATA_DIRS`, so what the app itself opens comes before. GLib finds nothing by
+/// "all kinds", and has to be told each: what people download, and `octet-stream` for what nobody knows.
+const OPENER: [(&[u8], &[u8]); 2] = [
+    (
+        b"org.toren.Open.desktop",
+        b"[Desktop Entry]\nType=Application\nName=Toren\nNoDisplay=true\nDBusActivatable=true\nExec=false %U\n",
+    ),
+    (b"mimeinfo.cache", KINDS),
+];
+const KINDS: &[u8] =
+    b"[MIME Cache]\n\
+      application/epub+zip=org.toren.Open.desktop;\n\
+      application/gzip=org.toren.Open.desktop;\n\
+      application/json=org.toren.Open.desktop;\n\
+      application/msword=org.toren.Open.desktop;\n\
+      application/octet-stream=org.toren.Open.desktop;\n\
+      application/pdf=org.toren.Open.desktop;\n\
+      application/postscript=org.toren.Open.desktop;\n\
+      application/rtf=org.toren.Open.desktop;\n\
+      application/vnd.microsoft.portable-executable=org.toren.Open.desktop;\n\
+      application/vnd.ms-excel=org.toren.Open.desktop;\n\
+      application/vnd.ms-powerpoint=org.toren.Open.desktop;\n\
+      application/vnd.oasis.opendocument.presentation=org.toren.Open.desktop;\n\
+      application/vnd.oasis.opendocument.spreadsheet=org.toren.Open.desktop;\n\
+      application/vnd.oasis.opendocument.text=org.toren.Open.desktop;\n\
+      application/vnd.openxmlformats-officedocument.presentationml.presentation=org.toren.Open.desktop;\n\
+      application/vnd.openxmlformats-officedocument.spreadsheetml.sheet=org.toren.Open.desktop;\n\
+      application/vnd.openxmlformats-officedocument.wordprocessingml.document=org.toren.Open.desktop;\n\
+      application/vnd.rar=org.toren.Open.desktop;\n\
+      application/x-7z-compressed=org.toren.Open.desktop;\n\
+      application/x-bittorrent=org.toren.Open.desktop;\n\
+      application/x-compressed-tar=org.toren.Open.desktop;\n\
+      application/x-dosexec=org.toren.Open.desktop;\n\
+      application/x-ms-dos-executable=org.toren.Open.desktop;\n\
+      application/x-msdos-program=org.toren.Open.desktop;\n\
+      application/x-msdownload=org.toren.Open.desktop;\n\
+      application/x-msi=org.toren.Open.desktop;\n\
+      application/x-rar=org.toren.Open.desktop;\n\
+      application/x-tar=org.toren.Open.desktop;\n\
+      application/x-xz-compressed-tar=org.toren.Open.desktop;\n\
+      application/xml=org.toren.Open.desktop;\n\
+      application/zip=org.toren.Open.desktop;\n\
+      audio/aac=org.toren.Open.desktop;\n\
+      audio/flac=org.toren.Open.desktop;\n\
+      audio/mp4=org.toren.Open.desktop;\n\
+      audio/mpeg=org.toren.Open.desktop;\n\
+      audio/ogg=org.toren.Open.desktop;\n\
+      audio/opus=org.toren.Open.desktop;\n\
+      audio/wav=org.toren.Open.desktop;\n\
+      audio/x-wav=org.toren.Open.desktop;\n\
+      image/avif=org.toren.Open.desktop;\n\
+      image/bmp=org.toren.Open.desktop;\n\
+      image/gif=org.toren.Open.desktop;\n\
+      image/jpeg=org.toren.Open.desktop;\n\
+      image/png=org.toren.Open.desktop;\n\
+      image/svg+xml=org.toren.Open.desktop;\n\
+      image/tiff=org.toren.Open.desktop;\n\
+      image/webp=org.toren.Open.desktop;\n\
+      text/csv=org.toren.Open.desktop;\n\
+      text/html=org.toren.Open.desktop;\n\
+      text/markdown=org.toren.Open.desktop;\n\
+      text/plain=org.toren.Open.desktop;\n\
+      video/mp4=org.toren.Open.desktop;\n\
+      video/mpeg=org.toren.Open.desktop;\n\
+      video/ogg=org.toren.Open.desktop;\n\
+      video/webm=org.toren.Open.desktop;\n\
+      video/x-matroska=org.toren.Open.desktop;\n\
+      video/x-msvideo=org.toren.Open.desktop;\n";
+
 /// The most that is kept of what an app writes: some say the same again and again.
 const LONGEST_LOG: u64 = 256 << 10;
 
@@ -55,7 +125,7 @@ pub const ENVIRONMENT: &[&[u8]] = &[
     b"XDG_STATE_HOME=/home/.local/state",
     b"XDG_CACHE_HOME=/var/cache",
     b"XDG_CONFIG_DIRS=/app/etc/xdg:/etc/xdg",
-    b"XDG_DATA_DIRS=/app/share:/usr/share:/usr/share/runtime/share",
+    b"XDG_DATA_DIRS=/app/share:/usr/share:/usr/share/runtime/share:/etc/host/share",
     b"LD_LIBRARY_PATH=/app/lib",
     b"GI_TYPELIB_PATH=/app/lib/girepository-1.0",
     b"GST_PLUGIN_SYSTEM_PATH=/app/lib/gstreamer-1.0:/usr/lib/extensions/gstreamer-1.0:/usr/lib/x86_64-linux-gnu/gstreamer-1.0",
@@ -262,6 +332,20 @@ pub fn prepare(files: &mut impl Files, random: [u8; 16], has_users: bool) -> Res
         };
         files.write_file(file, 0, text)?;
     }
+    let shared = folder(files, host, b"share", 0o755)?;
+    let shared = folder(files, shared, b"applications", 0o755)?;
+    for (name, text) in OPENER {
+        let file = match files.lookup(shared, name) {
+            // A newer Toren can say more.
+            Ok((_, about)) if about.size == text.len() as u64 => continue,
+            Ok((file, _)) => {
+                files.set_size(file, 0)?;
+                file
+            }
+            Err(_) => files.create(shared, name, Kind::File, 0o644)?,
+        };
+        files.write_file(file, 0, text)?;
+    }
     let runtime = files.lookup(root, RUNTIME.as_bytes())?.0;
     let shared = match files.lookup(runtime, SETTINGS) {
         Ok((shared, _)) => files.list(shared)?,
@@ -424,14 +508,16 @@ fn own_folders(files: &mut impl Files) -> Result<(), HostError> {
     folder(files, local, b"state", 0o700).map(drop)
 }
 
-/// Whether a program means [`DOWNLOADS`], or something in it.
-pub fn is_fetched(path: &[u8]) -> bool {
+/// What a program means in [`DOWNLOADS`], as a path there. Empty: the folder itself. `None`: something else.
+pub fn fetched(path: &[u8]) -> Option<&[u8]> {
     let home = [b"/", HOME.as_bytes(), b"/", FETCHED.0].concat();
     let mut rest = [&home[..], FETCHED.1]
         .into_iter()
         .filter_map(|folder| path.strip_prefix(folder));
     let climbs = |rest: &[u8]| rest.split(|byte| *byte == b'/').any(|part| part == b"..");
-    rest.any(|rest| (rest.is_empty() || rest.starts_with(b"/")) && !climbs(rest))
+    let rest = rest.find(|rest| (rest.is_empty() || rest.starts_with(b"/")) && !climbs(rest))?;
+    let start = rest.iter().position(|byte| *byte != b'/');
+    Some(&rest[start.unwrap_or(rest.len())..])
 }
 
 /// What the app fetches goes to the user's Downloads, if it has a folder there.
@@ -507,6 +593,18 @@ mod tests {
         let folder = files.lookup(etc, folder).unwrap().0;
         assert_eq!(text(&mut files, folder, b"font-dirs.xml"), FONTS);
 
+        // And how Toren opens files for it.
+        let place = [FROM_COMPUTER.1, b"/share"].concat();
+        let paths = ENVIRONMENT
+            .iter()
+            .find(|line| line.starts_with(b"XDG_DATA_DIRS="));
+        assert!(paths.unwrap().ends_with(&[b":", &place[..]].concat()));
+        let opener = files.lookup(folder, b"share").unwrap().0;
+        let opener = files.lookup(opener, b"applications").unwrap().0;
+        let entry = [toren_bus::portal::HANDLER.as_bytes(), b".desktop"].concat();
+        let old = files.lookup(opener, &entry).unwrap().0;
+        files.set_size(old, 3).unwrap();
+
         // The next time there is a newer runtime, and what the app has changed stays.
         let group = files.lookup(etc, b"group").unwrap().0;
         files.set_size(group, 0).unwrap();
@@ -515,6 +613,15 @@ mod tests {
         assert_eq!(text(&mut files, etc, MACHINE), machine);
         assert_eq!(text(&mut files, etc, b"group"), GROUP);
         assert!(files.lookup(etc, b"new").is_ok());
+        assert_eq!(text(&mut files, opener, &entry), OPENER[0].1);
+        let kinds = text(&mut files, opener, b"mimeinfo.cache");
+        let mut kinds = kinds
+            .strip_suffix(b"\n")
+            .unwrap()
+            .split(|byte| *byte == b'\n');
+        assert_eq!(kinds.next(), Some(&b"[MIME Cache]"[..]));
+        let end = [b"=", &entry[..], b";"].concat();
+        assert!(kinds.all(|line| line.contains(&b'/') && line.ends_with(&end)));
         assert_eq!(files.list(etc).unwrap().len(), 7);
     }
 
@@ -804,7 +911,7 @@ mod tests {
             "/home/Downloads/",
             "/home/Downloads/a..b",
         ] {
-            assert!(is_fetched(path.as_bytes()), "{path}");
+            assert!(fetched(path.as_bytes()).is_some(), "{path}");
         }
         for path in [
             "",
@@ -814,8 +921,10 @@ mod tests {
             "/home/Downloads/../a",
             "downloads/a",
         ] {
-            assert!(!is_fetched(path.as_bytes()), "{path}");
+            assert_eq!(fetched(path.as_bytes()), None, "{path}");
         }
+        assert_eq!(fetched(b"/downloads/a/b"), Some(&b"a/b"[..]));
+        assert_eq!(fetched(b"/home/Downloads/"), Some(&b""[..]));
     }
 
     #[test]

@@ -2180,6 +2180,17 @@ fn several_places_in_one_root() {
     assert_eq!(files.metadata(library), Ok(about));
     assert_eq!(files.list(lib).unwrap()[0].node, library);
     assert!([usr, home, lib, library].iter().all(|n| n >> 62 == 0));
+    // Where something is, below its place.
+    for (node, path) in [
+        (usr, ""),
+        (link, "link"),
+        (library, "lib/libc"),
+        (own, "own"),
+    ] {
+        let found = files.path_in_place(node);
+        assert_eq!(found.as_deref(), Some(path.as_bytes()));
+    }
+    assert_eq!(files.path_in_place(library ^ 1 << 40), None);
     // A name that is a place only in the root.
     assert_eq!(files.lookup(home, b"usr"), Err(HostError::NotFound));
     files.create(home, b"usr", Kind::Folder, 0o755).unwrap();

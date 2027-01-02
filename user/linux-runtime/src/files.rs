@@ -300,6 +300,34 @@ impl<S: Service> Disk<S> {
         Some(&self.places.get(split(node).0)?.name)
     }
 
+    /// The path of `node` below the place that it is in, which is empty for the place itself. Only what is open has no name here, so
+    /// it is looked for: not further than in this many folders.
+    #[allow(dead_code)] // as above
+    pub fn path_in_place(&mut self, node: Node) -> Option<Vec<u8>> {
+        const FOLDERS: usize = 64;
+        let at = split(node).0;
+        let root = join(at, self.places.get(at)?.root).ok()?;
+        if node == root {
+            return Some(Vec::new());
+        }
+        let mut folders = Vec::from([(root, Vec::new())]);
+        let mut next = 0;
+        while let Some((folder, path)) = folders.get(next).cloned() {
+            next += 1;
+            for entry in self.list_place(folder).ok()? {
+                let between: &[u8] = if path.is_empty() { b"" } else { b"/" };
+                let path = [&path[..], between, &entry.name].concat();
+                if entry.node == node {
+                    return Some(path);
+                }
+                if entry.kind == Kind::Folder && folders.len() < FOLDERS {
+                    folders.push((entry.node, path));
+                }
+            }
+        }
+        None
+    }
+
     /// The place that has this name in `folder`.
     fn place_at(&self, folder: Node, name: &[u8]) -> Option<usize> {
         if folder != self.places[0].root {

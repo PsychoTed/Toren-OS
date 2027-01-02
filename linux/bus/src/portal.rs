@@ -27,13 +27,17 @@ pub(crate) const REQUEST: &str = "org.freedesktop.portal.Request";
 const VERSION: u32 = 4;
 pub(crate) const SETTINGS: &str = "org.freedesktop.portal.Settings";
 const SETTINGS_VERSION: u32 = 2;
-/// To [show where a file is](https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.OpenURI.html), and nothing else of it.
+/// To [show where a file is, or open it](https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.OpenURI.html), but no address.
 pub(crate) const OPENER: &str = "org.freedesktop.portal.OpenURI";
 const OPENER_VERSION: u32 = 3;
 /// Where programs ask the file manager to show their files, from the [specification](https://www.freedesktop.org/wiki/Specifications/file-manager-interface/).
 /// Also the name on the bus.
 pub(crate) const MANAGER: &str = "org.freedesktop.FileManager1";
 pub(crate) const MANAGER_PLACE: &str = "/org/freedesktop/FileManager1";
+/// The name on the bus of what opens files of all kinds. GLib does not ask the portal outside Flatpak, but it finds a program that says
+/// that it opens such files, and tells it of them here ([`APPLICATION`]). Who starts the apps has to say so in a desktop file.
+pub const HANDLER: &str = "org.toren.Open";
+pub(crate) const HANDLER_PLACE: &str = "/org/toren/Open";
 /// The one group of settings that there is, and the setting in it.
 pub(crate) const APPEARANCE: &str = "org.freedesktop.appearance";
 pub(crate) const SCHEME: &str = "color-scheme";
@@ -68,11 +72,13 @@ pub struct Question {
     pub label: String,
 }
 
-/// A program wants the user to see where files are.
+/// A program wants the user to see where files are, or to have one opened.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Shown {
     /// The files, or the folders: whole paths, or what [`Bus::pass`] was told.
     pub paths: Vec<Vec<u8>>,
+    /// In another program.
+    pub opens: bool,
     from: String,
     /// Of the call, if it wants an answer.
     serial: Option<u32>,
@@ -150,7 +156,7 @@ impl Portal {
         );
         bus.sent(program, bus.output(program).len());
         portal.ask_bus(bus, "Hello", Values::default());
-        for name in [NAME, MANAGER] {
+        for name in [NAME, MANAGER, HANDLER] {
             let mut name = Values::text(name);
             name.types.push('u');
             name.values.u32(DO_NOT_QUEUE);
@@ -247,7 +253,7 @@ impl Portal {
         if !does {
             let why = refusal(
                 "org.freedesktop.DBus.Error.Failed",
-                "these files cannot be shown",
+                "these files cannot be shown or opened",
             );
             return self.reply(bus, shown.from, shown.serial, Err(why));
         }
@@ -500,10 +506,13 @@ impl Portal {
         body: &[u8],
         files: &[Vec<u8>],
     ) -> Option<Result<Shown, Refusal>> {
-        let is_it = header.interface.as_deref() == Some(OPENER)
-            && header.path.as_deref() == Some(PLACE)
-            && header.member.as_deref() == Some("OpenDirectory");
-        is_it.then_some(())?;
+        let is_it =
+            header.interface.as_deref() == Some(OPENER) && header.path.as_deref() == Some(PLACE);
+        let opens = match header.member.as_deref().filter(|_| is_it)? {
+            "OpenFile" => true,
+            "OpenDirectory" => false,
+            _ => return None,
+        };
         let mut read = || {
             (header.signature == "sha{sv}").then_some(())?;
             let mut reader = Reader::new(body, header.big);
@@ -515,6 +524,7 @@ impl Portal {
             let (_, handle) = self.handle(&from, options.token)?;
             Some(Shown {
                 paths: [file.clone()].into(),
+                opens,
                 serial: (header.flags & NO_REPLY == 0).then_some(header.serial),
                 handle: Some(handle),
                 from,
@@ -554,13 +564,19 @@ impl Portal {
 
 /// What a call wants to show. `None`: it is another call.
 fn shows(header: &Header, body: &[u8]) -> Option<Result<Shown, Refusal>> {
-    let is_it = header.interface.as_deref() == Some(MANAGER)
-        && header.path.as_deref() == Some(MANAGER_PLACE)
-        && matches!(header.member.as_deref(), Some("ShowItems" | "ShowFolders"));
-    is_it.then_some(())?;
+    let at = (header.path.as_deref()?, header.interface.as_deref()?);
+    let opens = match (at, header.member.as_deref()?) {
+        ((MANAGER_PLACE, MANAGER), "ShowItems" | "ShowFolders") => false,
+        ((HANDLER_PLACE, APPLICATION), "Open") => true,
+        _ => return None,
+    };
     let read = || {
-        // The second one is for the window's focus, which Toren decides.
-        (header.signature == "as" || header.signature == "ass").then_some(())?;
+        // What comes after the files is for the window's focus, which Toren decides.
+        let is_so = match opens {
+            true => header.signature == "asa{sv}",
+            false => header.signature == "as" || header.signature == "ass",
+        };
+        is_so.then_some(())?;
         let mut list = Reader::new(body, header.big).array(4)?;
         let mut paths = Vec::new();
         while !list.is_empty() {
@@ -568,6 +584,7 @@ fn shows(header: &Header, body: &[u8]) -> Option<Result<Shown, Refusal>> {
         }
         Some(Shown {
             paths,
+            opens,
             from: header.sender.clone()?,
             serial: (header.flags & NO_REPLY == 0).then_some(header.serial),
             handle: None,
@@ -782,6 +799,7 @@ const INTROSPECTION: &str = r#"<!DOCTYPE node PUBLIC "-//freedesktop//DTD D-BUS 
     <property name="version" type="u" access="read"/>
   </interface>
   <interface name="org.freedesktop.portal.OpenURI">
+    <method name="OpenFile"><arg direction="in" type="s"/><arg direction="in" type="h"/><arg direction="in" type="a{sv}"/><arg direction="out" type="o"/></method>
     <method name="OpenDirectory"><arg direction="in" type="s"/><arg direction="in" type="h"/><arg direction="in" type="a{sv}"/><arg direction="out" type="o"/></method>
     <property name="version" type="u" access="read"/>
   </interface>

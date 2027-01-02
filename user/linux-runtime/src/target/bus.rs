@@ -132,12 +132,17 @@ fn receive<M: Memory>(
     let mut files = Vec::new();
     while !bus.has_ended(number) {
         let received = group.receive_noting(program, &mut data, |file| files.push(file));
-        // Only one thing about them matters to anybody here.
+        // Only where they are matters to anybody here, if that is where the app fetches to.
         for file in files.drain(..) {
             let disk = group.files();
-            let is_fetched = |file| disk.place_name(file) == Some(DOWNLOADS.as_bytes());
-            let place = file.is_some_and(is_fetched).then_some(app::FETCHED.1);
-            bus.pass(number, place.unwrap_or_default());
+            let is_fetched = |file: &_| disk.place_name(*file) == Some(DOWNLOADS.as_bytes());
+            let file = file.filter(is_fetched);
+            let path = file.map(|file| disk.path_in_place(file).unwrap_or_default());
+            let path = path.map(|path| match &path[..] {
+                [] => app::FETCHED.1.to_vec(),
+                _ => [app::FETCHED.1, b"/", &path].concat(),
+            });
+            bus.pass(number, &path.unwrap_or_default());
         }
         match received {
             FromProgram::Nothing => break,

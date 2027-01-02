@@ -1138,13 +1138,16 @@ impl<T> Compositor<T> {
             if request.kind == PickKind::Clip {
                 client.clip = self.picker.clip().0;
             }
-            if matches!(
-                request.kind,
-                PickKind::ShowFolder
-                    | PickKind::ShowRights
-                    | PickKind::StartProgram
-                    | PickKind::ChooseProgram
-            ) {
+            let opens = matches!(request.kind, PickKind::OpenInApp | PickKind::StartFile);
+            if app.is_installed() && opens
+                || matches!(
+                    request.kind,
+                    PickKind::ShowFolder
+                        | PickKind::ShowRights
+                        | PickKind::StartProgram
+                        | PickKind::ChooseProgram
+                )
+            {
                 // One press opens one window.
                 client.input_at = None;
             }

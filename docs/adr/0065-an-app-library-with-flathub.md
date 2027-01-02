@@ -107,6 +107,10 @@ So one signature covers everything, and it does not matter which server or cache
    - **Showing a folder: done** (2026-12-29). An app may ask the desktop to show its own folder in Downloads (GUI operation 57, `ShowFolder`), under the same rule of a click or key just before, and
      one press gives one window. The launcher told the app's service the folder's name before any of its programs ran, and that name is all that goes to the desktop, which can only start Files, below
      Downloads. The app does not get to see what Files shows, and Files asks for the home as always.
+   - **Opening a file that the app fetched: done** (2027-01-02). As when the user opens it in Files ([ADR-0045](0045-the-file-managers-access-to-the-home-folder.md) sections 7 and 8), under the same rule of a click or key just
+     before, once for each. The compositor puts the path below Downloads itself and takes only a file in a folder there, nothing hidden. A program for Windows starts only after the powerbox's question, every time; the
+     file's name decides that, not the app. Any other program is not started. The app that asks gets nothing and hears nothing of what came of it. The compositor does not know which folder is the app's own, so a hostile app could have
+     the file of another one opened after a click. The program for that file gets it then, not the app.
    - **Windows programs: done** (`user/wine-dialogs`). Wine has no way yet to ask the portal, and its programs cannot open the bus's socket. So our own `comdlg32.dll` stands before Wine's in each program's `C:`,
      written from Microsoft's documentation, and a small Linux program beside it asks the portal. Wine itself stays as Flathub has it. See [COMPATIBILITY.md](../COMPATIBILITY.md), "From Files".
 10. **Pictures that apps load: done.** GTK's programs hand each picture to a helper (glycin), so that a faulty or hostile picture meets only a program that can do nothing. They start it through `bwrap`, which builds a tree of files for it with
